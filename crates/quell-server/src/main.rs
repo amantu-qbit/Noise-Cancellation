@@ -1,0 +1,416 @@
+//! `quelld`: the Quell noise cancellation server.
+
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use quell_server::ServerConfig;
+use tokio::net::TcpListener;
+
+const HELP: &str = "\
+quelld - real-time noise cancellation server
+
+USAGE:
+    quelld [OPTIONS]
+
+Every option can also be set through the environment variable shown.
+
+OPTIONS:
+    -l, --listen <ADDR>             Address to listen on [QUELL_LISTEN, default 0.0.0.0:8080]
+    -t, --threads <N>               Worker threads [QUELL_THREADS, default: one per CPU]
+        --max-connections <N>       Connections with an ordinary request at once; a stream
+                                    is not counted [QUELL_MAX_CONNECTIONS, default 1024]
+        --max-streams <N>           Concurrent WebSocket streams [QUELL_MAX_STREAMS, default 10000]
+        --max-batch <N>             Concurrent batch requests [QUELL_MAX_BATCH, default 8]
+        --max-channels <N>          Channels per stream or file [QUELL_MAX_CHANNELS, default 8]
+        --max-message-bytes <SIZE>  Largest WebSocket message [QUELL_MAX_MESSAGE_BYTES, default 1m]
+        --max-body-bytes <SIZE>     Largest batch upload [QUELL_MAX_BODY_BYTES, default 1g]
+        --batch-buffer-bytes <SIZE> Reply held per batch request for a client that is not
+                                    reading yet [QUELL_BATCH_BUFFER_BYTES, default 32m]
+        --idle-timeout <SECONDS>    Close a stream or upload that is silent for this long
+                                    [QUELL_IDLE_TIMEOUT, default 30]
+        --header-timeout <SECONDS>  Time to send a request; also closes connections left
+                                    unused [QUELL_HEADER_TIMEOUT, default 10]
+        --shutdown-grace <SECONDS>  Time for requests to finish on SIGTERM
+                                    [QUELL_SHUTDOWN_GRACE, default 10]
+        --api-key-file <PATH>       File with one API key per line [QUELL_API_KEY_FILE]
+    -h, --help                      Print this help
+    -V, --version                   Print the version
+
+Sizes take an optional k, m or g suffix. API keys can also be given in
+QUELL_API_KEYS, separated by commas; without any key the server is open.
+
+ENDPOINTS:
+    GET  /v1/stream?sample_rate=16000[&channels=1][&format=s16le|f32le]
+                   [&attenuation_db=24][&high_pass=true][&vad=100]
+         WebSocket. Send raw PCM in binary messages; cleaned PCM comes back
+         10 ms later.
+    POST /v1/denoise[?attenuation_db=24][&high_pass=true][&prime=3]
+         Upload a WAV file (or raw PCM with sample_rate, channels and format
+         in the query); the cleaned audio is the response. The noise is first
+         learned from the opening 'prime' seconds, so the response starts
+         once that much has arrived.
+    GET  /v1/info, /healthz, /metrics
+";
+
+#[derive(Debug)]
+struct Options {
+    listen: String,
+    threads: usize,
+    shutdown_grace: Duration,
+    config: ServerConfig,
+}
+
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase();
+    let (digits, shift) = match text.chars().last()? {
+        'k' => (&text[..text.len() - 1], 10),
+        'm' => (&text[..text.len() - 1], 20),
+        'g' => (&text[..text.len() - 1], 30),
+        _ => (text.as_str(), 0),
+    };
+    digits.trim().parse::<u64>().ok()?.checked_shl(shift)
+}
+
+/// The settings, from flags first and the environment second.
+fn options(
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Options>, String> {
+    let mut flags: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let name = match arg {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("quelld {}", quell::VERSION);
+                return Ok(None);
+            }
+            "-l" => "--listen",
+            "-t" => "--threads",
+            other => other,
+        };
+        const KNOWN: [&str; 13] = [
+            "--listen",
+            "--threads",
+            "--max-connections",
+            "--header-timeout",
+            "--max-streams",
+            "--max-batch",
+            "--max-channels",
+            "--max-message-bytes",
+            "--max-body-bytes",
+            "--batch-buffer-bytes",
+            "--idle-timeout",
+            "--shutdown-grace",
+            "--api-key-file",
+        ];
+        let (name, inline) = match name.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (name, None),
+        };
+        if !KNOWN.contains(&name) {
+            return Err(format!("unknown option '{arg}' (see --help)"));
+        }
+        let value = match inline {
+            Some(value) => value,
+            None => {
+                i += 1;
+                args.get(i)
+                    .cloned()
+                    .ok_or(format!("{name} needs a value"))?
+            }
+        };
+        flags.push((name.to_string(), value));
+        i += 1;
+    }
+
+    // Look a setting up by flag, then by environment variable.
+    let lookup = |flag: &str, variable: &str| -> Option<(String, String)> {
+        flags
+            .iter()
+            .rev()
+            .find(|(name, _)| name == flag)
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .or_else(|| env(variable).map(|value| (variable.to_string(), value)))
+    };
+    let number = |flag: &str, variable: &str, default: u64, least: u64| -> Result<u64, String> {
+        match lookup(flag, variable) {
+            None => Ok(default),
+            Some((source, value)) => match parse_size(&value) {
+                Some(n) if n >= least => Ok(n),
+                _ => Err(format!("{source}: '{value}' is not a valid value")),
+            },
+        }
+    };
+    let seconds = |flag: &str, variable: &str, default: f64| -> Result<Duration, String> {
+        match lookup(flag, variable) {
+            None => Ok(Duration::from_secs_f64(default)),
+            Some((source, value)) => match value.trim().parse::<f64>() {
+                Ok(s) if s.is_finite() && s > 0.0 && s < 1e9 => Ok(Duration::from_secs_f64(s)),
+                _ => Err(format!(
+                    "{source}: '{value}' is not a valid number of seconds"
+                )),
+            },
+        }
+    };
+
+    let defaults = ServerConfig::default();
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut api_keys: Vec<String> = env("QUELL_API_KEYS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect();
+    if let Some((_, path)) = lookup("--api-key-file", "QUELL_API_KEY_FILE") {
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        api_keys.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string),
+        );
+        if api_keys.is_empty() {
+            return Err(format!("{path} holds no API key"));
+        }
+    }
+
+    Ok(Some(Options {
+        listen: lookup("--listen", "QUELL_LISTEN").map_or("0.0.0.0:8080".to_string(), |(_, v)| v),
+        threads: number("--threads", "QUELL_THREADS", cpus as u64, 1)?.min(1024) as usize,
+        shutdown_grace: seconds("--shutdown-grace", "QUELL_SHUTDOWN_GRACE", 10.0)?,
+        config: ServerConfig {
+            max_connections: number(
+                "--max-connections",
+                "QUELL_MAX_CONNECTIONS",
+                defaults.max_connections as u64,
+                1,
+            )?
+            .min(1 << 24) as usize,
+            header_timeout: seconds(
+                "--header-timeout",
+                "QUELL_HEADER_TIMEOUT",
+                defaults.header_timeout.as_secs_f64(),
+            )?,
+            max_streams: number(
+                "--max-streams",
+                "QUELL_MAX_STREAMS",
+                defaults.max_streams as u64,
+                1,
+            )?
+            .min(1 << 24) as usize,
+            max_batch: number(
+                "--max-batch",
+                "QUELL_MAX_BATCH",
+                defaults.max_batch as u64,
+                1,
+            )?
+            .min(1 << 24) as usize,
+            max_channels: number(
+                "--max-channels",
+                "QUELL_MAX_CHANNELS",
+                defaults.max_channels as u64,
+                1,
+            )?
+            .min(64) as usize,
+            max_message_bytes: number(
+                "--max-message-bytes",
+                "QUELL_MAX_MESSAGE_BYTES",
+                defaults.max_message_bytes as u64,
+                1024,
+            )?
+            .min(1 << 30) as usize,
+            max_body_bytes: number(
+                "--max-body-bytes",
+                "QUELL_MAX_BODY_BYTES",
+                defaults.max_body_bytes,
+                1024,
+            )?,
+            batch_buffer_bytes: number(
+                "--batch-buffer-bytes",
+                "QUELL_BATCH_BUFFER_BYTES",
+                defaults.batch_buffer_bytes as u64,
+                1024,
+            )?
+            .min(1 << 40) as usize,
+            idle_timeout: seconds(
+                "--idle-timeout",
+                "QUELL_IDLE_TIMEOUT",
+                defaults.idle_timeout.as_secs_f64(),
+            )?,
+            api_keys,
+        },
+    }))
+}
+
+/// Resolves on SIGTERM or SIGINT.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn run(options: Options) -> Result<(), String> {
+    let listener = TcpListener::bind(&options.listen)
+        .await
+        .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
+    let address: Option<SocketAddr> = listener.local_addr().ok();
+    eprintln!(
+        "quelld {} listening on {} ({} threads, {}, {})",
+        quell::VERSION,
+        address.map_or(options.listen.clone(), |a| a.to_string()),
+        options.threads,
+        quell::simd_backend(),
+        if options.config.api_keys.is_empty() {
+            "no API key required".to_string()
+        } else {
+            format!("{} API key(s)", options.config.api_keys.len())
+        },
+    );
+    let grace = options.shutdown_grace;
+    let shutdown = async move {
+        stop_signal().await;
+        eprintln!("quelld: shutting down");
+        // Do not wait for ever on a connection that will not close.
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            eprintln!("quelld: grace period over, exiting");
+            std::process::exit(0);
+        });
+    };
+    quell_server::serve(listener, options.config, shutdown)
+        .await
+        .map_err(|e| format!("server error: {e}"))
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let options = match options(&args, &|name| std::env::var(name).ok()) {
+        Ok(Some(options)) => options,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("quelld: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(options.threads)
+        .thread_name("quelld-worker")
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("quelld: cannot start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(options)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("quelld: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<Option<Options>, String> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        options(&args, &move |name| {
+            env.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        })
+    }
+
+    #[test]
+    fn sizes_take_suffixes() {
+        assert_eq!(parse_size("4096"), Some(4096));
+        assert_eq!(parse_size("64k"), Some(64 << 10));
+        assert_eq!(parse_size("32M"), Some(32 << 20));
+        assert_eq!(parse_size(" 2g "), Some(2 << 30));
+        assert_eq!(parse_size("x"), None);
+        assert_eq!(parse_size(""), None);
+        assert_eq!(parse_size("-1"), None);
+    }
+
+    #[test]
+    fn flags_override_the_environment_which_overrides_defaults() {
+        let o = parse(&[], &[]).unwrap().unwrap();
+        assert_eq!(o.listen, "0.0.0.0:8080");
+        assert_eq!(o.config.max_streams, 10_000);
+        assert!(o.config.api_keys.is_empty());
+
+        let o = parse(
+            &[
+                "--max-streams",
+                "50",
+                "-l",
+                "127.0.0.1:9000",
+                "--idle-timeout=2.5",
+                "--max-body-bytes",
+                "2m",
+            ],
+            &[
+                ("QUELL_MAX_STREAMS", "7"),
+                ("QUELL_MAX_BATCH", "3"),
+                ("QUELL_API_KEYS", "one, two,,"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(o.listen, "127.0.0.1:9000");
+        assert_eq!(o.config.max_streams, 50);
+        assert_eq!(o.config.max_batch, 3);
+        assert_eq!(o.config.max_body_bytes, 2 << 20);
+        assert_eq!(o.config.idle_timeout, Duration::from_millis(2500));
+        assert_eq!(o.config.api_keys, ["one", "two"]);
+    }
+
+    #[test]
+    fn bad_settings_are_reported() {
+        assert!(parse(&["--bogus"], &[])
+            .unwrap_err()
+            .contains("unknown option"));
+        assert!(parse(&["--threads"], &[])
+            .unwrap_err()
+            .contains("needs a value"));
+        assert!(parse(&["--threads", "0"], &[])
+            .unwrap_err()
+            .contains("not a valid"));
+        assert!(parse(&["--idle-timeout", "-1"], &[])
+            .unwrap_err()
+            .contains("seconds"));
+        assert!(parse(&[], &[("QUELL_MAX_STREAMS", "lots")])
+            .unwrap_err()
+            .contains("QUELL_MAX_STREAMS"));
+        assert!(parse(&["--api-key-file", "/nonexistent/keys"], &[])
+            .unwrap_err()
+            .contains("cannot read"));
+    }
+}
