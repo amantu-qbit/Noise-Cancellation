@@ -310,4 +310,127 @@ fn channels_are_processed_independently() {
         assert_eq!(pair[0], want_left[i]);
         assert_eq!(pair[1], want_right[i]);
     }
+
+    // Pieces shorter than a frame, which often yield nothing, give the same.
+    for alignment in [Alignment::Aligned, Alignment::Streaming] {
+        let mut whole = MultiChannelDenoiser::new(Config::new(rate), 2, alignment).unwrap();
+        let mut want = Vec::new();
+        whole.process(&interleaved[..8000], &mut want);
+        whole.finish(&mut want);
+        let mut pieces = MultiChannelDenoiser::new(Config::new(rate), 2, alignment).unwrap();
+        let mut got = Vec::new();
+        for chunk in interleaved[..8000].chunks(2 * 37) {
+            pieces.process(chunk, &mut got);
+            assert_eq!(got.len() % 2, 0);
+        }
+        pieces.finish(&mut got);
+        assert_eq!(got, want);
+    }
+}
+
+/// A second of a harmonic "vowel" followed by nothing, in steady noise.
+fn vowel_then_noise(rate: u32, seconds: usize) -> (Vec<f32>, Vec<f32>, usize) {
+    let mut rng = Rng::new(5);
+    let len = rate as usize * seconds;
+    let vowel = rate as usize * 4 / 10;
+    let mut clean = vec![0.0f32; len];
+    for (i, s) in clean[..vowel].iter_mut().enumerate() {
+        let t = i as f32 / rate as f32;
+        *s = (1..=10)
+            .map(|h| (std::f32::consts::TAU * 150.0 * h as f32 * t).sin() / h as f32)
+            .sum::<f32>()
+            * 0.1;
+    }
+    let noise = white_noise(&mut rng, len, 0.01);
+    let noisy = clean.iter().zip(&noise).map(|(c, n)| c + n).collect();
+    (clean, noisy, vowel)
+}
+
+#[test]
+fn priming_keeps_speech_that_starts_at_once() {
+    // A recording that opens in the middle of a word. A live stream takes
+    // its first frames for the noise floor; with the opening seconds to
+    // learn from first, the word is kept.
+    let rate = 16_000u32;
+    let (clean, noisy, vowel) = vowel_then_noise(rate, 5);
+    let live = denoise(rate, Config::new(rate), &noisy);
+
+    let mut stream = StreamDenoiser::new(Config::new(rate), Alignment::Aligned).unwrap();
+    stream.prime(&noisy[..rate as usize * 3]);
+    let mut primed = Vec::new();
+    for piece in noisy.chunks(777) {
+        stream.process(piece, &mut primed);
+    }
+    stream.finish(&mut primed);
+    assert_eq!(
+        primed.len(),
+        noisy.len(),
+        "priming must not shift the audio"
+    );
+
+    let before = snr_db(&clean[..vowel], &noisy[..vowel]);
+    let live_snr = snr_db(&clean[..vowel], &live[..vowel]);
+    let primed_snr = snr_db(&clean[..vowel], &primed[..vowel]);
+    assert!(
+        primed_snr > live_snr + 6.0 && primed_snr > before,
+        "vowel SNR: noisy {before:.1}, live {live_snr:.1}, primed {primed_snr:.1} dB"
+    );
+
+    // The noise that follows is removed just the same.
+    let tail = rate as usize * 2..;
+    let reduction = 20.0 * (rms(&noisy[tail.clone()]) / rms(&primed[tail])).log10();
+    assert!(reduction > 20.0, "only {reduction:.1} dB of reduction");
+}
+
+#[test]
+fn priming_is_per_channel_and_survives_only_until_reset() {
+    let rate = 16_000u32;
+    let (_, noisy, _) = vowel_then_noise(rate, 4);
+    let config = Config::new(rate);
+
+    // One channel of the pair is primed with the recording, the other with
+    // silence, which teaches nothing: that one must match a live stream.
+    let silence = vec![0.0f32; noisy.len()];
+    let stereo: Vec<f32> = noisy.iter().flat_map(|&s| [s, s]).collect();
+    let opening: Vec<f32> = noisy
+        .iter()
+        .zip(&silence)
+        .flat_map(|(&a, &b)| [a, b])
+        .collect();
+    let mut pair = MultiChannelDenoiser::new(config.clone(), 2, Alignment::Aligned).unwrap();
+    pair.prime(&opening);
+    let mut out = Vec::new();
+    pair.process(&stereo, &mut out);
+    pair.finish(&mut out);
+
+    let mut primed = StreamDenoiser::new(config.clone(), Alignment::Aligned).unwrap();
+    primed.prime(&noisy);
+    let mut left = Vec::new();
+    primed.process(&noisy, &mut left);
+    primed.finish(&mut left);
+    let live = denoise(rate, config.clone(), &noisy);
+    assert_ne!(left, live, "priming should change the result");
+    for (i, frame) in out.chunks_exact(2).enumerate() {
+        assert_eq!(frame[0], left[i], "primed channel, sample {i}");
+        assert_eq!(frame[1], live[i], "unprimed channel, sample {i}");
+    }
+
+    // The opening may arrive in pieces of whole frames.
+    let frame = primed.frame_size();
+    let mut pieces = StreamDenoiser::new(config, Alignment::Aligned).unwrap();
+    for piece in noisy.chunks(frame * 7) {
+        pieces.prime(piece);
+    }
+    let mut same = Vec::new();
+    pieces.process(&noisy, &mut same);
+    pieces.finish(&mut same);
+    assert_eq!(same, left, "priming in pieces");
+
+    // A reset forgets the profile; priming with nothing is harmless.
+    primed.reset();
+    primed.prime(&[]);
+    let mut again = Vec::new();
+    primed.process(&noisy, &mut again);
+    primed.finish(&mut again);
+    assert_eq!(again, live);
 }

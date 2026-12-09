@@ -112,6 +112,14 @@ impl StreamDenoiser {
         self.emitted += (out.len() - start) as u64;
     }
 
+    /// Learn the noise floor from `audio` before the stream starts; see
+    /// [`Denoiser::prime`]. When the audio is passed in several pieces, each
+    /// should hold a whole number of frames, as the rest of a piece is not
+    /// used.
+    pub fn prime(&mut self, audio: &[f32]) {
+        self.denoiser.prime(audio);
+    }
+
     /// Feed samples and append whatever output is ready to `out`. Returns the
     /// number of samples appended.
     pub fn process(&mut self, mut input: &[f32], out: &mut Vec<f32>) -> usize {
@@ -236,6 +244,15 @@ impl MultiChannelDenoiser {
         self.channels.len()
     }
 
+    /// Change the attenuation limit of every channel; takes effect from the
+    /// next frame.
+    pub fn set_attenuation_limit_db(&mut self, db: f32) -> Result<(), Error> {
+        for channel in &mut self.channels {
+            channel.denoiser_mut().set_attenuation_limit_db(db)?;
+        }
+        Ok(())
+    }
+
     /// Highest speech probability across channels for the latest frame.
     pub fn speech_probability(&self) -> f32 {
         self.channels
@@ -252,6 +269,10 @@ impl MultiChannelDenoiser {
     fn interleave(&mut self, out: &mut Vec<f32>) -> usize {
         let n = self.planar_out[0].len();
         debug_assert!(self.planar_out.iter().all(|c| c.len() == n));
+        if n == 0 {
+            // Less than a frame has been collected so far.
+            return 0;
+        }
         let ch = self.channels.len();
         let start = out.len();
         out.resize(start + n * ch, 0.0);
@@ -261,6 +282,31 @@ impl MultiChannelDenoiser {
             }
         }
         n * ch
+    }
+
+    /// Samples per internal frame, for one channel.
+    pub fn frame_size(&self) -> usize {
+        self.channels[0].frame_size()
+    }
+
+    /// Learn the noise floor of every channel from interleaved `audio`
+    /// before the stream starts; see [`Denoiser::prime`]. When the audio is
+    /// passed in several pieces, each should hold a whole number of frames
+    /// for every channel, as the rest of a piece is not used.
+    ///
+    /// # Panics
+    /// If `audio.len()` is not a multiple of the channel count.
+    pub fn prime(&mut self, audio: &[f32]) {
+        let ch = self.channels.len();
+        assert_eq!(audio.len() % ch, 0, "audio must hold whole sample frames");
+        if ch == 1 {
+            return self.channels[0].prime(audio);
+        }
+        for (c, channel) in self.channels.iter_mut().enumerate() {
+            self.planar_in.clear();
+            self.planar_in.extend(audio[c..].iter().step_by(ch));
+            channel.prime(&self.planar_in);
+        }
     }
 
     /// Feed interleaved samples (a whole number of sample frames) and append

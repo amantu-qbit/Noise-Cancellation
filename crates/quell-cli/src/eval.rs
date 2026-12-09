@@ -1,7 +1,7 @@
 //! `quell eval`: score a result against a clean reference.
 
 use crate::args::{is_option, Args, Result};
-use crate::denoise::EngineOptions;
+use crate::denoise::{prime_seconds, EngineOptions};
 use crate::metrics::{pause_noise_reduction_db, Scores};
 use quell::{Alignment, StreamDenoiser};
 
@@ -11,7 +11,8 @@ Score noise suppression against a clean reference recording.
 Usage: quell eval --clean <clean.wav> --noisy <noisy.wav> [options]
 
 The clean and noisy files must be time-aligned (as written by 'quell mix').
-Without --enhanced, the noisy file is processed with this engine first.
+Without --enhanced, the noisy file is processed with this engine first, as a
+live stream would be unless --prime is given.
 
 Options:
       --clean <file>        Clean speech reference
@@ -20,6 +21,9 @@ Options:
       --json                Print one line of JSON instead of a table
   -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
       --no-high-pass        Keep DC and rumble below 50 Hz
+      --prime <seconds>     Learn the noise from this much of the opening
+                            first, as 'quell denoise' does for a file
+                            [default: 0]
   -h, --help                Show this help
 ";
 
@@ -41,11 +45,13 @@ pub fn run(mut args: Args) -> Result<()> {
     let mut noisy = None;
     let mut enhanced = None;
     let mut json = false;
+    let mut prime = 0.0f32;
     while let Some(arg) = args.next() {
         if options.accept(&arg, &mut args)? {
             continue;
         }
         match arg.as_str() {
+            "--prime" => prime = prime_seconds(&arg, &mut args)?,
             "--clean" => clean = Some(args.value(&arg)?),
             "--noisy" => noisy = Some(args.value(&arg)?),
             "--enhanced" => enhanced = Some(args.value(&arg)?),
@@ -77,6 +83,8 @@ pub fn run(mut args: Args) -> Result<()> {
         None => {
             let mut stream = StreamDenoiser::new(options.config(rate), Alignment::Aligned)?;
             let mut out = Vec::with_capacity(noisy.len());
+            let opening = ((prime as f64 * rate as f64) as usize).min(noisy.len());
+            stream.prime(&noisy[..opening]);
             stream.process(&noisy, &mut out);
             stream.finish(&mut out);
             out

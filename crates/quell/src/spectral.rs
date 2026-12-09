@@ -38,9 +38,19 @@ const MIN_SMOOTH: f32 = 0.7;
 /// guarantees recovery after any change in the noise, yet is too slow to
 /// follow speech: a bin would have to stay loud for seconds without a dip.
 const SLOW_PERIOD: u32 = 150;
-/// For the first 0.4 s the estimate is the running minimum, corrected for
-/// the bias of a minimum over that many frames.
+/// For the first 0.4 s there is too little history for the tracker, and the
+/// estimate is built directly: the mean of the first few frames, and after
+/// those the running minimum of the smoothed spectrum, corrected for the
+/// bias of a minimum over that many frames. The minimum makes the estimate
+/// fall at once should the stream have opened with speech.
 const INIT_FRAMES: u32 = 40;
+/// Frames averaged before the minimum starts. Starting the minimum from a
+/// single frame would leave one bin in ten a factor of three too low.
+const INIT_MEAN_FRAMES: u32 = 5;
+/// The bias of the minimum over `m` further frames is `1 + A ln(1 + B m)`,
+/// fitted to a simulation with stationary noise (within 1 %).
+const INIT_BIAS_A: f32 = 0.615;
+const INIT_BIAS_B: f32 = 0.239;
 /// A jump of the whole noise floor is adopted when, for this many frames in
 /// a row, most of the band is well above the estimate while the spectrum is
 /// steady on average and random in detail. Running speech is not steady, and
@@ -87,6 +97,9 @@ const GLOBAL_HALF_WIDTH: usize = 10;
 /// Smallest power any estimate may take; keeps divisions and logs finite and
 /// states out of the denormal range.
 pub(crate) const POWER_FLOOR: f32 = 1e-16;
+/// Speech-to-noise energy ratio of a frame at which it is as likely as not
+/// to be reported as speech (-10 dB).
+const SPEECH_ODDS: f32 = 0.1;
 /// Frame-level decisions look at 100 Hz to 8 kHz.
 const DECISION_LOW_BIN: usize = 2;
 const DECISION_HIGH_BIN: usize = 161;
@@ -265,13 +278,17 @@ impl StatSuppressor {
         let hi = DECISION_HIGH_BIN.min(n);
         let flux_lo = FLUX_LOW_BIN.clamp(lo, hi - 1);
 
-        // Start-up: the running minimum, corrected for the bias of a minimum
-        // over this many frames (measured on stationary noise).
+        // Start-up: build the estimate directly from the first frames.
         if self.frames < INIT_FRAMES {
-            if self.frames == 0 {
-                smooth.copy_from_slice(power);
-                min.copy_from_slice(power);
-                min_next.copy_from_slice(power);
+            let count = self.frames + 1;
+            let bias = if count <= INIT_MEAN_FRAMES {
+                let weight = 1.0 / count as f32;
+                for k in 0..n {
+                    smooth[k] += (power[k] - smooth[k]) * weight;
+                }
+                min.copy_from_slice(smooth);
+                min_next.copy_from_slice(smooth);
+                1.0
             } else {
                 for k in 0..n {
                     let s = MIN_SMOOTH * smooth[k] + (1.0 - MIN_SMOOTH) * power[k];
@@ -279,10 +296,11 @@ impl StatSuppressor {
                     min[k] = min[k].min(s);
                     min_next[k] = min_next[k].min(s);
                 }
-            }
-            let bias = (1.0 + 0.52 * ((self.frames + 1) as f32).ln()) / NOISE_BIAS;
+                1.0 + INIT_BIAS_A * (1.0 + INIT_BIAS_B * (count - INIT_MEAN_FRAMES) as f32).ln()
+            };
+            let scale = bias / NOISE_BIAS;
             for k in 0..n {
-                noise[k] = (bias * min[k]).max(POWER_FLOOR);
+                noise[k] = (scale * min[k]).max(POWER_FLOOR);
             }
             self.frames += 1;
             return;
@@ -450,6 +468,13 @@ impl StatSuppressor {
         }
     }
 
+    /// Take in one frame of bin powers for the noise estimate alone, with
+    /// no gains computed.
+    #[inline(always)]
+    pub(crate) fn observe(&mut self, power: &[f32]) {
+        self.track_noise(power);
+    }
+
     /// Process one frame of bin powers and write the suppression gain for
     /// each bin. Returns the power-weighted probability that the frame holds
     /// speech.
@@ -465,8 +490,15 @@ impl StatSuppressor {
         let clean = &mut self.clean[..n];
         let xi_state = &mut self.xi[..n];
         let prob = &mut self.prob[..n];
-        let floor = self.floor;
-        let ln_floor = self.ln_floor;
+        // While the noise estimate is still a guess the suppression is held
+        // back and deepens over the start-up, so that a stream which opens
+        // with speech loses little of it.
+        let (floor, ln_floor) = if self.frames < INIT_FRAMES {
+            let ln_floor = self.ln_floor * (self.frames as f32 / INIT_FRAMES as f32);
+            (exp(ln_floor), ln_floor)
+        } else {
+            (self.floor, self.ln_floor)
+        };
         for k in 0..n {
             let inv = 1.0 / (NOISE_BIAS * noise[k]);
             let gamma = power[k] * inv;
@@ -487,17 +519,16 @@ impl StatSuppressor {
             gain[k] = exp(p * ln(g1) + (1.0 - p) * ln_floor).max(floor);
         }
 
-        // Power-weighted speech presence over the decision band.
+        // Share of the frame's energy that is estimated to be speech, over
+        // the decision band, turned into a probability: even odds are
+        // reached when speech is 10 dB below the noise.
         let lo = DECISION_LOW_BIN.min(n - 1);
         let hi = DECISION_HIGH_BIN.min(n);
-        let mut weighted = 0.0f32;
-        let mut total = 0.0f32;
-        for k in lo..hi {
-            weighted += prob[k] * power[k];
-            total += power[k];
-        }
+        let speech = sum_by(&prob[lo..hi], &clean[lo..hi], |p, c| p * c);
+        let total = sum(&power[lo..hi]);
         if total > 0.0 {
-            (weighted / total).clamp(0.0, 1.0)
+            let share = (speech / total).max(0.0).min(1.0);
+            share / (share + SPEECH_ODDS * (1.0 - share))
         } else {
             0.0
         }

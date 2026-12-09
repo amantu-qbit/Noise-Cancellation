@@ -142,6 +142,8 @@ pub struct Denoiser {
     stat: StatSuppressor,
     pcm: Box<[f32]>,
     kernel: Kernel,
+    /// Set while [`prime`](Self::prime) has the analysis state in use.
+    priming: bool,
 }
 
 impl Denoiser {
@@ -160,6 +162,7 @@ impl Denoiser {
             stat: StatSuppressor::new(bins, floor),
             pcm: vec![0.0; hop].into_boxed_slice(),
             kernel: kernel(),
+            priming: false,
             config,
         })
     }
@@ -208,6 +211,42 @@ impl Denoiser {
         self.stft.reset();
         self.stat.reset();
         self.gain.fill(1.0);
+        self.priming = false;
+    }
+
+    /// Learn the noise floor from `audio` without producing any output.
+    ///
+    /// A new stream is assumed to open with background noise alone, which
+    /// costs the first syllable if somebody is already speaking. Where the
+    /// opening seconds are at hand before they must be played, as with a
+    /// file, pass them here first and then process them as usual: the
+    /// suppressor then starts with a settled noise profile. Audio captured
+    /// earlier from the same source serves as well. A few seconds are
+    /// enough.
+    ///
+    /// The audio may be passed in consecutive pieces over several calls;
+    /// only whole frames of each piece are used. Call this before the first
+    /// frame or right after [`reset`](Self::reset): priming in the middle of
+    /// a stream interrupts it.
+    pub fn prime(&mut self, audio: &[f32]) {
+        let hop = self.frame_size();
+        if !self.priming {
+            self.stft.reset();
+            self.priming = true;
+        }
+        for frame in audio.chunks_exact(hop) {
+            self.dispatch(Io::Observe(frame));
+        }
+    }
+
+    /// Forget the audio seen while priming, but not what was learned from
+    /// it, before the first frame is processed.
+    #[inline(always)]
+    fn end_priming(&mut self) {
+        if self.priming {
+            self.stft.reset();
+            self.priming = false;
+        }
     }
 
     /// Process one frame. Both slices must hold exactly
@@ -220,6 +259,7 @@ impl Denoiser {
         let hop = self.frame_size();
         assert_eq!(input.len(), hop, "input must be exactly one frame");
         assert_eq!(output.len(), hop, "output must be exactly one frame");
+        self.end_priming();
         self.dispatch(Io::Separate(input, output))
     }
 
@@ -230,6 +270,7 @@ impl Denoiser {
     #[inline]
     pub fn process_frame_in_place(&mut self, frame: &mut [f32]) -> FrameInfo {
         assert_eq!(frame.len(), self.frame_size(), "must be exactly one frame");
+        self.end_priming();
         self.dispatch(Io::InPlace(frame))
     }
 
@@ -242,6 +283,7 @@ impl Denoiser {
         let hop = self.frame_size();
         assert_eq!(input.len(), hop, "input must be exactly one frame");
         assert_eq!(output.len(), hop, "output must be exactly one frame");
+        self.end_priming();
         self.dispatch(Io::Pcm16(input, output))
     }
 
@@ -291,6 +333,21 @@ impl Denoiser {
                 pcm::f32_to_i16(&self.pcm, output);
                 info
             }
+            Io::Observe(input) => {
+                self.stft.analyze(input, &mut self.spectrum);
+                let bins = self.spectrum.len();
+                let spectrum = &self.spectrum[..bins];
+                let power = &mut self.power[..bins];
+                for k in 0..bins {
+                    power[k] = spectrum[k].norm_sqr();
+                }
+                if sum(power) > SILENCE_POWER * bins as f32 {
+                    self.stat.observe(power);
+                }
+                FrameInfo {
+                    speech_probability: 0.0,
+                }
+            }
         }
     }
 
@@ -331,4 +388,6 @@ enum Io<'a> {
     Separate(&'a [f32], &'a mut [f32]),
     InPlace(&'a mut [f32]),
     Pcm16(&'a [i16], &'a mut [i16]),
+    /// Analysis only, to learn the noise floor.
+    Observe(&'a [f32]),
 }

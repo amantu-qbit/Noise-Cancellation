@@ -20,12 +20,26 @@ Options:
   -o, --output <file>       Output file
   -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
       --no-high-pass        Keep DC and rumble below 50 Hz
+      --prime <seconds>     Learn the noise from this much of the opening
+                            before cleaning it [default: 3 for a file, 0 for
+                            standard input]
   -q, --quiet               Do not print a summary
   -h, --help                Show this help
 
 Input may be 8/16/24/32-bit PCM, float, A-law or mu-law, with any number of
 channels, at 8, 16, 24, 32, 44.1 or 48 kHz.
+
+A live stream has to guess that it opens with background noise alone. With
+the opening of a recording at hand, the noise is learned from it first, so
+speech in the very first second is kept as well. Output then starts only
+after that much input has arrived, which is why a pipe is not primed unless
+asked.
 ";
+
+/// Seconds of the opening a file is primed with.
+const PRIME_SECONDS: f32 = 3.0;
+/// The most `--prime` accepts; the opening is held in memory.
+const MAX_PRIME_SECONDS: f32 = 60.0;
 
 /// Shared options that shape the suppressor.
 pub struct EngineOptions {
@@ -90,6 +104,15 @@ fn default_output(input: &str) -> PathBuf {
     path.with_file_name(format!("{stem}.denoised.wav"))
 }
 
+/// Read the value of `--prime`.
+pub fn prime_seconds(arg: &str, args: &mut Args) -> Result<f32> {
+    let seconds: f32 = args.parse(arg)?;
+    if !(0.0..=MAX_PRIME_SECONDS).contains(&seconds) {
+        return Err(format!("{arg} must be between 0 and {MAX_PRIME_SECONDS} seconds").into());
+    }
+    Ok(seconds)
+}
+
 /// Result of processing one stream.
 pub struct Summary {
     pub spec: WavSpec,
@@ -103,10 +126,12 @@ impl Summary {
     }
 }
 
-/// Denoise everything from `reader` into `write`, in bounded memory.
+/// Denoise everything from `reader` into `write`, in bounded memory. The
+/// noise floor is first learned from the opening `prime_seconds`.
 pub fn process<R: Read>(
     reader: &mut WavReader<R>,
     options: &EngineOptions,
+    prime_seconds: f32,
     mut write: impl FnMut(&[f32]) -> io::Result<()>,
 ) -> Result<Summary> {
     let spec = reader.spec();
@@ -136,13 +161,39 @@ pub fn process<R: Read>(
     let mut output = Vec::with_capacity(block * 2);
     let mut sample_frames = 0u64;
     let mut processing = Duration::ZERO;
+
+    // Read the opening, learn the noise from it, then clean it like the rest.
+    let prime = (prime_seconds as f64 * spec.sample_rate as f64) as usize * channels;
+    let mut opening = Vec::new();
+    while opening.len() < prime {
+        let want = (prime - opening.len()).min(block);
+        if reader.read_samples(&mut opening, want)? == 0 {
+            break;
+        }
+    }
+    // A file cut off in the middle of a sample frame loses that frame.
+    opening.truncate(opening.len() - opening.len() % channels);
+    if !opening.is_empty() {
+        let started = Instant::now();
+        denoiser.prime(&opening);
+        processing += started.elapsed();
+        for piece in opening.chunks(block) {
+            output.clear();
+            let started = Instant::now();
+            denoiser.process(piece, &mut output);
+            processing += started.elapsed();
+            write(&output)?;
+        }
+        sample_frames += (opening.len() / channels) as u64;
+    }
+    drop(opening);
+
     loop {
         input.clear();
         let n = reader.read_samples(&mut input, block)?;
         if n == 0 {
             break;
         }
-        // A file cut off in the middle of a sample frame loses that frame.
         let whole = n - n % channels;
         output.clear();
         let started = Instant::now();
@@ -169,12 +220,14 @@ pub fn run(mut args: Args) -> Result<()> {
     let mut input = None;
     let mut output = None;
     let mut quiet = false;
+    let mut prime = None;
     while let Some(arg) = args.next() {
         if options.accept(&arg, &mut args)? {
             continue;
         }
         match arg.as_str() {
             "-o" | "--output" => output = Some(args.value(&arg)?),
+            "--prime" => prime = Some(prime_seconds(&arg, &mut args)?),
             "-q" | "--quiet" => quiet = true,
             "-h" | "--help" => {
                 print!("{HELP}");
@@ -187,6 +240,9 @@ pub fn run(mut args: Args) -> Result<()> {
         }
     }
     let input = input.ok_or("missing input file (see 'quell denoise --help')")?;
+    // Priming holds output back until the opening has arrived, which a live
+    // pipe must not do unasked.
+    let prime = prime.unwrap_or(if input == "-" { 0.0 } else { PRIME_SECONDS });
     let output = match output {
         Some(o) => o,
         None if input == "-" => "-".to_string(),
@@ -225,7 +281,7 @@ pub fn run(mut args: Args) -> Result<()> {
         )?)
     };
 
-    let summary = process(&mut reader, &options, |samples| sink.write(samples))?;
+    let summary = process(&mut reader, &options, prime, |samples| sink.write(samples))?;
     sink.close()?;
 
     if !quiet {

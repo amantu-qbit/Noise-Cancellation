@@ -116,19 +116,6 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-fn skip<R: Read>(reader: &mut R, mut count: u64) -> io::Result<()> {
-    let mut sink = [0u8; 4096];
-    while count > 0 {
-        let want = count.min(sink.len() as u64) as usize;
-        let got = read_full(reader, &mut sink[..want])?;
-        if got == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        count -= got as u64;
-    }
-    Ok(())
-}
-
 fn mulaw_to_linear(byte: u8) -> i16 {
     let u = !byte;
     let t = ((((u & 0x0f) as i32) << 3) + 0x84) << ((u >> 4) & 0x07);
@@ -145,7 +132,199 @@ fn alaw_to_linear(byte: u8) -> i16 {
     (if a & 0x80 != 0 { t } else { -t }) as i16
 }
 
-/// Streaming WAV decoder.
+/// What the header parser is waiting for.
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    /// The 12-byte RIFF/WAVE preamble.
+    Riff,
+    /// The 8-byte head of the next chunk.
+    ChunkHead,
+    /// The `fmt ` chunk: `payload` bytes, `total` with padding.
+    Fmt { payload: usize, total: usize },
+    /// A chunk that is of no interest, with this many bytes still to pass.
+    Skip(u64),
+    /// The data chunk has been reached.
+    Done,
+}
+
+/// Start of the sample data: its format and, when declared, its byte length.
+type DataStart = (WavSpec, Option<u64>);
+
+/// Incremental parser for everything up to the first sample. Bytes are
+/// pushed in as they arrive, so it serves files and network bodies alike,
+/// and chunks of no interest are passed over without being stored.
+#[derive(Debug)]
+struct HeaderParser {
+    phase: Phase,
+    scratch: Vec<u8>,
+    spec: Option<WavSpec>,
+}
+
+impl HeaderParser {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Riff,
+            scratch: Vec::new(),
+            spec: None,
+        }
+    }
+
+    /// Bytes that can be fed next without running into the sample data.
+    fn wanted(&self) -> usize {
+        match self.phase {
+            Phase::Riff => 12 - self.scratch.len(),
+            Phase::ChunkHead => 8 - self.scratch.len(),
+            Phase::Fmt { total, .. } => total - self.scratch.len(),
+            Phase::Skip(left) => left.min(1 << 16) as usize,
+            Phase::Done => 0,
+        }
+    }
+
+    /// The error to report when the input ends before the sample data.
+    fn end_of_input(&self) -> WavError {
+        WavError::Invalid(match self.phase {
+            Phase::Riff => "missing RIFF/WAVE header",
+            Phase::ChunkHead | Phase::Done => "no data chunk",
+            Phase::Fmt { .. } => "truncated fmt chunk",
+            Phase::Skip(_) => "truncated chunk",
+        })
+    }
+
+    /// Move bytes from `input` to the scratch buffer until it holds `want`.
+    fn collect(&mut self, input: &[u8], used: &mut usize, want: usize) -> bool {
+        let take = (want - self.scratch.len()).min(input.len() - *used);
+        self.scratch.extend_from_slice(&input[*used..*used + take]);
+        *used += take;
+        self.scratch.len() == want
+    }
+
+    /// Consume bytes from the front of `input`. Returns how many were used
+    /// and, once the sample data starts, its description; the bytes after
+    /// the used ones are then the first samples.
+    fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<DataStart>), WavError> {
+        let mut used = 0;
+        loop {
+            match self.phase {
+                Phase::Riff => {
+                    if !self.collect(input, &mut used, 12) {
+                        return Ok((used, None));
+                    }
+                    let riff = &self.scratch;
+                    if (&riff[0..4] != b"RIFF" && &riff[0..4] != b"RF64") || &riff[8..12] != b"WAVE"
+                    {
+                        return Err(WavError::Invalid("missing RIFF/WAVE header"));
+                    }
+                    self.scratch.clear();
+                    self.phase = Phase::ChunkHead;
+                }
+                Phase::ChunkHead => {
+                    if !self.collect(input, &mut used, 8) {
+                        return Ok((used, None));
+                    }
+                    let head = &self.scratch;
+                    let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as u64;
+                    let next = match &head[0..4] {
+                        b"fmt " => {
+                            if !(16..=4096).contains(&size) {
+                                return Err(WavError::Invalid("bad fmt chunk size"));
+                            }
+                            Phase::Fmt {
+                                payload: size as usize,
+                                total: (size + (size & 1)) as usize,
+                            }
+                        }
+                        b"data" => {
+                            let spec = self
+                                .spec
+                                .ok_or(WavError::Invalid("data chunk before fmt chunk"))?;
+                            // Writers that do not know the length up front
+                            // leave 0 or all ones; in both cases the samples
+                            // run to the end of the input.
+                            let length = match size {
+                                0 | 0xffff_ffff => None,
+                                n => Some(n),
+                            };
+                            self.scratch.clear();
+                            self.phase = Phase::Done;
+                            return Ok((used, Some((spec, length))));
+                        }
+                        _ => Phase::Skip(size + (size & 1)),
+                    };
+                    self.scratch.clear();
+                    self.phase = next;
+                }
+                Phase::Fmt { payload, total } => {
+                    if !self.collect(input, &mut used, total) {
+                        return Ok((used, None));
+                    }
+                    self.spec = Some(parse_fmt(&self.scratch[..payload])?);
+                    self.scratch.clear();
+                    self.phase = Phase::ChunkHead;
+                }
+                Phase::Skip(left) => {
+                    let pass = left.min((input.len() - used) as u64);
+                    used += pass as usize;
+                    if pass < left {
+                        self.phase = Phase::Skip(left - pass);
+                        return Ok((used, None));
+                    }
+                    self.phase = Phase::ChunkHead;
+                }
+                Phase::Done => return Ok((used, None)),
+            }
+        }
+    }
+}
+
+/// Decode whole samples from `bytes` (a multiple of the sample size) and
+/// append them to `out`.
+fn decode_samples(spec: WavSpec, bytes: &[u8], out: &mut Vec<f32>) {
+    out.reserve(bytes.len() / spec.bytes_per_sample());
+    match (spec.encoding, spec.bits_per_sample) {
+        (Encoding::Pcm, 8) => out.extend(bytes.iter().map(|&b| (b as f32 - 128.0) / 128.0)),
+        (Encoding::Pcm, 16) => out.extend(
+            bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+        ),
+        (Encoding::Pcm, 24) => out.extend(
+            bytes
+                .chunks_exact(3)
+                .map(|b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0),
+        ),
+        (Encoding::Pcm, 32) => out.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0),
+        ),
+        // Never let NaN or infinity out of the decoder.
+        (Encoding::Float, 32) => out.extend(bytes.chunks_exact(4).map(|b| {
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        })),
+        (Encoding::Float, 64) => out.extend(bytes.chunks_exact(8).map(|b| {
+            let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        })),
+        (Encoding::MuLaw, 8) => {
+            out.extend(bytes.iter().map(|&b| mulaw_to_linear(b) as f32 / 32768.0))
+        }
+        (Encoding::ALaw, 8) => {
+            out.extend(bytes.iter().map(|&b| alaw_to_linear(b) as f32 / 32768.0))
+        }
+        _ => unreachable!("format validated when the header was parsed"),
+    }
+}
+
+/// Streaming WAV decoder that pulls from a reader.
 #[derive(Debug)]
 pub struct WavReader<R> {
     reader: R,
@@ -158,52 +337,25 @@ pub struct WavReader<R> {
 impl<R: Read> WavReader<R> {
     /// Parse the header, leaving the reader at the first sample.
     pub fn new(mut reader: R) -> Result<Self, WavError> {
-        let mut riff = [0u8; 12];
-        if read_full(&mut reader, &mut riff)? != 12
-            || (&riff[0..4] != b"RIFF" && &riff[0..4] != b"RF64")
-            || &riff[8..12] != b"WAVE"
-        {
-            return Err(WavError::Invalid("missing RIFF/WAVE header"));
-        }
-
-        let mut spec = None;
+        let mut parser = HeaderParser::new();
+        let mut buf = [0u8; 4096];
         loop {
-            let mut head = [0u8; 8];
-            if read_full(&mut reader, &mut head)? != 8 {
-                return Err(WavError::Invalid("no data chunk"));
+            // Never read further than the parser can take, so the reader is
+            // left exactly at the first sample.
+            let want = parser.wanted().min(buf.len());
+            let got = read_full(&mut reader, &mut buf[..want])?;
+            let (used, start) = parser.feed(&buf[..got])?;
+            debug_assert_eq!(used, got);
+            if let Some((spec, remaining)) = start {
+                return Ok(Self {
+                    reader,
+                    spec,
+                    remaining,
+                    buf: Vec::new(),
+                });
             }
-            let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as u64;
-            match &head[0..4] {
-                b"fmt " => {
-                    if !(16..=4096).contains(&size) {
-                        return Err(WavError::Invalid("bad fmt chunk size"));
-                    }
-                    let mut fmt = vec![0u8; size as usize];
-                    if read_full(&mut reader, &mut fmt)? != fmt.len() {
-                        return Err(WavError::Invalid("truncated fmt chunk"));
-                    }
-                    if size % 2 == 1 {
-                        skip(&mut reader, 1)?;
-                    }
-                    spec = Some(parse_fmt(&fmt)?);
-                }
-                b"data" => {
-                    let spec = spec.ok_or(WavError::Invalid("data chunk before fmt chunk"))?;
-                    // Writers that do not know the length up front leave 0 or
-                    // all ones; in both cases read to the end of the input.
-                    let remaining = match size {
-                        0 | 0xffff_ffff => None,
-                        n => Some(n),
-                    };
-                    return Ok(Self {
-                        reader,
-                        spec,
-                        remaining,
-                        buf: Vec::new(),
-                    });
-                }
-                _ => skip(&mut reader, size + (size & 1))
-                    .map_err(|_| WavError::Invalid("truncated chunk"))?,
+            if got < want {
+                return Err(parser.end_of_input());
             }
         }
     }
@@ -239,50 +391,8 @@ impl<R: Read> WavReader<R> {
             }
         }
         let bytes = &self.buf[..got - got % bps];
-        let n = bytes.len() / bps;
-        out.reserve(n);
-        match (self.spec.encoding, self.spec.bits_per_sample) {
-            (Encoding::Pcm, 8) => out.extend(bytes.iter().map(|&b| (b as f32 - 128.0) / 128.0)),
-            (Encoding::Pcm, 16) => out.extend(
-                bytes
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
-            ),
-            (Encoding::Pcm, 24) => out.extend(
-                bytes
-                    .chunks_exact(3)
-                    .map(|b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0),
-            ),
-            (Encoding::Pcm, 32) => out.extend(
-                bytes
-                    .chunks_exact(4)
-                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0),
-            ),
-            (Encoding::Float, 32) => out.extend(bytes.chunks_exact(4).map(|b| {
-                let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                if v.is_finite() {
-                    v
-                } else {
-                    0.0
-                }
-            })),
-            (Encoding::Float, 64) => out.extend(bytes.chunks_exact(8).map(|b| {
-                let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
-                if v.is_finite() {
-                    v
-                } else {
-                    0.0
-                }
-            })),
-            (Encoding::MuLaw, 8) => {
-                out.extend(bytes.iter().map(|&b| mulaw_to_linear(b) as f32 / 32768.0))
-            }
-            (Encoding::ALaw, 8) => {
-                out.extend(bytes.iter().map(|&b| alaw_to_linear(b) as f32 / 32768.0))
-            }
-            _ => unreachable!("format validated when the header was parsed"),
-        }
-        Ok(n)
+        decode_samples(self.spec, bytes, out);
+        Ok(bytes.len() / bps)
     }
 
     /// Decode everything that is left.
@@ -293,6 +403,114 @@ impl<R: Read> WavReader<R> {
         }
         while self.read_samples(&mut out, 1 << 16)? > 0 {}
         Ok(out)
+    }
+}
+
+/// WAV decoder for input that arrives in pieces, such as a network body.
+/// Bytes are pushed in as they come; nothing but an incomplete sample frame
+/// is held back.
+///
+/// ```
+/// use quell::wav::{self, WavDecoder, WavSpec};
+///
+/// let bytes = wav::encode(WavSpec::pcm16(16_000, 1), &[0.0, 0.5, -0.5]).unwrap();
+/// let mut decoder = WavDecoder::new();
+/// let mut samples = Vec::new();
+/// for piece in bytes.chunks(7) {
+///     decoder.push(piece, &mut samples).unwrap();
+/// }
+/// decoder.finish().unwrap();
+/// assert_eq!(samples, [0.0, 0.5, -0.5]);
+/// ```
+#[derive(Debug)]
+pub struct WavDecoder {
+    header: HeaderParser,
+    start: Option<DataStart>,
+    /// Sample bytes still expected, when the header declares a length.
+    remaining: Option<u64>,
+    /// The front of a sample frame whose rest has not arrived yet.
+    partial: Vec<u8>,
+}
+
+impl Default for WavDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WavDecoder {
+    /// Create a decoder that expects the start of a WAV stream.
+    pub fn new() -> Self {
+        Self {
+            header: HeaderParser::new(),
+            start: None,
+            remaining: None,
+            partial: Vec::new(),
+        }
+    }
+
+    /// Format of the stream, known once the header has been pushed in.
+    pub fn spec(&self) -> Option<WavSpec> {
+        self.start.map(|(spec, _)| spec)
+    }
+
+    /// Total number of samples (across all channels) the header declares.
+    /// `None` before the header is complete and for streams of open length.
+    pub fn declared_samples(&self) -> Option<u64> {
+        let (spec, length) = self.start?;
+        length.map(|bytes| bytes / spec.bytes_per_sample() as u64)
+    }
+
+    /// Push the next bytes. Whole sample frames are decoded and appended,
+    /// interleaved, to `out`; the number of samples appended is returned.
+    /// Anything after the declared end of the samples is ignored.
+    pub fn push(&mut self, mut bytes: &[u8], out: &mut Vec<f32>) -> Result<usize, WavError> {
+        let (spec, _) = match self.start {
+            Some(start) => start,
+            None => {
+                let (used, start) = self.header.feed(bytes)?;
+                bytes = &bytes[used..];
+                match start {
+                    Some(start) => {
+                        self.start = Some(start);
+                        self.remaining = start.1;
+                        start
+                    }
+                    None => return Ok(0),
+                }
+            }
+        };
+        if let Some(left) = &mut self.remaining {
+            let take = (*left).min(bytes.len() as u64) as usize;
+            bytes = &bytes[..take];
+            *left -= take as u64;
+        }
+
+        let block = spec.bytes_per_sample() * spec.channels as usize;
+        let before = out.len();
+        if !self.partial.is_empty() {
+            let take = (block - self.partial.len()).min(bytes.len());
+            self.partial.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.partial.len() < block {
+                return Ok(0);
+            }
+            decode_samples(spec, &self.partial, out);
+            self.partial.clear();
+        }
+        let whole = bytes.len() - bytes.len() % block;
+        decode_samples(spec, &bytes[..whole], out);
+        self.partial.extend_from_slice(&bytes[whole..]);
+        Ok(out.len() - before)
+    }
+
+    /// Call when the input has ended. Fails if it ended before the samples
+    /// began; a stream cut short after that is accepted as it is.
+    pub fn finish(&self) -> Result<(), WavError> {
+        match self.start {
+            Some(_) => Ok(()),
+            None => Err(self.header.end_of_input()),
+        }
     }
 }
 
@@ -411,9 +629,29 @@ impl<W: Write> WavWriter<W> {
         })
     }
 
+    /// Start a WAV stream that will hold exactly `samples` samples (across
+    /// all channels), for sinks that cannot seek back to fix the header.
+    pub fn with_length(mut writer: W, spec: WavSpec, samples: u64) -> io::Result<Self> {
+        check_writable(spec)?;
+        let bytes = samples.saturating_mul(spec.bytes_per_sample() as u64);
+        write_header(&mut writer, spec, Some(bytes))?;
+        Ok(Self {
+            writer,
+            spec,
+            data_bytes: 0,
+            buf: Vec::new(),
+        })
+    }
+
     /// Format being written.
     pub fn spec(&self) -> WavSpec {
         self.spec
+    }
+
+    /// The underlying writer, for example to drain an in-memory buffer
+    /// between writes.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
     }
 
     /// Encode and write interleaved samples.
@@ -611,6 +849,126 @@ mod tests {
         let mut mp3 = encode(WavSpec::pcm16(8000, 1), &[0.0; 4]).unwrap();
         mp3[20] = 0x55; // MPEG layer 3 format tag
         assert!(matches!(decode(&mp3), Err(WavError::Unsupported(_))));
+    }
+
+    /// A header with an odd-sized chunk to skip and an extensible fmt chunk.
+    fn awkward_wav(data: &[u8], declared: u32) -> Vec<u8> {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF\0\0\0\0WAVE");
+        wav.extend_from_slice(b"LIST");
+        wav.extend_from_slice(&5u32.to_le_bytes());
+        wav.extend_from_slice(b"hello\0");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(&0xfffeu16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&64000u32.to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(&22u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(&3u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 14]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&declared.to_le_bytes());
+        wav.extend_from_slice(data);
+        wav
+    }
+
+    #[test]
+    fn push_decoder_matches_the_reader_however_the_bytes_are_cut() {
+        let samples = ramp(402);
+        let stereo16 = encode(WavSpec::pcm16(16000, 2), &samples).unwrap();
+        let data = &stereo16[44..];
+        let mut files = vec![
+            stereo16.clone(),
+            encode(WavSpec::float32(48000, 1), &samples).unwrap(),
+            encode(
+                WavSpec {
+                    bits_per_sample: 24,
+                    ..WavSpec::pcm16(44100, 2)
+                },
+                &samples,
+            )
+            .unwrap(),
+            awkward_wav(data, data.len() as u32),
+            // Open-ended length.
+            awkward_wav(data, 0xffff_ffff),
+        ];
+        // Declared length followed by a trailing chunk that is not audio.
+        let mut trailing = awkward_wav(data, data.len() as u32);
+        trailing.extend_from_slice(b"LIST\x04\0\0\0abcd");
+        files.push(trailing);
+
+        for (i, file) in files.iter().enumerate() {
+            let (spec, want) = decode(file).unwrap();
+            for piece in [1usize, 2, 3, 5, 7, 64, 1000, usize::MAX] {
+                let mut decoder = WavDecoder::new();
+                let mut got = Vec::new();
+                assert_eq!(decoder.spec(), None);
+                for chunk in file.chunks(piece.min(file.len())) {
+                    let before = got.len();
+                    let n = decoder.push(chunk, &mut got).unwrap();
+                    assert_eq!(n, got.len() - before);
+                    // Only whole sample frames ever come out.
+                    assert_eq!(got.len() % spec.channels as usize, 0);
+                }
+                decoder.finish().unwrap();
+                assert_eq!(decoder.spec(), Some(spec), "file {i}, pieces of {piece}");
+                assert_eq!(got, want, "file {i}, pieces of {piece}");
+            }
+        }
+
+        let mut decoder = WavDecoder::new();
+        decoder.push(&files[0], &mut Vec::new()).unwrap();
+        assert_eq!(decoder.declared_samples(), Some(samples.len() as u64));
+        let mut decoder = WavDecoder::new();
+        decoder.push(&files[4], &mut Vec::new()).unwrap();
+        assert_eq!(decoder.declared_samples(), None);
+    }
+
+    #[test]
+    fn push_decoder_reports_bad_and_incomplete_input() {
+        let mut out = Vec::new();
+        let mut decoder = WavDecoder::new();
+        assert!(matches!(
+            decoder.push(b"definitely not a wav file", &mut out),
+            Err(WavError::Invalid(_))
+        ));
+
+        // A header that stops short is only an error once the input ends.
+        let file = encode(WavSpec::pcm16(8000, 1), &ramp(8)).unwrap();
+        for cut in [0, 5, 12, 20, 40, 43] {
+            let mut decoder = WavDecoder::new();
+            assert_eq!(decoder.push(&file[..cut], &mut out).unwrap(), 0);
+            assert!(
+                matches!(decoder.finish(), Err(WavError::Invalid(_))),
+                "cut at {cut}"
+            );
+        }
+
+        // A stream cut in the middle of a sample frame keeps the whole frames.
+        let stereo = encode(WavSpec::pcm16(8000, 2), &ramp(8)).unwrap();
+        let mut decoder = WavDecoder::new();
+        out.clear();
+        decoder.push(&stereo[..44 + 11], &mut out).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn writer_with_a_known_length_needs_no_seek() {
+        let samples = ramp(100);
+        let mut bytes = Vec::new();
+        {
+            let spec = WavSpec::pcm16(16000, 1);
+            let mut writer = WavWriter::with_length(&mut bytes, spec, 100).unwrap();
+            writer.write_samples(&samples[..60]).unwrap();
+            writer.write_samples(&samples[60..]).unwrap();
+        }
+        assert_eq!(bytes, encode(WavSpec::pcm16(16000, 1), &samples).unwrap());
     }
 
     #[test]
