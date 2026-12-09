@@ -350,6 +350,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quell-ffi"
+version = "0.1.0"
+dependencies = [
+ "quell",
+]
+
+[[package]]
 name = "quell-server"
 version = "0.1.0"
 dependencies = [

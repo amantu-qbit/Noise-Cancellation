@@ -12,8 +12,9 @@ use std::sync::OnceLock;
 const SILENCE_POWER: f32 = 1e-14;
 
 /// Static gains applied to the lowest bins (0 and 50 Hz) when the high-pass
-/// option is on: removes DC and rumble without touching the fundamental of a
-/// low voice.
+/// option is on: cuts rumble without touching the fundamental of a low
+/// voice. A constant offset comes out 16 dB lower, not gone: the window
+/// spreads it over more bins than these two.
 const HIGH_PASS: [f32; 2] = [0.0, 0.5];
 
 /// The buffers a frame is worked on in are cut from one block of scratch
@@ -59,7 +60,7 @@ pub struct Config {
     /// the background in place and sound more natural; higher values are more
     /// aggressive.
     pub attenuation_limit_db: f32,
-    /// Remove DC and rumble below roughly 50 Hz.
+    /// Cut rumble below roughly 50 Hz, and most of a constant offset.
     pub high_pass: bool,
 }
 
@@ -230,6 +231,11 @@ impl Denoiser {
         Ok(())
     }
 
+    /// Turn the cut of rumble below 50 Hz on or off while running.
+    pub fn set_high_pass(&mut self, on: bool) {
+        self.config.high_pass = on;
+    }
+
     /// Run the portable code path even when a faster one is available.
     /// For tests and benchmarks.
     #[doc(hidden)]
@@ -317,6 +323,17 @@ impl Denoiser {
         self.dispatch(Io::Pcm16(input, output))
     }
 
+    /// Process one frame of 16-bit PCM in place.
+    ///
+    /// # Panics
+    /// If the slice is not exactly one frame long.
+    #[inline]
+    pub fn process_frame_i16_in_place(&mut self, frame: &mut [i16]) -> FrameInfo {
+        assert_eq!(frame.len(), self.frame_size(), "must be exactly one frame");
+        self.end_priming();
+        self.dispatch(Io::Pcm16InPlace(frame))
+    }
+
     /// Run one frame with scratch memory of the size its sample rate calls
     /// for.
     #[inline]
@@ -390,6 +407,10 @@ impl Denoiser {
                 pcm::i16_to_f32(input, pcm);
                 pcm
             }
+            Io::Pcm16InPlace(frame) => {
+                pcm::i16_to_f32(frame, pcm);
+                pcm
+            }
         };
         self.stft.analyze(input, re, im, transform);
         for k in 0..bins {
@@ -404,7 +425,7 @@ impl Denoiser {
         let (output, pcm_output): (&mut [f32], Option<&mut [i16]>) = match io {
             Io::Separate(_, output) => (output, None),
             Io::InPlace(frame) => (frame, None),
-            Io::Pcm16(_, output) => (pcm, Some(output)),
+            Io::Pcm16(_, output) | Io::Pcm16InPlace(output) => (pcm, Some(output)),
             Io::Observe(_) => return FrameInfo::default(),
         };
 
@@ -436,6 +457,7 @@ enum Io<'a> {
     Separate(&'a [f32], &'a mut [f32]),
     InPlace(&'a mut [f32]),
     Pcm16(&'a [i16], &'a mut [i16]),
+    Pcm16InPlace(&'a mut [i16]),
     /// Analysis only, to learn the noise floor.
     Observe(&'a [f32]),
 }

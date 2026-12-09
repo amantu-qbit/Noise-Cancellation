@@ -19,7 +19,7 @@ Without an output name, 'name.wav' is written to 'name.denoised.wav'.
 Options:
   -o, --output <file>       Output file
   -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
-      --no-high-pass        Keep DC and rumble below 50 Hz
+      --no-high-pass        Keep rumble below 50 Hz and constant offsets
       --prime <seconds>     Learn the noise from this much of the opening
                             before cleaning it [default: 3 for a file, 0 for
                             standard input]

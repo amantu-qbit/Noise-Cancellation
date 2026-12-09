@@ -1,0 +1,16 @@
+[package]
+name = "quell-ffi"
+description = "C interface to the Quell noise cancellation engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Builds libquell_ffi.so (or .dylib, .dll) and libquell_ffi.a; the header is
+# include/quell.h.
+[lib]
+name = "quell_ffi"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+quell.workspace = true

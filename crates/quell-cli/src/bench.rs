@@ -20,7 +20,7 @@ Options:
   -t, --threads <n>         Threads, each running its own set of streams
                             [default: 1]
   -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
-      --no-high-pass        Keep DC and rumble below 50 Hz
+      --no-high-pass        Keep rumble below 50 Hz and constant offsets
       --portable            Do not use SIMD variants picked at run time
   -h, --help                Show this help
 ";

@@ -15,7 +15,7 @@ Options:
   -c, --channels <n>        Interleaved channels [default: 1]
   -f, --format <fmt>        s16le or f32le [default: s16le]
   -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
-      --no-high-pass        Keep DC and rumble below 50 Hz
+      --no-high-pass        Keep rumble below 50 Hz and constant offsets
   -h, --help                Show this help
 
 Output is written as soon as each 10 ms frame is ready and trails the input

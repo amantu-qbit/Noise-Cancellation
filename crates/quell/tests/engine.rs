@@ -181,6 +181,41 @@ fn in_place_matches_out_of_place() {
         b.process_frame_in_place(&mut same);
         assert_eq!(out, same);
     }
+
+    // And for 16-bit samples.
+    let pcm: Vec<i16> = x.iter().map(|&v| quell::pcm::sample_to_i16(v)).collect();
+    let mut a = Denoiser::new(Config::new(rate)).unwrap();
+    let mut b = Denoiser::new(Config::new(rate)).unwrap();
+    let mut out = vec![0i16; hop];
+    for frame in pcm.chunks_exact(hop) {
+        a.process_frame_i16(frame, &mut out);
+        let mut same = frame.to_vec();
+        b.process_frame_i16_in_place(&mut same);
+        assert_eq!(out, same);
+    }
+}
+
+#[test]
+fn the_high_pass_can_be_switched_while_running() {
+    let rate = 16_000;
+    // The high-pass takes 16 dB off a constant offset, and nothing else off
+    // this input.
+    let x = vec![0.25f32; rate as usize];
+    let mut d = Denoiser::new(Config::new(rate).attenuation_limit_db(0.0)).unwrap();
+    let hop = d.frame_size();
+    let mut out = vec![0.0f32; hop];
+    let level = |d: &mut Denoiser, out: &mut Vec<f32>| {
+        for frame in x.chunks_exact(hop) {
+            d.process_frame(frame, out);
+        }
+        out.iter().map(|v| v.abs()).fold(0.0f32, f32::max)
+    };
+    let filtered = level(&mut d, &mut out);
+    assert!(filtered < 0.05, "most of the offset is removed: {filtered}");
+    d.set_high_pass(false);
+    let kept = level(&mut d, &mut out);
+    assert!((kept - 0.25).abs() < 1e-3, "and kept without it: {kept}");
+    assert!(!d.config().high_pass);
 }
 
 #[test]

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/quell",
     "crates/quell-cli",
+    "crates/quell-ffi",
     "crates/quell-server",
 ]
 

@@ -161,7 +161,7 @@ impl Query {
 pub struct EngineParams {
     /// Largest attenuation applied to noise, in dB.
     pub attenuation_db: f32,
-    /// Remove DC and rumble below 50 Hz.
+    /// Cut rumble below 50 Hz and most of a constant offset.
     pub high_pass: bool,
 }
 
