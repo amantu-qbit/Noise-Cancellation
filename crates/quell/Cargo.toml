@@ -12,3 +12,8 @@ path = "src/lib.rs"
 
 # Deliberately no dependencies: the engine is pure Rust + std.
 [dependencies]
+
+[lints.rust]
+# `--cfg quell_scalar` swaps the vector registers for plain arrays, to test
+# the code that other processors run.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(quell_scalar)'] }

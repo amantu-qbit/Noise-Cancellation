@@ -118,22 +118,29 @@ pub(crate) fn sum(x: &[f32]) -> f32 {
 #[inline(always)]
 pub(crate) fn sum_by(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> f32 {
     let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
+    let (a, a_rest) = a[..n].as_chunks::<8>();
+    let (b, b_rest) = b[..n].as_chunks::<8>();
     let mut acc = [0.0f32; 8];
-    let mut i = 0;
-    while i + 8 <= n {
+    for (x, y) in a.iter().zip(b) {
         for j in 0..8 {
-            acc[j] += f(a[i + j], b[i + j]);
+            acc[j] += f(x[j], y[j]);
         }
-        i += 8;
     }
     let mut total =
         ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
-    while i < n {
-        total += f(a[i], b[i]);
-        i += 1;
+    for (&x, &y) in a_rest.iter().zip(b_rest) {
+        total += f(x, y);
     }
     total
+}
+
+/// Arrays of per-bin state a stream carries, see [`State`].
+const STATE_ARRAYS: usize = 8;
+
+/// Floats of scratch memory that [`StatSuppressor::update`] borrows for a
+/// spectrum of `bins` bins.
+pub(crate) const fn scratch_len(bins: usize) -> usize {
+    3 * bins + 2 * GLOBAL_HALF_WIDTH
 }
 
 /// Per-stream state of the statistical suppressor.
@@ -142,18 +149,8 @@ pub(crate) struct StatSuppressor {
     bins: usize,
     /// Frames processed, wrapped so that period boundaries stay aligned.
     frames: u32,
-    /// Noise power estimate.
-    noise: Box<[f32]>,
-    /// Spectrum smoothed over time.
-    smooth: Box<[f32]>,
-    /// Minimum of `smooth` over the slow sliding window.
-    min: Box<[f32]>,
-    /// Minimum of `smooth` over the current period.
-    min_next: Box<[f32]>,
-    /// Minimum of `smooth` over the current candidate jump.
-    run_min: Box<[f32]>,
-    /// Noise estimate from just before the current candidate jump.
-    run_ref: Box<[f32]>,
+    /// Everything that is kept per bin, in one allocation.
+    state: Box<[f32]>,
     /// Length of the current candidate jump, in frames.
     run: u32,
     /// Lowest and highest mean log spectrum of the current candidate jump.
@@ -162,23 +159,53 @@ pub(crate) struct StatSuppressor {
     /// Spectral flux and level accumulated over the current candidate jump.
     run_flux: f32,
     run_level: f32,
-    /// Clean-speech power estimate of the previous frame.
-    clean: Box<[f32]>,
-    /// A-priori SNR of the previous frame.
-    xi: Box<[f32]>,
-    /// Time-smoothed a-priori SNR.
-    zeta: Box<[f32]>,
-    /// Scratch: speech-absence probability, then presence probability.
-    prob: Box<[f32]>,
-    /// Scratch: globally smoothed zeta.
-    global: Box<[f32]>,
-    /// Scratch: zeta with replicated edges.
-    padded: Box<[f32]>,
     window: [f32; GLOBAL_HALF_WIDTH + 1],
-    zeta_frame: f32,
-    zeta_peak: f32,
+    presence: FramePresence,
     floor: f32,
     ln_floor: f32,
+}
+
+/// The per-bin state, one slice of `bins` floats each.
+struct State<'a> {
+    /// Noise power estimate.
+    noise: &'a mut [f32],
+    /// Spectrum smoothed over time.
+    smooth: &'a mut [f32],
+    /// Minimum of `smooth` over the slow sliding window.
+    min: &'a mut [f32],
+    /// Minimum of `smooth` over the current period.
+    min_next: &'a mut [f32],
+    /// Minimum of `smooth` over the current candidate jump.
+    run_min: &'a mut [f32],
+    /// Noise estimate from just before the current candidate jump.
+    run_ref: &'a mut [f32],
+    /// Clean-speech power estimate of the previous frame.
+    clean: &'a mut [f32],
+    /// A-priori SNR smoothed over time, up to the previous frame.
+    zeta: &'a mut [f32],
+}
+
+impl<'a> State<'a> {
+    #[inline(always)]
+    fn of(state: &'a mut [f32], bins: usize) -> Self {
+        let (noise, rest) = state.split_at_mut(bins);
+        let (smooth, rest) = rest.split_at_mut(bins);
+        let (min, rest) = rest.split_at_mut(bins);
+        let (min_next, rest) = rest.split_at_mut(bins);
+        let (run_min, rest) = rest.split_at_mut(bins);
+        let (run_ref, rest) = rest.split_at_mut(bins);
+        let (clean, rest) = rest.split_at_mut(bins);
+        Self {
+            noise,
+            smooth,
+            min,
+            min_next,
+            run_min,
+            run_ref,
+            clean,
+            zeta: &mut rest[..bins],
+        }
+    }
 }
 
 impl StatSuppressor {
@@ -200,26 +227,14 @@ impl StatSuppressor {
         let mut this = Self {
             bins,
             frames: 0,
-            noise: vec![0.0; bins].into_boxed_slice(),
-            smooth: vec![0.0; bins].into_boxed_slice(),
-            min: vec![0.0; bins].into_boxed_slice(),
-            min_next: vec![0.0; bins].into_boxed_slice(),
-            run_min: vec![0.0; bins].into_boxed_slice(),
-            run_ref: vec![0.0; bins].into_boxed_slice(),
+            state: vec![0.0; STATE_ARRAYS * bins].into_boxed_slice(),
             run: 0,
             run_low: 0.0,
             run_high: 0.0,
             run_flux: 0.0,
             run_level: 0.0,
-            clean: vec![0.0; bins].into_boxed_slice(),
-            xi: vec![0.0; bins].into_boxed_slice(),
-            zeta: vec![0.0; bins].into_boxed_slice(),
-            prob: vec![0.0; bins].into_boxed_slice(),
-            global: vec![0.0; bins].into_boxed_slice(),
-            padded: vec![0.0; bins + 2 * w].into_boxed_slice(),
             window,
-            zeta_frame: 0.0,
-            zeta_peak: ZETA_PEAK_MIN,
+            presence: FramePresence::new(),
             floor: 1.0,
             ln_floor: 0.0,
         };
@@ -229,23 +244,22 @@ impl StatSuppressor {
     }
 
     pub(crate) fn reset(&mut self) {
+        let state = State::of(&mut self.state, self.bins);
+        state.noise.fill(POWER_FLOOR);
+        state.smooth.fill(POWER_FLOOR);
+        state.min.fill(POWER_FLOOR);
+        state.min_next.fill(POWER_FLOOR);
+        state.run_min.fill(POWER_FLOOR);
+        state.run_ref.fill(POWER_FLOOR);
+        state.clean.fill(0.0);
+        state.zeta.fill(XI_MIN);
         self.frames = 0;
-        self.noise.fill(POWER_FLOOR);
-        self.smooth.fill(POWER_FLOOR);
-        self.min.fill(POWER_FLOOR);
-        self.min_next.fill(POWER_FLOOR);
-        self.run_min.fill(POWER_FLOOR);
-        self.run_ref.fill(POWER_FLOOR);
         self.run = 0;
         self.run_low = 0.0;
         self.run_high = 0.0;
         self.run_flux = 0.0;
         self.run_level = 0.0;
-        self.clean.fill(0.0);
-        self.xi.fill(XI_MIN);
-        self.zeta.fill(XI_MIN);
-        self.zeta_frame = XI_MIN;
-        self.zeta_peak = ZETA_PEAK_MIN;
+        self.presence = FramePresence::new();
     }
 
     /// Set the smallest gain ever applied (linear amplitude); this is the
@@ -260,7 +274,7 @@ impl StatSuppressor {
     #[inline(always)]
     #[allow(dead_code)]
     pub(crate) fn noise(&self) -> &[f32] {
-        &self.noise
+        &self.state[..self.bins]
     }
 
     /// Advance the noise tracker by one frame of bin powers.
@@ -268,12 +282,15 @@ impl StatSuppressor {
     fn track_noise(&mut self, power: &[f32]) {
         let n = self.bins;
         let power = &power[..n];
-        let noise = &mut self.noise[..n];
-        let smooth = &mut self.smooth[..n];
-        let min = &mut self.min[..n];
-        let min_next = &mut self.min_next[..n];
-        let run_min = &mut self.run_min[..n];
-        let run_ref = &mut self.run_ref[..n];
+        let State {
+            noise,
+            smooth,
+            min,
+            min_next,
+            run_min,
+            run_ref,
+            ..
+        } = State::of(&mut self.state, n);
         let lo = DECISION_LOW_BIN.min(n - 1);
         let hi = DECISION_HIGH_BIN.min(n);
         let flux_lo = FLUX_LOW_BIN.clamp(lo, hi - 1);
@@ -401,44 +418,48 @@ impl StatSuppressor {
         }
     }
 
-    /// Speech-absence probability per bin, written to `self.prob`.
+    /// Take in one frame of bin powers for the noise estimate. This is the
+    /// first half of a frame; [`gains`](Self::gains) is the second, and is
+    /// left out where the frame is only listened to.
     #[inline(always)]
-    fn absence(&mut self) {
+    pub(crate) fn observe(&mut self, power: &[f32]) {
+        self.track_noise(power);
+    }
+
+    /// Both halves of a frame, see [`gains`](Self::gains).
+    #[cfg(test)]
+    pub(crate) fn update(&mut self, power: &[f32], gain: &mut [f32], scratch: &mut [f32]) -> f32 {
+        self.observe(power);
+        self.gains(power, gain, scratch)
+    }
+
+    /// Write the suppression gain of each bin for the frame of bin powers
+    /// that [`observe`](Self::observe) just took in. Returns the
+    /// power-weighted probability that the frame holds speech. `scratch`
+    /// lends [`scratch_len`] floats.
+    #[inline(always)]
+    pub(crate) fn gains(&mut self, power: &[f32], gain: &mut [f32], scratch: &mut [f32]) -> f32 {
         let n = self.bins;
         let w = GLOBAL_HALF_WIDTH;
-        let zeta = &mut self.zeta[..n];
-        let xi = &self.xi[..n];
-        for k in 0..n {
-            zeta[k] = ZETA_SMOOTH * zeta[k] + (1.0 - ZETA_SMOOTH) * xi[k];
-        }
-
-        // Frame-level presence with peak tracking.
         let lo = DECISION_LOW_BIN.min(n - 1);
         let hi = DECISION_HIGH_BIN.min(n);
-        let frame = sum(&zeta[lo..hi]) / (hi - lo) as f32;
-        let p_frame = if frame > ZETA_MIN {
-            if frame > self.zeta_frame {
-                self.zeta_peak = frame.clamp(ZETA_PEAK_MIN, ZETA_PEAK_MAX);
-                1.0
-            } else if frame <= self.zeta_peak * ZETA_MIN {
-                0.0
-            } else if frame >= self.zeta_peak * ZETA_MAX {
-                1.0
-            } else {
-                (frame / (self.zeta_peak * ZETA_MIN)).ln() * INV_LN_ZETA_RANGE
-            }
-        } else {
-            0.0
-        };
-        self.zeta_frame = frame;
 
-        // Frequency smoothing: 3 taps locally, 2w+1 taps globally.
-        let padded = &mut self.padded[..n + 2 * w];
+        let power = &power[..n];
+        let gain = &mut gain[..n];
+        let (prob, scratch) = scratch.split_at_mut(n);
+        let (global, scratch) = scratch.split_at_mut(n);
+        let padded = &mut scratch[..n + 2 * w];
+        let State {
+            noise, clean, zeta, ..
+        } = State::of(&mut self.state, n);
+        let p_frame = self.presence.update(sum(&zeta[lo..hi]) / (hi - lo) as f32);
+
+        // Speech-absence probability per bin, from the a-priori SNR smoothed
+        // over frequency: 3 taps locally, 2w+1 taps globally.
         padded[..w].fill(zeta[0]);
         padded[w..w + n].copy_from_slice(zeta);
         padded[w + n..].fill(zeta[n - 1]);
 
-        let global = &mut self.global[..n];
         let centre = self.window[w];
         for k in 0..n {
             global[k] = centre * padded[k + w];
@@ -452,44 +473,22 @@ impl StatSuppressor {
             }
         }
 
-        let prob = &mut self.prob[..n];
-        let left = &padded[w - 1..w - 1 + n];
-        let mid = &padded[w..w + n];
-        let right = &padded[w + 1..w + 1 + n];
-        for k in 0..n {
-            let local = 0.25 * (left[k] + right[k]) + 0.5 * mid[k];
-            let p_local = ((ln(local) - LN_ZETA_MIN) * INV_LN_ZETA_RANGE)
-                .max(0.0)
-                .min(1.0);
-            let p_global = ((ln(global[k]) - LN_ZETA_MIN) * INV_LN_ZETA_RANGE)
-                .max(0.0)
-                .min(1.0);
-            prob[k] = (1.0 - p_local * p_global * p_frame).min(Q_MAX);
+        {
+            let left = &padded[w - 1..w - 1 + n];
+            let mid = &padded[w..w + n];
+            let right = &padded[w + 1..w + 1 + n];
+            for k in 0..n {
+                let local = 0.25 * (left[k] + right[k]) + 0.5 * mid[k];
+                let p_local = ((ln(local) - LN_ZETA_MIN) * INV_LN_ZETA_RANGE)
+                    .max(0.0)
+                    .min(1.0);
+                let p_global = ((ln(global[k]) - LN_ZETA_MIN) * INV_LN_ZETA_RANGE)
+                    .max(0.0)
+                    .min(1.0);
+                prob[k] = (1.0 - p_local * p_global * p_frame).min(Q_MAX);
+            }
         }
-    }
 
-    /// Take in one frame of bin powers for the noise estimate alone, with
-    /// no gains computed.
-    #[inline(always)]
-    pub(crate) fn observe(&mut self, power: &[f32]) {
-        self.track_noise(power);
-    }
-
-    /// Process one frame of bin powers and write the suppression gain for
-    /// each bin. Returns the power-weighted probability that the frame holds
-    /// speech.
-    #[inline(always)]
-    pub(crate) fn update(&mut self, power: &[f32], gain: &mut [f32]) -> f32 {
-        let n = self.bins;
-        self.track_noise(power);
-        self.absence();
-
-        let power = &power[..n];
-        let gain = &mut gain[..n];
-        let noise = &self.noise[..n];
-        let clean = &mut self.clean[..n];
-        let xi_state = &mut self.xi[..n];
-        let prob = &mut self.prob[..n];
         // While the noise estimate is still a guess the suppression is held
         // back and deepens over the start-up, so that a stream which opens
         // with speech loses little of it.
@@ -511,7 +510,8 @@ impl StatSuppressor {
             // Gain under the hypothesis that speech is present.
             let g1 = (wiener * exp(0.5 * e1)).min(1.0);
             clean[k] = g1 * g1 * power[k];
-            xi_state[k] = xi;
+            // The next frame's presence decision starts from this SNR.
+            zeta[k] = ZETA_SMOOTH * zeta[k] + (1.0 - ZETA_SMOOTH) * xi;
 
             let q = prob[k];
             let p = 1.0 / (1.0 + q / (1.0 - q) * (1.0 + xi) * ev);
@@ -522,8 +522,6 @@ impl StatSuppressor {
         // Share of the frame's energy that is estimated to be speech, over
         // the decision band, turned into a probability: even odds are
         // reached when speech is 10 dB below the noise.
-        let lo = DECISION_LOW_BIN.min(n - 1);
-        let hi = DECISION_HIGH_BIN.min(n);
         let speech = sum_by(&prob[lo..hi], &clean[lo..hi], |p, c| p * c);
         let total = sum(&power[lo..hi]);
         if total > 0.0 {
@@ -532,6 +530,46 @@ impl StatSuppressor {
         } else {
             0.0
         }
+    }
+}
+
+/// Speech presence of a whole frame, from the mean over the band of the
+/// smoothed a-priori SNR and the peak that mean has come down from.
+#[derive(Clone, Copy, Debug)]
+struct FramePresence {
+    /// The mean of the previous frame.
+    frame: f32,
+    /// The peak the mean is measured against while it falls.
+    peak: f32,
+}
+
+impl FramePresence {
+    fn new() -> Self {
+        Self {
+            frame: XI_MIN,
+            peak: ZETA_PEAK_MIN,
+        }
+    }
+
+    /// The probability for a frame whose mean is `frame`.
+    #[inline(always)]
+    fn update(&mut self, frame: f32) -> f32 {
+        let p = if frame > ZETA_MIN {
+            if frame > self.frame {
+                self.peak = frame.clamp(ZETA_PEAK_MIN, ZETA_PEAK_MAX);
+                1.0
+            } else if frame <= self.peak * ZETA_MIN {
+                0.0
+            } else if frame >= self.peak * ZETA_MAX {
+                1.0
+            } else {
+                (frame / (self.peak * ZETA_MIN)).ln() * INV_LN_ZETA_RANGE
+            }
+        } else {
+            0.0
+        };
+        self.frame = frame;
+        p
     }
 }
 
@@ -570,13 +608,14 @@ mod tests {
         let mut rng = Rng(11);
         let mut power = vec![0.0f32; bins];
         let mut gain = vec![0.0f32; bins];
+        let mut scratch = vec![f32::NAN; scratch_len(bins)];
         let mut mean = 0.0f64;
         let mut count = 0u32;
         for frame in 0..600 {
             for p in power.iter_mut() {
                 *p = level * rng.exponential();
             }
-            s.update(&power, &mut gain);
+            s.update(&power, &mut gain, &mut scratch);
             if frame >= 200 {
                 mean += s.noise().iter().map(|&v| v as f64).sum::<f64>() / bins as f64;
                 count += 1;
@@ -594,6 +633,7 @@ mod tests {
         let mut rng = Rng(5);
         let mut power = vec![0.0f32; bins];
         let mut gain = vec![0.0f32; bins];
+        let mut scratch = vec![f32::NAN; scratch_len(bins)];
         let mut worst = 0.0f32;
         let mut mean = 0.0f64;
         let mut count = 0u32;
@@ -601,7 +641,7 @@ mod tests {
             for p in power.iter_mut() {
                 *p = 1e-5 * rng.exponential();
             }
-            let speech = s.update(&power, &mut gain);
+            let speech = s.update(&power, &mut gain, &mut scratch);
             if frame >= 100 {
                 assert!(speech < 0.5, "noise flagged as speech: {speech}");
                 for &g in gain.iter() {
@@ -623,6 +663,7 @@ mod tests {
         let mut rng = Rng(21);
         let mut power = vec![0.0f32; bins];
         let mut gain = vec![0.0f32; bins];
+        let mut scratch = vec![f32::NAN; scratch_len(bins)];
         // Noise only, then a 30 dB "voice" harmonic stack that comes and goes.
         for frame in 0..500 {
             for p in power.iter_mut() {
@@ -634,7 +675,7 @@ mod tests {
                     power[k] += 1e-3;
                 }
             }
-            let speech = s.update(&power, &mut gain);
+            let speech = s.update(&power, &mut gain, &mut scratch);
             if voiced && frame % 20 >= 3 {
                 for k in (4..60).step_by(4) {
                     assert!(gain[k] > 0.9, "frame {frame} bin {k}: gain {}", gain[k]);
@@ -651,12 +692,13 @@ mod tests {
         let mut rng = Rng(8);
         let mut power = vec![0.0f32; bins];
         let mut gain = vec![0.0f32; bins];
+        let mut scratch = vec![f32::NAN; scratch_len(bins)];
         let mut feed = |s: &mut StatSuppressor, level: f32, frames: usize| {
             for _ in 0..frames {
                 for p in power.iter_mut() {
                     *p = level * rng.exponential();
                 }
-                s.update(&power, &mut gain);
+                s.update(&power, &mut gain, &mut scratch);
             }
         };
         feed(&mut s, 1e-7, 200);

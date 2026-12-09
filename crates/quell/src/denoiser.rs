@@ -1,10 +1,9 @@
 //! The frame-level noise suppressor.
 
 use crate::fastmath::db_to_amplitude;
-use crate::fft::Complex;
 use crate::pcm;
-use crate::spectral::{sum, StatSuppressor};
-use crate::stft::{Plan, Stft};
+use crate::spectral::{self, sum, StatSuppressor};
+use crate::stft::{self, Plan, Stft};
 use crate::Error;
 use std::sync::OnceLock;
 
@@ -16,6 +15,38 @@ const SILENCE_POWER: f32 = 1e-14;
 /// option is on: removes DC and rumble without touching the fundamental of a
 /// low voice.
 const HIGH_PASS: [f32; 2] = [0.0, 0.5];
+
+/// The buffers a frame is worked on in are cut from one block of scratch
+/// memory on multiples of this many floats, so that each starts on a cache
+/// line.
+const ALIGN: usize = 16;
+
+const fn aligned(len: usize) -> usize {
+    len.next_multiple_of(ALIGN)
+}
+
+/// Floats of scratch memory that one frame of `hop` samples is worked on in:
+/// the spectrum, its power, the gains, a frame of samples, and what the
+/// transform and the suppressor borrow.
+const fn scratch_len(hop: usize) -> usize {
+    let bins = hop + 1;
+    4 * aligned(bins)
+        + aligned(hop)
+        + aligned(stft::scratch_len(hop))
+        + aligned(spectral::scratch_len(bins))
+}
+
+/// Up to 48 kHz the scratch memory is taken from the stack, where every
+/// stream on a thread shares it and it stays in the cache: 9 KiB up to
+/// 16 kHz, 18 KiB up to 32 kHz and 27 KiB up to 48 kHz. Streams at higher
+/// rates carry their own.
+const STACK_SMALL: usize = scratch_len(160);
+const STACK_MEDIUM: usize = scratch_len(320);
+const STACK_LARGE: usize = scratch_len(480);
+
+/// Scratch memory on the stack.
+#[repr(align(64))]
+struct OnStack<const LEN: usize>([f32; LEN]);
 
 /// Settings for a [`Denoiser`].
 #[derive(Clone, Debug, PartialEq)]
@@ -136,11 +167,10 @@ pub fn simd_backend() -> &'static str {
 pub struct Denoiser {
     config: Config,
     stft: Stft,
-    spectrum: Box<[Complex]>,
-    power: Box<[f32]>,
-    gain: Box<[f32]>,
     stat: StatSuppressor,
-    pcm: Box<[f32]>,
+    /// Scratch memory of a stream whose frames are too large for the stack;
+    /// empty otherwise.
+    scratch: Box<[f32]>,
     kernel: Kernel,
     /// Set while [`prime`](Self::prime) has the analysis state in use.
     priming: bool,
@@ -152,15 +182,16 @@ impl Denoiser {
         config.validate()?;
         let plan = Plan::get(config.sample_rate)?;
         let bins = plan.bins();
-        let hop = plan.hop();
+        let need = scratch_len(plan.hop());
         let floor = db_to_amplitude(-config.attenuation_limit_db);
         Ok(Self {
             stft: Stft::new(plan),
-            spectrum: vec![Complex::ZERO; bins].into_boxed_slice(),
-            power: vec![0.0; bins].into_boxed_slice(),
-            gain: vec![1.0; bins].into_boxed_slice(),
             stat: StatSuppressor::new(bins, floor),
-            pcm: vec![0.0; hop].into_boxed_slice(),
+            scratch: if need > STACK_LARGE {
+                vec![0.0; need].into_boxed_slice()
+            } else {
+                Box::default()
+            },
             kernel: kernel(),
             priming: false,
             config,
@@ -210,7 +241,6 @@ impl Denoiser {
     pub fn reset(&mut self) {
         self.stft.reset();
         self.stat.reset();
-        self.gain.fill(1.0);
         self.priming = false;
     }
 
@@ -287,99 +317,117 @@ impl Denoiser {
         self.dispatch(Io::Pcm16(input, output))
     }
 
+    /// Run one frame with scratch memory of the size its sample rate calls
+    /// for.
     #[inline]
     fn dispatch(&mut self, io: Io<'_>) -> FrameInfo {
-        match self.kernel {
-            Kernel::Portable => self.run_portable(io),
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: this variant is only selected after the CPU reported
-            // AVX2 and FMA support.
-            Kernel::Avx2 => unsafe { self.run_avx2(io) },
+        let need = scratch_len(self.frame_size());
+        if need <= STACK_SMALL {
+            self.on_stack::<STACK_SMALL>(io)
+        } else if need <= STACK_MEDIUM {
+            self.on_stack::<STACK_MEDIUM>(io)
+        } else if need <= STACK_LARGE {
+            self.on_stack::<STACK_LARGE>(io)
+        } else {
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let info = self.frame(io, &mut scratch);
+            self.scratch = scratch;
+            info
         }
     }
 
-    fn run_portable(&mut self, io: Io<'_>) -> FrameInfo {
-        self.run(io)
+    /// Not inlined, so that a call takes no more stack than its own size
+    /// needs.
+    #[inline(never)]
+    fn on_stack<const LEN: usize>(&mut self, io: Io<'_>) -> FrameInfo {
+        let mut scratch = OnStack([0.0f32; LEN]);
+        self.frame(io, &mut scratch.0)
+    }
+
+    #[inline(always)]
+    fn frame(&mut self, io: Io<'_>, scratch: &mut [f32]) -> FrameInfo {
+        match self.kernel {
+            Kernel::Portable => self.frame_portable(io, scratch),
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: this variant is only selected after the CPU reported
+            // AVX2 and FMA support.
+            Kernel::Avx2 => unsafe { self.frame_avx2(io, scratch) },
+        }
+    }
+
+    #[inline(never)]
+    fn frame_portable(&mut self, io: Io<'_>, scratch: &mut [f32]) -> FrameInfo {
+        self.run(io, scratch)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn run_avx2(&mut self, io: Io<'_>) -> FrameInfo {
-        self.run(io)
+    unsafe fn frame_avx2(&mut self, io: Io<'_>, scratch: &mut [f32]) -> FrameInfo {
+        self.run(io, scratch)
     }
 
     /// The whole per-frame pipeline. It is force-inlined into each variant
-    /// above so that the compiler vectorises it for that instruction set.
+    /// above so that the compiler vectorises it for that instruction set,
+    /// and written so that each stage appears in it once.
     #[inline(always)]
-    fn run(&mut self, io: Io<'_>) -> FrameInfo {
-        match io {
-            Io::Separate(input, output) => {
-                self.stft.analyze(input, &mut self.spectrum);
-                let info = self.suppress();
-                self.stft.synthesize(&self.spectrum, output);
-                info
-            }
-            Io::InPlace(frame) => {
-                self.stft.analyze(frame, &mut self.spectrum);
-                let info = self.suppress();
-                self.stft.synthesize(&self.spectrum, frame);
-                info
-            }
-            Io::Pcm16(input, output) => {
-                pcm::i16_to_f32(input, &mut self.pcm);
-                self.stft.analyze(&self.pcm, &mut self.spectrum);
-                let info = self.suppress();
-                self.stft.synthesize(&self.spectrum, &mut self.pcm);
-                pcm::f32_to_i16(&self.pcm, output);
-                info
-            }
-            Io::Observe(input) => {
-                self.stft.analyze(input, &mut self.spectrum);
-                let bins = self.spectrum.len();
-                let spectrum = &self.spectrum[..bins];
-                let power = &mut self.power[..bins];
-                for k in 0..bins {
-                    power[k] = spectrum[k].norm_sqr();
-                }
-                if sum(power) > SILENCE_POWER * bins as f32 {
-                    self.stat.observe(power);
-                }
-                FrameInfo {
-                    speech_probability: 0.0,
-                }
-            }
-        }
-    }
+    fn run(&mut self, io: Io<'_>, scratch: &mut [f32]) -> FrameInfo {
+        let hop = self.stft.plan().hop();
+        let bins = hop + 1;
+        let (re, scratch) = scratch.split_at_mut(aligned(bins));
+        let (im, scratch) = scratch.split_at_mut(aligned(bins));
+        let (power, scratch) = scratch.split_at_mut(aligned(bins));
+        let (gain, scratch) = scratch.split_at_mut(aligned(bins));
+        let (pcm, scratch) = scratch.split_at_mut(aligned(hop));
+        let (transform, suppressor) = scratch.split_at_mut(aligned(stft::scratch_len(hop)));
+        let (re, im) = (&mut re[..bins], &mut im[..bins]);
+        let (power, gain) = (&mut power[..bins], &mut gain[..bins]);
+        let pcm = &mut pcm[..hop];
 
-    /// Estimate and apply the per-bin gains to `self.spectrum`.
-    #[inline(always)]
-    fn suppress(&mut self) -> FrameInfo {
-        let bins = self.spectrum.len();
-        let spectrum = &mut self.spectrum[..bins];
-        let power = &mut self.power[..bins];
-        let gain = &mut self.gain[..bins];
-
+        let input: &[f32] = match &io {
+            Io::Separate(input, _) | Io::Observe(input) => input,
+            Io::InPlace(frame) => frame,
+            Io::Pcm16(input, _) => {
+                pcm::i16_to_f32(input, pcm);
+                pcm
+            }
+        };
+        self.stft.analyze(input, re, im, transform);
         for k in 0..bins {
-            power[k] = spectrum[k].norm_sqr();
+            power[k] = re[k] * re[k] + im[k] * im[k];
         }
 
-        let speech_probability = if sum(power) <= SILENCE_POWER * bins as f32 {
+        // Digital silence is passed through and teaches nothing.
+        let silent = sum(power) <= SILENCE_POWER * bins as f32;
+        if !silent {
+            self.stat.observe(power);
+        }
+        let (output, pcm_output): (&mut [f32], Option<&mut [i16]>) = match io {
+            Io::Separate(_, output) => (output, None),
+            Io::InPlace(frame) => (frame, None),
+            Io::Pcm16(_, output) => (pcm, Some(output)),
+            Io::Observe(_) => return FrameInfo::default(),
+        };
+
+        let speech_probability = if silent {
             gain.fill(1.0);
             0.0
         } else {
-            self.stat.update(power, gain)
+            self.stat.gains(power, gain, suppressor)
         };
-
         if self.config.high_pass {
             for (g, &h) in gain.iter_mut().zip(HIGH_PASS.iter()) {
                 *g *= h;
             }
         }
-
         for k in 0..bins {
-            spectrum[k] = spectrum[k].scale(gain[k]);
+            re[k] *= gain[k];
+            im[k] *= gain[k];
         }
 
+        self.stft.synthesize(re, im, output, transform);
+        if let Some(pcm_output) = pcm_output {
+            pcm::f32_to_i16(output, pcm_output);
+        }
         FrameInfo { speech_probability }
     }
 }

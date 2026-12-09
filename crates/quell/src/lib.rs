@@ -36,6 +36,7 @@ mod denoiser;
 pub mod fastmath;
 pub mod fft;
 pub mod pcm;
+mod simd;
 mod spectral;
 pub mod stft;
 mod stream;

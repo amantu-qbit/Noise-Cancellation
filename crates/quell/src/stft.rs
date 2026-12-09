@@ -10,7 +10,7 @@
 //! sample rate for the same physical signal: a tone or a noise floor measures
 //! the same at 8 kHz as at 48 kHz.
 
-use crate::fft::{Complex, RealFft};
+use crate::fft::RealFft;
 use crate::Error;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -96,6 +96,19 @@ impl Plan {
     pub fn bins(&self) -> usize {
         self.hop + 1
     }
+
+    /// Floats of scratch memory that [`Stft::analyze`] and
+    /// [`Stft::synthesize`] borrow for the length of the call.
+    #[inline(always)]
+    pub fn scratch_len(&self) -> usize {
+        scratch_len(self.hop)
+    }
+}
+
+/// Scratch memory for a frame of `hop` samples: the windowed frame and the
+/// work area of the transform.
+pub const fn scratch_len(hop: usize) -> usize {
+    2 * hop + RealFft::scratch_len_for(2 * hop)
 }
 
 /// Whether `sample_rate` can be processed.
@@ -103,14 +116,14 @@ pub fn is_supported_sample_rate(sample_rate: u32) -> bool {
     Plan::get(sample_rate).is_ok()
 }
 
-/// Per-stream analysis/synthesis state.
+/// Per-stream analysis/synthesis state: 20 ms of audio. Everything else a
+/// frame needs is scratch memory that the caller lends.
 #[derive(Debug)]
 pub struct Stft {
     plan: Arc<Plan>,
-    prev: Box<[f32]>,
-    overlap: Box<[f32]>,
-    time: Box<[f32]>,
-    work: Box<[Complex]>,
+    /// The previous hop of input, then the second half of the previous
+    /// output frame.
+    history: Box<[f32]>,
 }
 
 impl Stft {
@@ -118,10 +131,7 @@ impl Stft {
         let hop = plan.hop;
         Self {
             plan,
-            prev: vec![0.0; hop].into_boxed_slice(),
-            overlap: vec![0.0; hop].into_boxed_slice(),
-            time: vec![0.0; 2 * hop].into_boxed_slice(),
-            work: vec![Complex::ZERO; hop].into_boxed_slice(),
+            history: vec![0.0; 2 * hop].into_boxed_slice(),
         }
     }
 
@@ -132,27 +142,28 @@ impl Stft {
 
     /// Forget all buffered audio.
     pub fn reset(&mut self) {
-        self.prev.fill(0.0);
-        self.overlap.fill(0.0);
+        self.history.fill(0.0);
     }
 
     /// Consume one hop of input and produce the spectrum of the frame ending
-    /// at its last sample. `input.len() == hop`, `spectrum.len() == hop + 1`.
+    /// at its last sample, as `hop + 1` real and imaginary parts.
+    ///
+    /// # Panics
+    /// If `input` is not one hop, `re` or `im` not `hop + 1` long, or
+    /// `scratch` shorter than [`Plan::scratch_len`].
     #[inline(always)]
-    pub fn analyze(&mut self, input: &[f32], spectrum: &mut [Complex]) {
-        let hop = self.plan.hop;
+    pub fn analyze(&mut self, input: &[f32], re: &mut [f32], im: &mut [f32], scratch: &mut [f32]) {
+        let plan = &*self.plan;
+        let hop = plan.hop;
         assert_eq!(input.len(), hop);
-        let (w_old, w_new) = self.plan.analysis.split_at(hop);
-        let (t_old, t_new) = self.time.split_at_mut(hop);
-        for ((t, &x), &w) in t_old.iter_mut().zip(self.prev.iter()).zip(w_old) {
+        let (time, scratch) = scratch.split_at_mut(2 * hop);
+        let prev = &mut self.history[..hop];
+        let (w_old, w_new) = plan.analysis.split_at(hop);
+        let (t_old, t_new) = time.split_at_mut(hop);
+        for ((t, &x), &w) in t_old.iter_mut().zip(prev.iter()).zip(w_old) {
             *t = x * w;
         }
-        for (((t, p), &x), &w) in t_new
-            .iter_mut()
-            .zip(self.prev.iter_mut())
-            .zip(input)
-            .zip(w_new)
-        {
+        for (((t, p), &x), &w) in t_new.iter_mut().zip(prev.iter_mut()).zip(input).zip(w_new) {
             // Keep NaN, infinity and absurd levels out of the filter state.
             let x = if x.is_finite() {
                 x.max(-MAX_SAMPLE).min(MAX_SAMPLE)
@@ -162,29 +173,28 @@ impl Stft {
             *p = x;
             *t = x * w;
         }
-        self.plan.rfft.forward(&self.time, spectrum, &mut self.work);
+        plan.rfft.forward(time, re, im, scratch);
     }
 
     /// Turn a spectrum back into one hop of output. The output is the input
     /// from one hop earlier (10 ms of delay).
+    ///
+    /// # Panics
+    /// As [`analyze`](Self::analyze).
     #[inline(always)]
-    pub fn synthesize(&mut self, spectrum: &[Complex], output: &mut [f32]) {
-        let hop = self.plan.hop;
+    pub fn synthesize(&mut self, re: &[f32], im: &[f32], output: &mut [f32], scratch: &mut [f32]) {
+        let plan = &*self.plan;
+        let hop = plan.hop;
         assert_eq!(output.len(), hop);
-        self.plan
-            .rfft
-            .inverse(spectrum, &mut self.time, &mut self.work);
-        let (w_old, w_new) = self.plan.synthesis.split_at(hop);
-        let (t_old, t_new) = self.time.split_at(hop);
-        for (((o, &t), &w), &tail) in output
-            .iter_mut()
-            .zip(t_old)
-            .zip(w_old)
-            .zip(self.overlap.iter())
-        {
+        let (time, scratch) = scratch.split_at_mut(2 * hop);
+        plan.rfft.inverse(re, im, time, scratch);
+        let overlap = &mut self.history[hop..];
+        let (w_old, w_new) = plan.synthesis.split_at(hop);
+        let (t_old, t_new) = time.split_at(hop);
+        for (((o, &t), &w), &tail) in output.iter_mut().zip(t_old).zip(w_old).zip(overlap.iter()) {
             *o = tail + t * w;
         }
-        for ((tail, &t), &w) in self.overlap.iter_mut().zip(t_new).zip(w_new) {
+        for ((tail, &t), &w) in overlap.iter_mut().zip(t_new).zip(w_new) {
             *tail = t * w;
         }
     }
@@ -224,10 +234,12 @@ mod tests {
             let mut stft = Stft::new(plan.clone());
             let x = noise(hop * 12, &mut seed);
             let mut y = vec![0.0f32; x.len()];
-            let mut spec = vec![Complex::ZERO; plan.bins()];
+            let mut re = vec![0.0f32; plan.bins()];
+            let mut im = vec![0.0f32; plan.bins()];
+            let mut scratch = vec![f32::NAN; plan.scratch_len()];
             for (i, o) in x.chunks_exact(hop).zip(y.chunks_exact_mut(hop)) {
-                stft.analyze(i, &mut spec);
-                stft.synthesize(&spec, o);
+                stft.analyze(i, &mut re, &mut im, &mut scratch);
+                stft.synthesize(&re, &im, o, &mut scratch);
             }
             for n in hop..x.len() {
                 assert!(
@@ -248,14 +260,16 @@ mod tests {
             let plan = Plan::get(rate).unwrap();
             let hop = plan.hop();
             let mut stft = Stft::new(plan.clone());
-            let mut spec = vec![Complex::ZERO; plan.bins()];
+            let mut re = vec![0.0f32; plan.bins()];
+            let mut im = vec![0.0f32; plan.bins()];
+            let mut scratch = vec![0.0f32; plan.scratch_len()];
             let tone: Vec<f32> = (0..hop * 4)
                 .map(|n| (2.0 * PI * 1000.0 * n as f64 / rate as f64).sin() as f32 * 0.5)
                 .collect();
             for frame in tone.chunks_exact(hop) {
-                stft.analyze(frame, &mut spec);
+                stft.analyze(frame, &mut re, &mut im, &mut scratch);
             }
-            let power = spec[20].norm_sqr();
+            let power = re[20] * re[20] + im[20] * im[20];
             match reference {
                 None => reference = Some(power),
                 Some(r) => assert!(
