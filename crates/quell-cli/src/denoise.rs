@@ -1,0 +1,244 @@
+//! `quell denoise`: clean up a WAV file or WAV stream.
+
+use crate::args::{is_option, Args, Result};
+use quell::wav::{WavReader, WavSpec, WavWriter};
+use quell::{Alignment, Config, MultiChannelDenoiser};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, StdoutLock, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const HELP: &str = "\
+Remove background noise from a WAV file.
+
+Usage: quell denoise [options] <input.wav> [output.wav]
+
+Use '-' to read from standard input or write to standard output.
+Without an output name, 'name.wav' is written to 'name.denoised.wav'.
+
+Options:
+  -o, --output <file>       Output file
+  -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
+      --no-high-pass        Keep DC and rumble below 50 Hz
+  -q, --quiet               Do not print a summary
+  -h, --help                Show this help
+
+Input may be 8/16/24/32-bit PCM, float, A-law or mu-law, with any number of
+channels, at 8, 16, 24, 32, 44.1 or 48 kHz.
+";
+
+/// Shared options that shape the suppressor.
+pub struct EngineOptions {
+    pub attenuation_db: f32,
+    pub high_pass: bool,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            attenuation_db: Config::DEFAULT_ATTENUATION_LIMIT_DB,
+            high_pass: true,
+        }
+    }
+}
+
+impl EngineOptions {
+    /// Consume `arg` if it is an engine option.
+    pub fn accept(&mut self, arg: &str, args: &mut Args) -> Result<bool> {
+        match arg {
+            "-a" | "--attenuation" => self.attenuation_db = args.parse(arg)?,
+            "--no-high-pass" => self.high_pass = false,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub fn config(&self, sample_rate: u32) -> Config {
+        Config::new(sample_rate)
+            .attenuation_limit_db(self.attenuation_db)
+            .high_pass(self.high_pass)
+    }
+}
+
+enum Sink<'a> {
+    File(WavWriter<BufWriter<File>>),
+    Pipe(WavWriter<BufWriter<StdoutLock<'a>>>),
+}
+
+impl Sink<'_> {
+    fn write(&mut self, samples: &[f32]) -> io::Result<()> {
+        match self {
+            Sink::File(w) => w.write_samples(samples),
+            Sink::Pipe(w) => w.write_samples(samples),
+        }
+    }
+
+    fn close(self) -> io::Result<()> {
+        match self {
+            Sink::File(w) => w.finalize()?.flush(),
+            Sink::Pipe(mut w) => w.flush(),
+        }
+    }
+}
+
+fn default_output(input: &str) -> PathBuf {
+    let path = Path::new(input);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    path.with_file_name(format!("{stem}.denoised.wav"))
+}
+
+/// Result of processing one stream.
+pub struct Summary {
+    pub spec: WavSpec,
+    pub sample_frames: u64,
+    pub processing: Duration,
+}
+
+impl Summary {
+    pub fn audio_seconds(&self) -> f64 {
+        self.sample_frames as f64 / self.spec.sample_rate as f64
+    }
+}
+
+/// Denoise everything from `reader` into `write`, in bounded memory.
+pub fn process<R: Read>(
+    reader: &mut WavReader<R>,
+    options: &EngineOptions,
+    mut write: impl FnMut(&[f32]) -> io::Result<()>,
+) -> Result<Summary> {
+    let spec = reader.spec();
+    let channels = spec.channels as usize;
+    let mut denoiser = MultiChannelDenoiser::new(
+        options.config(spec.sample_rate),
+        channels,
+        Alignment::Aligned,
+    )
+    .map_err(|e| match e {
+        quell::Error::UnsupportedSampleRate(rate) => format!(
+            "{e}\nresample first, for example: ffmpeg -i in.wav -ar {} out.wav",
+            if rate < 12_000 {
+                8_000
+            } else if rate < 20_000 {
+                16_000
+            } else {
+                48_000
+            }
+        ),
+        other => other.to_string(),
+    })?;
+
+    // Work in 100 ms blocks.
+    let block = (spec.sample_rate as usize / 10).max(1) * channels;
+    let mut input = Vec::with_capacity(block);
+    let mut output = Vec::with_capacity(block * 2);
+    let mut sample_frames = 0u64;
+    let mut processing = Duration::ZERO;
+    loop {
+        input.clear();
+        let n = reader.read_samples(&mut input, block)?;
+        if n == 0 {
+            break;
+        }
+        // A file cut off in the middle of a sample frame loses that frame.
+        let whole = n - n % channels;
+        output.clear();
+        let started = Instant::now();
+        denoiser.process(&input[..whole], &mut output);
+        processing += started.elapsed();
+        write(&output)?;
+        sample_frames += (whole / channels) as u64;
+    }
+    output.clear();
+    let started = Instant::now();
+    denoiser.finish(&mut output);
+    processing += started.elapsed();
+    write(&output)?;
+
+    Ok(Summary {
+        spec,
+        sample_frames,
+        processing,
+    })
+}
+
+pub fn run(mut args: Args) -> Result<()> {
+    let mut options = EngineOptions::default();
+    let mut input = None;
+    let mut output = None;
+    let mut quiet = false;
+    while let Some(arg) = args.next() {
+        if options.accept(&arg, &mut args)? {
+            continue;
+        }
+        match arg.as_str() {
+            "-o" | "--output" => output = Some(args.value(&arg)?),
+            "-q" | "--quiet" => quiet = true,
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(());
+            }
+            s if is_option(s) => return Err(format!("unknown option '{s}'").into()),
+            _ if input.is_none() => input = Some(arg),
+            _ if output.is_none() => output = Some(arg),
+            _ => return Err("too many arguments".into()),
+        }
+    }
+    let input = input.ok_or("missing input file (see 'quell denoise --help')")?;
+    let output = match output {
+        Some(o) => o,
+        None if input == "-" => "-".to_string(),
+        None => default_output(&input).to_string_lossy().into_owned(),
+    };
+    if input != "-" && output != "-" {
+        let same = match (
+            std::fs::canonicalize(&input),
+            std::fs::canonicalize(&output),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            return Err("input and output are the same file".into());
+        }
+    }
+
+    let source: Box<dyn Read> = if input == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        let file = File::open(&input).map_err(|e| format!("cannot open '{input}': {e}"))?;
+        Box::new(BufReader::with_capacity(1 << 16, file))
+    };
+    let mut reader = WavReader::new(source).map_err(|e| format!("'{input}': {e}"))?;
+    let out_spec = reader.spec().writable();
+
+    let mut sink = if output == "-" {
+        let stdout = BufWriter::with_capacity(1 << 16, io::stdout().lock());
+        Sink::Pipe(WavWriter::new_streaming(stdout, out_spec)?)
+    } else {
+        let file = File::create(&output).map_err(|e| format!("cannot create '{output}': {e}"))?;
+        Sink::File(WavWriter::new(
+            BufWriter::with_capacity(1 << 16, file),
+            out_spec,
+        )?)
+    };
+
+    let summary = process(&mut reader, &options, |samples| sink.write(samples))?;
+    sink.close()?;
+
+    if !quiet {
+        let seconds = summary.audio_seconds();
+        let spent = summary.processing.as_secs_f64();
+        let channels = summary.spec.channels;
+        eprintln!(
+            "{output}: {seconds:.2} s, {} Hz, {channels} channel{} - processed in {:.1} ms ({:.0}x real time)",
+            summary.spec.sample_rate,
+            if channels == 1 { "" } else { "s" },
+            spent * 1e3,
+            if spent > 0.0 { seconds / spent } else { 0.0 },
+        );
+    }
+    Ok(())
+}
