@@ -11,7 +11,8 @@ Filter raw PCM from standard input to standard output in real time.
 Usage: quell stream --rate <Hz> [options] < noisy.raw > clean.raw
 
 Options:
-  -r, --rate <Hz>           Sample rate (8000, 16000, 24000, 32000, 44100, 48000)
+  -r, --rate <Hz>           Sample rate: 8000, 16000, 44100, 48000 or any other
+                            multiple of 100 from 8000 to 192000
   -c, --channels <n>        Interleaved channels [default: 1]
   -f, --format <fmt>        s16le or f32le [default: s16le]
   -a, --attenuation <dB>    Most that noise is attenuated [default: 24]

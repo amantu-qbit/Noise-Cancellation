@@ -96,7 +96,11 @@ async fn info(State(state): State<Arc<AppState>>) -> Response {
             "simd": quell::simd_backend(),
             "frame_ms": 10,
             "latency_ms": 10,
+            // The usual ones; any multiple of the step within the range works.
             "sample_rates": [8000, 12000, 16000, 24000, 32000, 44100, 48000, 88200, 96000],
+            "sample_rate_min": quell::stft::MIN_SAMPLE_RATE,
+            "sample_rate_max": quell::stft::MAX_SAMPLE_RATE,
+            "sample_rate_step": quell::stft::FRAMES_PER_SECOND,
             "formats": ["s16le", "f32le"],
             "auth_required": !config.api_keys.is_empty(),
             "limits": {

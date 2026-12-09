@@ -270,8 +270,8 @@ pub fn check_layout(
         return Err(ApiError::bad_request(
             "unsupported_sample_rate",
             format!(
-                "sample rate {sample_rate} Hz is not supported: use 8000, 12000, 16000, 24000, \
-                 32000, 44100, 48000, 88200 or 96000"
+                "sample rate {sample_rate} Hz is not supported: use a multiple of 100 Hz from \
+                 8000 to 192000, such as 16000 or 48000"
             ),
         ));
     }

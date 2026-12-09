@@ -41,6 +41,12 @@ fn info() {
         .map(|r| r.to_string())
         .collect();
     println!("sample rates    : {} Hz", rates.join(", "));
+    println!(
+        "                  and every other multiple of {} Hz from {} to {} Hz",
+        quell::stft::FRAMES_PER_SECOND,
+        quell::stft::MIN_SAMPLE_RATE,
+        quell::stft::MAX_SAMPLE_RATE
+    );
     println!("sample formats  : 16-bit PCM, 32-bit float (WAV also 8/24/32-bit, A-law, mu-law)");
 }
 

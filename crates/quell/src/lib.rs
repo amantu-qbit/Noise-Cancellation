@@ -50,6 +50,11 @@ pub use stream::{Alignment, MultiChannelDenoiser, StreamDenoiser};
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Compiles and runs the Rust examples of the README with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct ReadmeExamples;
+
 /// Errors reported when building a suppressor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {

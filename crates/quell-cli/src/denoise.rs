@@ -27,7 +27,8 @@ Options:
   -h, --help                Show this help
 
 Input may be 8/16/24/32-bit PCM, float, A-law or mu-law, with any number of
-channels, at 8, 16, 24, 32, 44.1 or 48 kHz.
+channels, at 8, 16, 24, 32, 44.1 or 48 kHz, or any other multiple of 100 Hz
+from 8 to 192 kHz.
 
 A live stream has to guess that it opens with background noise alone. With
 the opening of a recording at hand, the noise is learned from it first, so
