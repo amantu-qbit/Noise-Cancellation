@@ -1,7 +1,7 @@
 //! Real FFT for the frame sizes of the engine.
 //!
 //! The engine runs a 20 ms window at every sample rate, which gives real
-//! transforms of 160, 320, 480, 640, 882, 960 and so on points: none of them
+//! transforms of 160, 320, 480, 640, 896, 960 and so on points: none of them
 //! a power of two. The transform here is built in three layers.
 //!
 //! 1. A real transform of `2h` points is computed with a complex transform
@@ -10,18 +10,21 @@
 //! 2. Where `h` is a multiple of four, the complex transform is computed as
 //!    four transforms of `h / 4` points side by side, one over every fourth
 //!    point, and one last step that combines them. "Side by side" means the
-//!    four transforms sit in the four lanes of a vector register
-//!    ([`V4`](crate::simd)), so every operation of the small transform works
-//!    on four values at once, whatever its radix.
-//! 3. The small transform is a mixed-radix (2, 3, 4, 5 and odd primes up to
-//!    31) decimation-in-time transform: the input is permuted into
+//!    four transforms sit in the four lanes of a vector register (`V4` in
+//!    `simd.rs`), so every operation of the small transform works on four
+//!    values at once, whatever its radix.
+//! 3. The small transform is a mixed-radix (2, 3, 4, 5, 7 and odd primes up
+//!    to 31) decimation-in-time transform: the input is permuted into
 //!    digit-reversed order as it is loaded, and butterfly passes run in place
 //!    from the smallest blocks to the largest.
 //!
 //! Real and imaginary parts are kept in separate arrays throughout. Sizes
-//! that are not a multiple of eight (44.1 kHz and its multiples) take the
-//! same code with one lane, which costs them about three times as much per
-//! sample.
+//! that are not a multiple of eight take the same code with one lane, which
+//! costs them about three times as much per sample, and the primes from 11
+//! up share a slower pass. The engine avoids both: where the window of a
+//! sample rate has such a size (882 points at 44.1 kHz), it extends the
+//! window with zeros to the next size that has neither
+//! ([`transform_size`](crate::stft::transform_size)).
 //!
 //! Nothing here allocates after the plan is built; the caller lends the
 //! scratch memory.
@@ -52,6 +55,7 @@ fn unit(angle: f64) -> Complex {
 trait Lane: Copy {
     /// How one value lies in an array.
     type Stored: Copy;
+    fn zero() -> Self;
     fn load(from: &Self::Stored) -> Self;
     fn store(self, to: &mut Self::Stored);
     fn add(self, o: Self) -> Self;
@@ -62,6 +66,10 @@ trait Lane: Copy {
 
 impl Lane for f32 {
     type Stored = f32;
+    #[inline(always)]
+    fn zero() -> Self {
+        0.0
+    }
     #[inline(always)]
     fn load(from: &f32) -> Self {
         *from
@@ -90,6 +98,10 @@ impl Lane for f32 {
 
 impl Lane for V4 {
     type Stored = [f32; LANES];
+    #[inline(always)]
+    fn zero() -> Self {
+        V4::splat(0.0)
+    }
     #[inline(always)]
     fn load(from: &[f32; LANES]) -> Self {
         V4::load(from)
@@ -137,6 +149,15 @@ impl<E: Lane> C<E> {
         C {
             re: self.re.sub(o.re),
             im: self.im.sub(o.im),
+        }
+    }
+
+    /// Multiply by a real number.
+    #[inline(always)]
+    fn scale(self, s: f32) -> Self {
+        C {
+            re: self.re.scale(s),
+            im: self.im.scale(s),
         }
     }
 
@@ -218,7 +239,7 @@ fn butterfly4<E: Lane>(a: C<E>, t1: C<E>, t2: C<E>, t3: C<E>) -> [C<E>; 4] {
 #[inline(always)]
 fn butterfly5<E: Lane>(a: C<E>, t1: C<E>, t2: C<E>, t3: C<E>, t4: C<E>) -> [C<E>; 5] {
     const C1: f32 = 0.309_017; // cos(2*pi/5)
-    const S1: f32 = 0.951_056_5; // sin(2*pi/5)
+    const S1: f32 = 0.951_056_52; // sin(2*pi/5)
     const C2: f32 = -0.809_017; // cos(4*pi/5)
     const S2: f32 = 0.587_785_25; // sin(4*pi/5)
     let p1 = t1.add(t4);
@@ -256,6 +277,45 @@ fn butterfly5<E: Lane>(a: C<E>, t1: C<E>, t2: C<E>, t3: C<E>, t4: C<E>) -> [C<E>
     ]
 }
 
+/// Points `r` and `7 - r` are taken as a pair: their sum only meets cosines
+/// and their difference only sines.
+#[inline(always)]
+fn butterfly7<E: Lane>(a: C<E>, t: [C<E>; 6]) -> [C<E>; 7] {
+    const C1: f32 = 0.623_489_8; // cos(2*pi/7)
+    const S1: f32 = 0.781_831_5; // sin(2*pi/7)
+    const C2: f32 = -0.222_520_93; // cos(4*pi/7)
+    const S2: f32 = 0.974_927_9; // sin(4*pi/7)
+    const C3: f32 = -0.900_968_87; // cos(6*pi/7)
+    const S3: f32 = 0.433_883_74; // sin(6*pi/7)
+    let [t1, t2, t3, t4, t5, t6] = t;
+    let (p1, m1) = (t1.add(t6), t1.sub(t6));
+    let (p2, m2) = (t2.add(t5), t2.sub(t5));
+    let (p3, m3) = (t3.add(t4), t3.sub(t4));
+    // Outputs `q` and `7 - q` are `b - i * u` and `b + i * u`.
+    let pair = |b: C<E>, u: C<E>| {
+        (
+            C {
+                re: b.re.add(u.im),
+                im: b.im.sub(u.re),
+            },
+            C {
+                re: b.re.sub(u.im),
+                im: b.im.add(u.re),
+            },
+        )
+    };
+    let b = a.add(p1.scale(C1)).add(p2.scale(C2)).add(p3.scale(C3));
+    let u = m1.scale(S1).add(m2.scale(S2)).add(m3.scale(S3));
+    let (x1, x6) = pair(b, u);
+    let b = a.add(p1.scale(C2)).add(p2.scale(C3)).add(p3.scale(C1));
+    let u = m1.scale(S2).sub(m2.scale(S3)).sub(m3.scale(S1));
+    let (x2, x5) = pair(b, u);
+    let b = a.add(p1.scale(C3)).add(p2.scale(C1)).add(p3.scale(C2));
+    let u = m1.scale(S3).sub(m2.scale(S1)).add(m3.scale(S2));
+    let (x3, x4) = pair(b, u);
+    [a.add(p1).add(p2).add(p3), x1, x2, x3, x4, x5, x6]
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Stage {
     radix: usize,
@@ -264,7 +324,8 @@ struct Stage {
     /// Offset of this stage's twiddles: `m * (radix - 1)` entries laid out as
     /// `tw[j * (radix - 1) + (q - 1)] = exp(-2*pi*i * q * j / (m * radix))`.
     tw: usize,
-    /// Offset of the `radix` roots of unity (generic radix only).
+    /// Offset of the `radix` roots of unity (radices without a pass of
+    /// their own only).
     roots: usize,
 }
 
@@ -356,7 +417,7 @@ impl Passes {
                 }
             }
             let roots = twiddles.len();
-            if !matches!(radix, 2..=5) {
+            if !matches!(radix, 2..=5 | 7) {
                 for k in 0..radix {
                     twiddles.push(unit(-2.0 * PI * k as f64 / radix as f64));
                 }
@@ -405,6 +466,7 @@ impl Passes {
                     3 => pass3::<E>(re, im, m, tw),
                     4 => pass4::<E>(re, im, m, tw),
                     5 => pass5::<E>(re, im, m, tw),
+                    7 => pass7::<E>(re, im, m, tw),
                     _ => {
                         let roots = &self.twiddles[st.roots..st.roots + p];
                         pass_any::<E>(re, im, m, tw, roots, spare_re, spare_im)
@@ -504,8 +566,36 @@ fn pass5<E: Lane>(re: &mut [E::Stored], im: &mut [E::Stored], m: usize, tw: &[Co
     }
 }
 
-/// A pass of any odd prime radix `p`, by the definition: `p * p` products
-/// for every point.
+#[inline(always)]
+fn pass7<E: Lane>(re: &mut [E::Stored], im: &mut [E::Stored], m: usize, tw: &[Complex]) {
+    let (r, i) = (parts::<_, 7>(re, m), parts::<_, 7>(im, m));
+    let ([r0, r1, r2, r3, r4, r5, r6], [i0, i1, i2, i3, i4, i5, i6]) = (r, i);
+    let (tw, _) = tw.as_chunks::<6>();
+    for (j, w) in tw.iter().enumerate().take(m) {
+        let plain = m == 1;
+        let a = get::<E>(r0, i0, j);
+        let t = [
+            turned::<E>(r1, i1, j, w[0], plain),
+            turned::<E>(r2, i2, j, w[1], plain),
+            turned::<E>(r3, i3, j, w[2], plain),
+            turned::<E>(r4, i4, j, w[3], plain),
+            turned::<E>(r5, i5, j, w[4], plain),
+            turned::<E>(r6, i6, j, w[5], plain),
+        ];
+        let [x0, x1, x2, x3, x4, x5, x6] = butterfly7(a, t);
+        put(r0, i0, j, x0);
+        put(r1, i1, j, x1);
+        put(r2, i2, j, x2);
+        put(r3, i3, j, x3);
+        put(r4, i4, j, x4);
+        put(r5, i5, j, x5);
+        put(r6, i6, j, x6);
+    }
+}
+
+/// A pass of any odd prime radix `p`. Points `r` and `p - r` of a block are
+/// taken as a pair: their sum only meets cosines and their difference only
+/// sines, which takes a quarter of the products that the definition does.
 #[inline(always)]
 fn pass_any<E: Lane>(
     re: &mut [E::Stored],
@@ -517,24 +607,51 @@ fn pass_any<E: Lane>(
     spare_im: &mut [E::Stored],
 ) {
     let p = roots.len();
+    let half = p / 2;
     let (tr, ti) = (&mut spare_re[..p], &mut spare_im[..p]);
     for j in 0..m {
-        put(tr, ti, 0, get::<E>(re, im, j));
-        for q in 1..p {
-            let w = tw[j * (p - 1) + q - 1];
-            put(tr, ti, q, turned::<E>(re, im, j + q * m, w, m == 1));
+        let tw = &tw[j * (p - 1)..(j + 1) * (p - 1)];
+        let first = get::<E>(re, im, j);
+        // Slot `r` gets the sum of points `r` and `p - r`, slot `p - r`
+        // their difference.
+        let mut total = first;
+        for r in 1..=half {
+            let a = turned::<E>(re, im, j + r * m, tw[r - 1], m == 1);
+            let b = turned::<E>(re, im, j + (p - r) * m, tw[p - r - 1], m == 1);
+            let sum = a.add(b);
+            total = total.add(sum);
+            put(tr, ti, r, sum);
+            put(tr, ti, p - r, a.sub(b));
         }
-        for r in 0..p {
-            let mut acc = get::<E>(tr, ti, 0);
+        put(re, im, j, total);
+        for q in 1..=half {
+            // Outputs `q` and `p - q` are `even + i * odd` and
+            // `even - i * odd`.
+            let mut even = first;
+            let mut odd = C {
+                re: E::zero(),
+                im: E::zero(),
+            };
             let mut index = 0;
-            for q in 1..p {
-                index += r;
+            for r in 1..=half {
+                index += q;
                 if index >= p {
                     index -= p;
                 }
-                acc = acc.add(get::<E>(tr, ti, q).rotate(roots[index]));
+                let w = roots[index];
+                even = even.add(get::<E>(tr, ti, r).scale(w.re));
+                odd = odd.add(get::<E>(tr, ti, p - r).scale(w.im));
             }
-            put(re, im, j + r * m, acc);
+            let low = C {
+                re: even.re.sub(odd.im),
+                im: even.im.add(odd.re),
+            };
+            let high = C {
+                re: even.re.add(odd.im),
+                im: even.im.sub(odd.re),
+            };
+            put(re, im, j + q * m, low);
+            put(re, im, j + (p - q) * m, high);
         }
     }
 }

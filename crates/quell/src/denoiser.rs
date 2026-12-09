@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 /// passed through and do not disturb the noise estimate.
 const SILENCE_POWER: f32 = 1e-14;
 
-/// Static gains applied to the lowest bins (0 and 50 Hz) when the high-pass
+/// Static gains applied to the two lowest bins (0 and 50 Hz) when the high-pass
 /// option is on: cuts rumble without touching the fundamental of a low
 /// voice. A constant offset comes out 16 dB lower, not gone: the window
 /// spreads it over more bins than these two.
@@ -26,14 +26,14 @@ const fn aligned(len: usize) -> usize {
     len.next_multiple_of(ALIGN)
 }
 
-/// Floats of scratch memory that one frame of `hop` samples is worked on in:
-/// the spectrum, its power, the gains, a frame of samples, and what the
-/// transform and the suppressor borrow.
-const fn scratch_len(hop: usize) -> usize {
-    let bins = hop + 1;
+/// Floats of scratch memory that one frame of `hop` samples is worked on in
+/// when its transform has `size` points: the spectrum, its power, the gains,
+/// a frame of samples, and what the transform and the suppressor borrow.
+const fn scratch_len(hop: usize, size: usize) -> usize {
+    let bins = size / 2 + 1;
     4 * aligned(bins)
         + aligned(hop)
-        + aligned(stft::scratch_len(hop))
+        + aligned(stft::scratch_len(size))
         + aligned(spectral::scratch_len(bins))
 }
 
@@ -41,9 +41,9 @@ const fn scratch_len(hop: usize) -> usize {
 /// stream on a thread shares it and it stays in the cache: 9 KiB up to
 /// 16 kHz, 18 KiB up to 32 kHz and 27 KiB up to 48 kHz. Streams at higher
 /// rates carry their own.
-const STACK_SMALL: usize = scratch_len(160);
-const STACK_MEDIUM: usize = scratch_len(320);
-const STACK_LARGE: usize = scratch_len(480);
+const STACK_SMALL: usize = scratch_len(160, 320);
+const STACK_MEDIUM: usize = scratch_len(320, 640);
+const STACK_LARGE: usize = scratch_len(480, 960);
 
 /// Scratch memory on the stack.
 #[repr(align(64))]
@@ -53,8 +53,7 @@ struct OnStack<const LEN: usize>([f32; LEN]);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// Sample rate in Hz. 8, 16, 24, 32, 44.1 and 48 kHz are the common
-    /// choices; any rate from 8 kHz to 192 kHz that is a multiple of 100 Hz
-    /// with small prime factors works.
+    /// choices; any multiple of 100 Hz from 8 kHz to 192 kHz works.
     pub sample_rate: u32,
     /// The most that noise is attenuated, in dB. Lower values leave more of
     /// the background in place and sound more natural; higher values are more
@@ -183,7 +182,7 @@ impl Denoiser {
         config.validate()?;
         let plan = Plan::get(config.sample_rate)?;
         let bins = plan.bins();
-        let need = scratch_len(plan.hop());
+        let need = scratch_len(plan.hop(), plan.transform_size());
         let floor = db_to_amplitude(-config.attenuation_limit_db);
         Ok(Self {
             stft: Stft::new(plan),
@@ -338,7 +337,8 @@ impl Denoiser {
     /// for.
     #[inline]
     fn dispatch(&mut self, io: Io<'_>) -> FrameInfo {
-        let need = scratch_len(self.frame_size());
+        let plan = self.stft.plan();
+        let need = scratch_len(plan.hop(), plan.transform_size());
         if need <= STACK_SMALL {
             self.on_stack::<STACK_SMALL>(io)
         } else if need <= STACK_MEDIUM {
@@ -388,14 +388,15 @@ impl Denoiser {
     /// and written so that each stage appears in it once.
     #[inline(always)]
     fn run(&mut self, io: Io<'_>, scratch: &mut [f32]) -> FrameInfo {
-        let hop = self.stft.plan().hop();
-        let bins = hop + 1;
+        let plan = self.stft.plan();
+        let (hop, bins) = (plan.hop(), plan.bins());
+        let transform_len = aligned(plan.scratch_len());
         let (re, scratch) = scratch.split_at_mut(aligned(bins));
         let (im, scratch) = scratch.split_at_mut(aligned(bins));
         let (power, scratch) = scratch.split_at_mut(aligned(bins));
         let (gain, scratch) = scratch.split_at_mut(aligned(bins));
         let (pcm, scratch) = scratch.split_at_mut(aligned(hop));
-        let (transform, suppressor) = scratch.split_at_mut(aligned(stft::scratch_len(hop)));
+        let (transform, suppressor) = scratch.split_at_mut(transform_len);
         let (re, im) = (&mut re[..bins], &mut im[..bins]);
         let (power, gain) = (&mut power[..bins], &mut gain[..bins]);
         let pcm = &mut pcm[..hop];

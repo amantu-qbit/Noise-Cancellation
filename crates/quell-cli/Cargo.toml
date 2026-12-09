@@ -9,6 +9,8 @@ publish.workspace = true
 [[bin]]
 name = "quell"
 path = "src/main.rs"
+# The library has the same name, and its documentation is the one to keep.
+doc = false
 
 [dependencies]
 quell.workspace = true

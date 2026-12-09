@@ -1,10 +1,16 @@
 //! Streaming short-time Fourier analysis and synthesis.
 //!
-//! Every supported sample rate uses a 20 ms window advanced in 10 ms hops, so
-//! bins are always 50 Hz apart. The window is the power-complementary Vorbis
-//! window applied on both analysis and synthesis, which reconstructs the
-//! input exactly when the spectrum is left untouched. The only algorithmic
-//! delay is the 10 ms overlap.
+//! Every sample rate uses a 20 ms window advanced in 10 ms hops. The window
+//! is the power-complementary Vorbis window applied on both analysis and
+//! synthesis, which reconstructs the input exactly when the spectrum is left
+//! untouched. The only algorithmic delay is the 10 ms overlap.
+//!
+//! Bins are 50 Hz apart where the transform is fast at the length of the
+//! window, which it is at 8, 16, 24, 32, 48 and 96 kHz. At other rates the
+//! window is extended with zeros to the next length the transform is fast
+//! at ([`transform_size`]), which moves the bins slightly closer together:
+//! 49.2 Hz at 44.1 kHz. The zeros cost nothing in quality, and save a
+//! transform that would otherwise take several times as long.
 //!
 //! Spectra are scaled by `1 / hop`, which makes bin values independent of the
 //! sample rate for the same physical signal: a tone or a noise floor measures
@@ -17,9 +23,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Frames per second at every sample rate.
 pub const FRAMES_PER_SECOND: u32 = 100;
-/// Width of one spectrum bin in Hz at every sample rate.
-pub const BIN_HZ: f32 = 50.0;
-
 /// Input samples are limited to this magnitude (+24 dB over full scale).
 const MAX_SAMPLE: f32 = 16.0;
 
@@ -60,7 +63,7 @@ impl Plan {
         }
         let hop = (sample_rate / FRAMES_PER_SECOND) as usize;
         let frame = 2 * hop;
-        let rfft = RealFft::new(frame).ok_or(unsupported)?;
+        let rfft = RealFft::new(transform_size(frame)).ok_or(unsupported)?;
 
         let window: Vec<f64> = (0..frame)
             .map(|n| {
@@ -91,24 +94,63 @@ impl Plan {
         self.hop
     }
 
-    /// Number of spectrum bins, `hop + 1`.
+    /// Length of the transform: the 20 ms window, or slightly more.
+    #[inline(always)]
+    pub fn transform_size(&self) -> usize {
+        self.rfft.len()
+    }
+
+    /// Number of spectrum bins: half the length of the transform, plus one.
     #[inline(always)]
     pub fn bins(&self) -> usize {
-        self.hop + 1
+        self.rfft.bins()
+    }
+
+    /// Distance between two bins in Hz: 50, or slightly less.
+    #[inline(always)]
+    pub fn bin_hz(&self) -> f32 {
+        self.sample_rate as f32 / self.rfft.len() as f32
     }
 
     /// Floats of scratch memory that [`Stft::analyze`] and
     /// [`Stft::synthesize`] borrow for the length of the call.
     #[inline(always)]
     pub fn scratch_len(&self) -> usize {
-        scratch_len(self.hop)
+        scratch_len(self.rfft.len())
     }
 }
 
-/// Scratch memory for a frame of `hop` samples: the windowed frame and the
-/// work area of the transform.
-pub const fn scratch_len(hop: usize) -> usize {
-    2 * hop + RealFft::scratch_len_for(2 * hop)
+/// Scratch memory for a transform of `size` points: the windowed frame and
+/// the work area of the transform.
+pub const fn scratch_len(size: usize) -> usize {
+    size + RealFft::scratch_len_for(size)
+}
+
+/// Length of the transform used for a window of `frame` samples: the first
+/// length from `frame` up that is eight times a product of twos, threes,
+/// fives and sevens. Those are the lengths at which the transform works on
+/// four values at a time with its cheapest passes. Every length that the
+/// usual sample rates give is one of them already.
+pub const fn transform_size(frame: usize) -> usize {
+    let mut size = if frame < 32 {
+        32
+    } else {
+        frame.next_multiple_of(8)
+    };
+    loop {
+        let mut rest = size / 8;
+        let mut factor = 2;
+        while factor <= 7 {
+            while rest % factor == 0 {
+                rest /= factor;
+            }
+            factor += 1;
+        }
+        if rest == 1 {
+            return size;
+        }
+        size += 8;
+    }
 }
 
 /// Whether `sample_rate` can be processed.
@@ -146,20 +188,22 @@ impl Stft {
     }
 
     /// Consume one hop of input and produce the spectrum of the frame ending
-    /// at its last sample, as `hop + 1` real and imaginary parts.
+    /// at its last sample, as [`Plan::bins`] real and imaginary parts.
     ///
     /// # Panics
-    /// If `input` is not one hop, `re` or `im` not `hop + 1` long, or
+    /// If `input` is not one hop, `re` or `im` not [`Plan::bins`] long, or
     /// `scratch` shorter than [`Plan::scratch_len`].
     #[inline(always)]
     pub fn analyze(&mut self, input: &[f32], re: &mut [f32], im: &mut [f32], scratch: &mut [f32]) {
         let plan = &*self.plan;
         let hop = plan.hop;
         assert_eq!(input.len(), hop);
-        let (time, scratch) = scratch.split_at_mut(2 * hop);
+        let (time, scratch) = scratch.split_at_mut(plan.rfft.len());
+        let (window, padding) = time.split_at_mut(2 * hop);
+        padding.fill(0.0);
         let prev = &mut self.history[..hop];
         let (w_old, w_new) = plan.analysis.split_at(hop);
-        let (t_old, t_new) = time.split_at_mut(hop);
+        let (t_old, t_new) = window.split_at_mut(hop);
         for ((t, &x), &w) in t_old.iter_mut().zip(prev.iter()).zip(w_old) {
             *t = x * w;
         }
@@ -186,8 +230,10 @@ impl Stft {
         let plan = &*self.plan;
         let hop = plan.hop;
         assert_eq!(output.len(), hop);
-        let (time, scratch) = scratch.split_at_mut(2 * hop);
+        let (time, scratch) = scratch.split_at_mut(plan.rfft.len());
         plan.rfft.inverse(re, im, time, scratch);
+        // What the gains spread past the end of the window is dropped.
+        let time = &time[..2 * hop];
         let overlap = &mut self.history[hop..];
         let (w_old, w_new) = plan.synthesis.split_at(hop);
         let (t_old, t_new) = time.split_at(hop);
@@ -217,18 +263,54 @@ mod tests {
 
     #[test]
     fn supported_rates() {
-        for rate in [8000, 12000, 16000, 24000, 32000, 44100, 48000, 88200, 96000] {
+        let usual = [8000, 12000, 16000, 24000, 32000, 44100, 48000, 88200, 96000];
+        for rate in usual.into_iter().chain([8100, 14800, 176400, 192000]) {
             assert!(is_supported_sample_rate(rate), "{rate} should be supported");
         }
-        for rate in [0, 4000, 11025, 22050, 16001, 384000] {
+        // Too low, too high, or not a whole number of samples in 10 ms.
+        for rate in [0, 4000, 7900, 11025, 22050, 16001, 192100, 384000] {
             assert!(!is_supported_sample_rate(rate), "{rate} should be rejected");
+        }
+    }
+
+    #[test]
+    fn the_transform_is_the_window_or_slightly_longer() {
+        // The usual rates need no padding.
+        for rate in [8000u32, 12000, 16000, 24000, 32000, 48000, 96000, 192000] {
+            let plan = Plan::get(rate).unwrap();
+            assert_eq!(plan.transform_size(), 2 * plan.hop(), "rate {rate}");
+            assert_eq!(plan.bins(), plan.hop() + 1);
+            assert_eq!(plan.bin_hz(), 50.0);
+        }
+        for (rate, size) in [(44100u32, 896), (88200, 1792), (176400, 3528), (8100, 168)] {
+            let plan = Plan::get(rate).unwrap();
+            assert_eq!(plan.transform_size(), size, "rate {rate}");
+            assert_eq!(plan.bins(), size / 2 + 1);
+        }
+        // Every rate gets a length that four lanes can work on, within a
+        // seventh of the window.
+        for rate in (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).step_by(100) {
+            let frame = 2 * (rate / FRAMES_PER_SECOND) as usize;
+            let size = transform_size(frame);
+            assert!(
+                size >= frame && size * 7 <= frame * 8,
+                "rate {rate}: {size}"
+            );
+            assert_eq!(size % 8, 0);
+            let mut rest = size / 8;
+            for factor in [2, 3, 5, 7] {
+                while rest.is_multiple_of(factor) {
+                    rest /= factor;
+                }
+            }
+            assert_eq!(rest, 1, "rate {rate}: {size}");
         }
     }
 
     #[test]
     fn untouched_spectrum_reconstructs_the_input_one_hop_late() {
         let mut seed = 3;
-        for rate in [8000, 16000, 24000, 32000, 44100, 48000] {
+        for rate in [8000, 8100, 16000, 24000, 32000, 44100, 48000, 88200] {
             let plan = Plan::get(rate).unwrap();
             let hop = plan.hop();
             let mut stft = Stft::new(plan.clone());
@@ -254,7 +336,8 @@ mod tests {
 
     #[test]
     fn bin_values_do_not_depend_on_the_sample_rate() {
-        // The same 1 kHz tone must measure the same at every rate.
+        // A tone at the centre of bin 20, which is 1 kHz or just below, must
+        // measure the same at every rate.
         let mut reference = None;
         for rate in [8000u32, 16000, 44100, 48000] {
             let plan = Plan::get(rate).unwrap();
@@ -263,8 +346,9 @@ mod tests {
             let mut re = vec![0.0f32; plan.bins()];
             let mut im = vec![0.0f32; plan.bins()];
             let mut scratch = vec![0.0f32; plan.scratch_len()];
+            let hz = 20.0 * plan.bin_hz() as f64;
             let tone: Vec<f32> = (0..hop * 4)
-                .map(|n| (2.0 * PI * 1000.0 * n as f64 / rate as f64).sin() as f32 * 0.5)
+                .map(|n| (2.0 * PI * hz * n as f64 / rate as f64).sin() as f32 * 0.5)
                 .collect();
             for frame in tone.chunks_exact(hop) {
                 stft.analyze(frame, &mut re, &mut im, &mut scratch);
