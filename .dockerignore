@@ -1,0 +1,6 @@
+target
+.git
+training/data
+training/runs
+**/__pycache__
+**/.venv

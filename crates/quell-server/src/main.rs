@@ -34,6 +34,9 @@ OPTIONS:
         --shutdown-grace <SECONDS>  Time for requests to finish on SIGTERM
                                     [QUELL_SHUTDOWN_GRACE, default 10]
         --api-key-file <PATH>       File with one API key per line [QUELL_API_KEY_FILE]
+        --check                     Ask the server that listens on the configured address
+                                    whether it is healthy and exit with 0 if so; for the
+                                    health check of a container without a shell
     -h, --help                      Print this help
     -V, --version                   Print the version
 
@@ -56,6 +59,8 @@ ENDPOINTS:
 #[derive(Debug)]
 struct Options {
     listen: String,
+    /// Probe a running server instead of starting one.
+    check: bool,
     threads: usize,
     shutdown_grace: Duration,
     config: ServerConfig,
@@ -78,10 +83,16 @@ fn options(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<Options>, String> {
     let mut flags: Vec<(String, String)> = Vec::new();
+    let mut check = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         let name = match arg {
+            "--check" => {
+                check = true;
+                i += 1;
+                continue;
+            }
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(None);
@@ -183,6 +194,7 @@ fn options(
 
     Ok(Some(Options {
         listen: lookup("--listen", "QUELL_LISTEN").map_or("0.0.0.0:8080".to_string(), |(_, v)| v),
+        check,
         threads: number("--threads", "QUELL_THREADS", cpus as u64, 1)?.min(1024) as usize,
         shutdown_grace: seconds("--shutdown-grace", "QUELL_SHUTDOWN_GRACE", 10.0)?,
         config: ServerConfig {
@@ -267,7 +279,34 @@ async fn stop_signal() {
     }
 }
 
+/// The address on which a server that listens on `listen` is reached from
+/// the same machine.
+fn local_address(listen: &str) -> String {
+    if let Some(port) = listen.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = listen.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else {
+        listen.to_string()
+    }
+}
+
+/// Ask a running server for its health.
+async fn check(listen: &str) -> Result<(), String> {
+    let address = local_address(listen);
+    let request = quell_server::client::get(&address, "/healthz");
+    match tokio::time::timeout(Duration::from_secs(3), request).await {
+        Ok(Ok(reply)) if reply.status == 200 => Ok(()),
+        Ok(Ok(reply)) => Err(format!("{address} answered with status {}", reply.status)),
+        Ok(Err(error)) => Err(format!("{address} is not reachable: {error}")),
+        Err(_) => Err(format!("{address} did not answer in time")),
+    }
+}
+
 async fn run(options: Options) -> Result<(), String> {
+    if options.check {
+        return check(&options.listen).await;
+    }
     let listener = TcpListener::bind(&options.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
@@ -387,9 +426,23 @@ mod tests {
         assert_eq!(o.listen, "127.0.0.1:9000");
         assert_eq!(o.config.max_streams, 50);
         assert_eq!(o.config.max_batch, 3);
+        assert!(!o.check);
         assert_eq!(o.config.max_body_bytes, 2 << 20);
         assert_eq!(o.config.idle_timeout, Duration::from_millis(2500));
         assert_eq!(o.config.api_keys, ["one", "two"]);
+
+        let o = parse(
+            &["--check", "-l", "0.0.0.0:9000", "--header-timeout", "4"],
+            &[("QUELL_MAX_CONNECTIONS", "64")],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(o.check);
+        assert_eq!(o.config.header_timeout, Duration::from_secs(4));
+        assert_eq!(o.config.max_connections, 64);
+        assert_eq!(local_address(&o.listen), "127.0.0.1:9000");
+        assert_eq!(local_address("[::]:80"), "[::1]:80");
+        assert_eq!(local_address("10.0.0.7:80"), "10.0.0.7:80");
     }
 
     #[test]
