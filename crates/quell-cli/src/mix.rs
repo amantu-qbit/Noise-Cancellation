@@ -88,7 +88,7 @@ pub fn run_mix(mut args: Args) -> Result<()> {
             "-o" | "--output" => output = Some(args.value(&arg)?),
             "--clean" => clean_out = Some(args.value(&arg)?),
             "-h" | "--help" => {
-                print!("{MIX_HELP}");
+                out!("{MIX_HELP}");
                 return Ok(());
             }
             s if is_option(s) => return Err(format!("unknown option '{s}'").into()),
@@ -134,7 +134,7 @@ pub fn run_synth(mut args: Args) -> Result<()> {
             "-o" | "--output" => output = Some(args.value(&arg)?),
             "--clean" => clean_out = Some(args.value(&arg)?),
             "-h" | "--help" => {
-                print!("{SYNTH_HELP}");
+                out!("{SYNTH_HELP}");
                 return Ok(());
             }
             s if is_option(s) => return Err(format!("unknown option '{s}'").into()),

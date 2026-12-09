@@ -57,7 +57,7 @@ pub fn run(mut args: Args) -> Result<()> {
             "--enhanced" => enhanced = Some(args.value(&arg)?),
             "--json" => json = true,
             "-h" | "--help" => {
-                print!("{HELP}");
+                out!("{HELP}");
                 return Ok(());
             }
             s if is_option(s) => return Err(format!("unknown option '{s}'").into()),
@@ -101,7 +101,7 @@ pub fn run(mut args: Args) -> Result<()> {
     let pauses = pause_noise_reduction_db(clean, noisy, enhanced, rate);
 
     if json {
-        println!(
+        outln!(
             "{{\"seconds\":{:.3},\"sample_rate\":{rate},\
              \"noisy\":{{\"snr\":{:.3},\"si_sdr\":{:.3},\"seg_snr\":{:.3}}},\
              \"enhanced\":{{\"snr\":{:.3},\"si_sdr\":{:.3},\"seg_snr\":{:.3}}},\
@@ -116,27 +116,33 @@ pub fn run(mut args: Args) -> Result<()> {
             pauses
         );
     } else {
-        println!(
+        outln!(
             "{:.2} s at {rate} Hz, all values in dB",
             n as f64 / rate as f64
         );
-        println!("{:<14}{:>9}{:>9}{:>9}", "", "SNR", "SI-SDR", "segSNR");
-        println!(
+        outln!("{:<14}{:>9}{:>9}{:>9}", "", "SNR", "SI-SDR", "segSNR");
+        outln!(
             "{:<14}{:>9.2}{:>9.2}{:>9.2}",
-            "noisy", before.snr, before.si_sdr, before.segmental_snr
+            "noisy",
+            before.snr,
+            before.si_sdr,
+            before.segmental_snr
         );
-        println!(
+        outln!(
             "{:<14}{:>9.2}{:>9.2}{:>9.2}",
-            "enhanced", after.snr, after.si_sdr, after.segmental_snr
+            "enhanced",
+            after.snr,
+            after.si_sdr,
+            after.segmental_snr
         );
-        println!(
+        outln!(
             "{:<14}{:>+9.2}{:>+9.2}{:>+9.2}",
             "improvement",
             after.snr - before.snr,
             after.si_sdr - before.si_sdr,
             after.segmental_snr - before.segmental_snr
         );
-        println!("noise reduction in speech pauses: {pauses:.1} dB");
+        outln!("noise reduction in speech pauses: {pauses:.1} dB");
     }
     Ok(())
 }

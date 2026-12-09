@@ -231,7 +231,7 @@ pub fn run(mut args: Args) -> Result<()> {
             "--prime" => prime = Some(prime_seconds(&arg, &mut args)?),
             "-q" | "--quiet" => quiet = true,
             "-h" | "--help" => {
-                print!("{HELP}");
+                out!("{HELP}");
                 return Ok(());
             }
             s if is_option(s) => return Err(format!("unknown option '{s}'").into()),
@@ -289,7 +289,7 @@ pub fn run(mut args: Args) -> Result<()> {
         let seconds = summary.audio_seconds();
         let spent = summary.processing.as_secs_f64();
         let channels = summary.spec.channels;
-        eprintln!(
+        errln!(
             "{output}: {seconds:.2} s, {} Hz, {channels} channel{} - processed in {:.1} ms ({:.0}x real time)",
             summary.spec.sample_rate,
             if channels == 1 { "" } else { "s" },

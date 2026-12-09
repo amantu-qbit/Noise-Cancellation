@@ -1,5 +1,8 @@
 //! `quelld`: the Quell noise cancellation server.
 
+#[macro_use]
+mod console;
+
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -94,11 +97,11 @@ fn options(
                 continue;
             }
             "-h" | "--help" => {
-                print!("{HELP}");
+                out!("{HELP}");
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("quelld {}", quell::VERSION);
+                outln!("quelld {}", quell::VERSION);
                 return Ok(None);
             }
             "-l" => "--listen",
@@ -311,7 +314,7 @@ async fn run(options: Options) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
     let address: Option<SocketAddr> = listener.local_addr().ok();
-    eprintln!(
+    errln!(
         "quelld {} listening on {} ({} threads, {}, {})",
         quell::VERSION,
         address.map_or(options.listen.clone(), |a| a.to_string()),
@@ -326,11 +329,11 @@ async fn run(options: Options) -> Result<(), String> {
     let grace = options.shutdown_grace;
     let shutdown = async move {
         stop_signal().await;
-        eprintln!("quelld: shutting down");
+        errln!("quelld: shutting down");
         // Do not wait for ever on a connection that will not close.
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            eprintln!("quelld: grace period over, exiting");
+            errln!("quelld: grace period over, exiting");
             std::process::exit(0);
         });
     };
@@ -345,7 +348,7 @@ fn main() -> ExitCode {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("quelld: {message}");
+            errln!("quelld: {message}");
             return ExitCode::from(2);
         }
     };
@@ -357,14 +360,14 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("quelld: cannot start the runtime: {error}");
+            errln!("quelld: cannot start the runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
     match runtime.block_on(run(options)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("quelld: {message}");
+            errln!("quelld: {message}");
             ExitCode::FAILURE
         }
     }

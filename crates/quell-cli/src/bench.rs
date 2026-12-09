@@ -101,7 +101,7 @@ pub fn run(mut args: Args) -> Result<()> {
             "-t" | "--threads" => threads = args.parse(&arg)?,
             "--portable" => portable = true,
             "-h" | "--help" => {
-                print!("{HELP}");
+                out!("{HELP}");
                 return Ok(());
             }
             s if is_option(s) => return Err(format!("unknown option '{s}'").into()),
@@ -158,23 +158,23 @@ pub fn run(mut args: Args) -> Result<()> {
     } else {
         quell::simd_backend()
     };
-    println!(
+    outln!(
         "quell {} - {backend} - {rate} Hz, {hop} samples per 10 ms frame",
         quell::VERSION
     );
-    println!(
-        "workload        : {threads} thread{} x {streams} stream{} x {:.0} s of audio",
+    outln!(
+        "workload        : {threads} thread{} x {streams} stream{} x {} s of audio",
         if threads == 1 { "" } else { "s" },
         if streams == 1 { "" } else { "s" },
         frames as f64 / 100.0
     );
-    println!("time per frame  : {per_frame_us:.2} us mean");
+    outln!("time per frame  : {per_frame_us:.2} us mean");
     let label = if streams == 1 {
         "frame time"
     } else {
         "tick time "
     };
-    println!(
+    outln!(
         "{label}      : p50 {:.1} us, p99 {:.1} us, p99.9 {:.1} us, max {:.1} us",
         percentile(&ticks, 0.50) / 1e3,
         percentile(&ticks, 0.99) / 1e3,
@@ -182,22 +182,22 @@ pub fn run(mut args: Args) -> Result<()> {
         percentile(&ticks, 1.0) / 1e3,
     );
     if streams > 1 {
-        println!(
+        outln!(
             "tick budget     : {:.2}% of the 10 ms frame used on average, {:.2}% worst case",
             mean_tick / 1e6 / FRAME_MS * 100.0,
             percentile(&ticks, 1.0) / 1e6 / FRAME_MS * 100.0
         );
     }
-    println!(
+    outln!(
         "speed           : {realtime:.0}x real time per core ({:.4}% of a core per stream)",
         100.0 / realtime
     );
-    println!(
+    outln!(
         "throughput      : {:.0} s of audio per second across {threads} thread{}",
         audio_seconds / wall.as_secs_f64(),
         if threads == 1 { "" } else { "s" }
     );
-    println!(
+    outln!(
         "memory          : {:.1} KiB per stream",
         per_stream_bytes as f64 / 1024.0
     );

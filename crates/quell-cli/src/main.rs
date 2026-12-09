@@ -1,5 +1,8 @@
 //! `quell`: real-time noise cancellation from the command line.
 
+#[macro_use]
+mod console;
+
 mod args;
 mod bench;
 mod denoise;
@@ -32,28 +35,28 @@ Run 'quell <command> --help' for the options of a command.
 ";
 
 fn info() {
-    println!("quell {}", quell::VERSION);
-    println!("instruction set : {}", quell::simd_backend());
-    println!("frame           : 10 ms, latency 10 ms");
+    outln!("quell {}", quell::VERSION);
+    outln!("instruction set : {}", quell::simd_backend());
+    outln!("frame           : 10 ms, latency 10 ms");
     let rates: Vec<String> = [8000u32, 16000, 24000, 32000, 44100, 48000]
         .iter()
         .filter(|&&r| quell::is_supported_sample_rate(r))
         .map(|r| r.to_string())
         .collect();
-    println!("sample rates    : {} Hz", rates.join(", "));
-    println!(
+    outln!("sample rates    : {} Hz", rates.join(", "));
+    outln!(
         "                  and every other multiple of {} Hz from {} to {} Hz",
         quell::stft::FRAMES_PER_SECOND,
         quell::stft::MIN_SAMPLE_RATE,
         quell::stft::MAX_SAMPLE_RATE
     );
-    println!("sample formats  : 16-bit PCM, 32-bit float (WAV also 8/24/32-bit, A-law, mu-law)");
+    outln!("sample formats  : 16-bit PCM, 32-bit float (WAV also 8/24/32-bit, A-law, mu-law)");
 }
 
 fn run() -> Result<()> {
     let mut args = Args::new(std::env::args().skip(1));
     let Some(command) = args.next() else {
-        print!("{HELP}");
+        out!("{HELP}");
         return Ok(());
     };
     match command.as_str() {
@@ -68,11 +71,11 @@ fn run() -> Result<()> {
             Ok(())
         }
         "-h" | "--help" | "help" => {
-            print!("{HELP}");
+            out!("{HELP}");
             Ok(())
         }
         "-V" | "--version" | "version" => {
-            println!("quell {}", quell::VERSION);
+            outln!("quell {}", quell::VERSION);
             Ok(())
         }
         other => Err(format!("unknown command '{other}' (see 'quell --help')").into()),
@@ -81,7 +84,12 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("quell: {error}");
+        // Whoever read the output has seen enough, as in
+        // `quell denoise talk.wav -o - | head -c 44`: that is not a failure.
+        if console::is_closed_pipe(error.as_ref()) {
+            return;
+        }
+        errln!("quell: {error}");
         std::process::exit(1);
     }
 }

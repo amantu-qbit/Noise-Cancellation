@@ -1,6 +1,10 @@
 //! `quell-loadtest`: open many streams against a running `quelld` and report
 //! how quickly the audio comes back and what the server spends on it.
 
+#[macro_use]
+#[path = "../console.rs"]
+mod console;
+
 use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -105,7 +109,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>,
             "--api-key" => options.api_key = Some(number(&arg, args.next())?),
             "--json" => options.json = true,
             "-h" | "--help" => {
-                print!("{HELP}");
+                out!("{HELP}");
                 return Ok(None);
             }
             other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
@@ -441,7 +445,7 @@ async fn run(options: Options) -> Result<bool, String> {
 
     let before = read_metrics(&options).await;
     if before.is_none() && !options.json {
-        eprintln!(
+        errln!(
             "note: no metrics from {}/metrics; the server's cost will not be shown",
             options.addr
         );
@@ -511,6 +515,10 @@ async fn run(options: Options) -> Result<bool, String> {
             Some(v) if v.is_finite() => format!("{v:.6}"),
             _ => "null".to_string(),
         };
+        let bytes = |value: Option<f64>| match value {
+            Some(v) if v.is_finite() => format!("{v:.0}"),
+            _ => "null".to_string(),
+        };
         let mut out = format!(
             "{{\"connections\":{},\"completed\":{completed},\"failed\":{failed},\
              \"sample_rate\":{},\"channels\":{},\"format\":\"{}\",\"chunk_ms\":{},\
@@ -543,15 +551,15 @@ async fn run(options: Options) -> Result<bool, String> {
                 number(cost.cores),
                 cost.fresh,
                 cost.idle_bytes,
-                number(cost.loaded_bytes),
+                bytes(cost.loaded_bytes),
                 cost.audio_seconds,
                 cost.busy_seconds,
             ));
         }
         out.push('}');
-        println!("{out}");
+        outln!("{out}");
     } else {
-        println!(
+        outln!(
             "{} stream{} to {}, {} s each: {} Hz, {} channel{}, {}, {} ms per message, {}",
             options.connections,
             if options.connections == 1 { "" } else { "s" },
@@ -568,24 +576,24 @@ async fn run(options: Options) -> Result<bool, String> {
                 "in real time"
             },
         );
-        println!();
-        println!("streams         {completed} completed, {failed} failed");
+        outln!();
+        outln!("streams         {completed} completed, {failed} failed");
         if let Some(error) = &first_error {
-            println!("first failure   {error}");
+            outln!("first failure   {error}");
             if error.contains("Too many open files") {
-                println!(
+                outln!(
                     "                raise the limit on open files, for example: ulimit -n 65536"
                 );
             }
         }
         if options.flood {
-            println!(
+            outln!(
                 "throughput      {audio_seconds:.0} s of audio in {:.2} s: {:.0}x real time",
                 elapsed.as_secs_f64(),
                 audio_seconds / elapsed.as_secs_f64().max(1e-9)
             );
         } else if trip.count() > 0 {
-            println!(
+            outln!(
                 "round trip      p50 {:.2} ms   p90 {:.2} ms   p99 {:.2} ms   p99.9 {:.2} ms   max {:.2} ms",
                 trip.quantile_ms(0.5),
                 trip.quantile_ms(0.9),
@@ -593,11 +601,9 @@ async fn run(options: Options) -> Result<bool, String> {
                 trip.quantile_ms(0.999),
                 trip.max_ms(),
             );
-            println!(
-                "                from sending a message to having its audio back; the engine's"
-            );
-            println!("                own delay of 10 ms comes on top");
-            println!(
+            outln!("                from sending a message to having its audio back; the engine's");
+            outln!("                own delay of 10 ms comes on top");
+            outln!(
                 "send lag        p99 {:.2} ms   max {:.2} ms   (how late this tool itself was)",
                 lag.quantile_ms(0.99),
                 lag.max_ms(),
@@ -606,33 +612,33 @@ async fn run(options: Options) -> Result<bool, String> {
         if let Some(cost) = &cost {
             match cost.cores {
                 Some(cores) if options.flood => {
-                    println!("server CPU      {cores:.2} cores with every stream open");
+                    outln!("server CPU      {cores:.2} cores with every stream open");
                 }
-                Some(cores) => println!(
+                Some(cores) => outln!(
                     "server CPU      {cores:.2} cores with every stream open: {:.3} % of a core per stream",
                     100.0 * cores / options.connections as f64
                 ),
                 None => {}
             }
             match cost.loaded_bytes {
-                Some(loaded) if cost.fresh => println!(
+                Some(loaded) if cost.fresh => outln!(
                     "server memory   {:.1} MiB with every stream open, {:.1} MiB before: {:.1} KiB per stream",
                     mib(loaded),
                     mib(cost.idle_bytes),
                     (loaded - cost.idle_bytes) / 1024.0 / options.connections as f64
                 ),
                 Some(loaded) => {
-                    println!(
+                    outln!(
                         "server memory   {:.1} MiB with every stream open",
                         mib(loaded)
                     );
-                    println!("                (restart the server to see the memory per stream: it keeps what");
-                    println!("                earlier streams needed)");
+                    outln!("                (restart the server to see the memory per stream: it keeps what");
+                    outln!("                earlier streams needed)");
                 }
-                None => println!("server memory   {:.1} MiB before the test", mib(cost.idle_bytes)),
+                None => outln!("server memory   {:.1} MiB before the test", mib(cost.idle_bytes)),
             }
             if cost.busy_seconds > 0.0 {
-                println!(
+                outln!(
                     "engine          {:.0} s of audio in {:.2} s of processing: {:.0}x real time on one core",
                     cost.audio_seconds,
                     cost.busy_seconds,
@@ -649,8 +655,8 @@ fn main() -> ExitCode {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("quell-loadtest: {message}");
-            eprintln!("Try 'quell-loadtest --help'.");
+            errln!("quell-loadtest: {message}");
+            errln!("Try 'quell-loadtest --help'.");
             return ExitCode::from(2);
         }
     };
@@ -660,7 +666,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("quell-loadtest: cannot start: {error}");
+            errln!("quell-loadtest: cannot start: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -668,7 +674,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(message) => {
-            eprintln!("quell-loadtest: {message}");
+            errln!("quell-loadtest: {message}");
             ExitCode::FAILURE
         }
     }

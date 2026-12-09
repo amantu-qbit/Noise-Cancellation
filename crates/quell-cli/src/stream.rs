@@ -61,7 +61,7 @@ pub fn run(mut args: Args) -> Result<()> {
                 }
             }
             "-h" | "--help" => {
-                print!("{HELP}");
+                out!("{HELP}");
                 return Ok(());
             }
             s if is_option(s) => return Err(format!("unknown option '{s}'").into()),
