@@ -54,7 +54,7 @@ fn info() {
 }
 
 fn run() -> Result<()> {
-    let mut args = Args::new(std::env::args().skip(1));
+    let mut args = Args::new(console::arguments(1));
     let Some(command) = args.next() else {
         out!("{HELP}");
         return Ok(());

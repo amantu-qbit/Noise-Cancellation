@@ -26,7 +26,7 @@ Options:
   -q, --quiet               Do not print a summary
   -h, --help                Show this help
 
-Input may be 8/16/24/32-bit PCM, float, A-law or mu-law, with any number of
+Input may be 8/16/24/32-bit PCM, float, A-law or mu-law, with up to 64
 channels, at 8, 16, 24, 32, 44.1 or 48 kHz, or any other multiple of 100 Hz
 from 8 to 192 kHz.
 
@@ -77,21 +77,28 @@ impl EngineOptions {
 
 enum Sink<'a> {
     File(WavWriter<BufWriter<File>>),
-    Pipe(WavWriter<BufWriter<StdoutLock<'a>>>),
+    /// Something that cannot be rewound to record the length afterwards,
+    /// such as a named pipe.
+    Stream(WavWriter<File>),
+    Pipe(WavWriter<StdoutLock<'a>>),
 }
 
 impl Sink<'_> {
     fn write(&mut self, samples: &[f32]) -> io::Result<()> {
         match self {
             Sink::File(w) => w.write_samples(samples),
-            Sink::Pipe(w) => w.write_samples(samples),
+            // Whoever reads a pipe may be listening live: nothing is held
+            // back for the sake of larger writes.
+            Sink::Stream(w) => w.write_samples(samples).and_then(|()| w.flush()),
+            Sink::Pipe(w) => w.write_samples(samples).and_then(|()| w.flush()),
         }
     }
 
     fn close(self) -> io::Result<()> {
         match self {
             Sink::File(w) => w.finalize()?.flush(),
-            Sink::Pipe(mut w) => w.flush(),
+            Sink::Stream(mut w) => w.pad().and_then(|()| w.flush()),
+            Sink::Pipe(mut w) => w.pad().and_then(|()| w.flush()),
         }
     }
 }
@@ -127,19 +134,11 @@ impl Summary {
     }
 }
 
-/// Denoise everything from `reader` into `write`, in bounded memory. The
-/// noise floor is first learned from the opening `prime_seconds`.
-pub fn process<R: Read>(
-    reader: &mut WavReader<R>,
-    options: &EngineOptions,
-    prime_seconds: f32,
-    mut write: impl FnMut(&[f32]) -> io::Result<()>,
-) -> Result<Summary> {
-    let spec = reader.spec();
-    let channels = spec.channels as usize;
-    let mut denoiser = MultiChannelDenoiser::new(
+/// The suppressor for audio laid out as `spec`, or why there is none.
+fn denoiser_for(spec: WavSpec, options: &EngineOptions) -> Result<MultiChannelDenoiser> {
+    let denoiser = MultiChannelDenoiser::new(
         options.config(spec.sample_rate),
-        channels,
+        spec.channels as usize,
         Alignment::Aligned,
     )
     .map_err(|e| match e {
@@ -155,6 +154,19 @@ pub fn process<R: Read>(
         ),
         other => other.to_string(),
     })?;
+    Ok(denoiser)
+}
+
+/// Denoise everything from `reader` into `write`, in bounded memory. The
+/// noise floor is first learned from the opening `prime_seconds`.
+fn process<R: Read>(
+    reader: &mut WavReader<R>,
+    mut denoiser: MultiChannelDenoiser,
+    prime_seconds: f32,
+    mut write: impl FnMut(&[f32]) -> io::Result<()>,
+) -> Result<Summary> {
+    let spec = reader.spec();
+    let channels = spec.channels as usize;
 
     // Work in 100 ms blocks.
     let block = (spec.sample_rate as usize / 10).max(1) * channels;
@@ -257,6 +269,15 @@ pub fn run(mut args: Args) -> Result<()> {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         };
+        // Two names of one file (hard links) do not look alike.
+        #[cfg(unix)]
+        let same = same || {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::metadata(&input), std::fs::metadata(&output)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        };
         if same {
             return Err("input and output are the same file".into());
         }
@@ -270,19 +291,25 @@ pub fn run(mut args: Args) -> Result<()> {
     };
     let mut reader = WavReader::new(source).map_err(|e| format!("'{input}': {e}"))?;
     let out_spec = reader.spec().writable();
+    // Everything that can be refused is refused before the output is
+    // touched: a run that fails must not empty a file that was there.
+    let denoiser = denoiser_for(reader.spec(), &options)?;
 
     let mut sink = if output == "-" {
-        let stdout = BufWriter::with_capacity(1 << 16, io::stdout().lock());
-        Sink::Pipe(WavWriter::new_streaming(stdout, out_spec)?)
+        Sink::Pipe(WavWriter::new_streaming(io::stdout().lock(), out_spec)?)
     } else {
         let file = File::create(&output).map_err(|e| format!("cannot create '{output}': {e}"))?;
-        Sink::File(WavWriter::new(
-            BufWriter::with_capacity(1 << 16, file),
-            out_spec,
-        )?)
+        if file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            Sink::File(WavWriter::new(
+                BufWriter::with_capacity(1 << 16, file),
+                out_spec,
+            )?)
+        } else {
+            Sink::Stream(WavWriter::new_streaming(file, out_spec)?)
+        }
     };
 
-    let summary = process(&mut reader, &options, prime, |samples| sink.write(samples))?;
+    let summary = process(&mut reader, denoiser, prime, |samples| sink.write(samples))?;
     sink.close()?;
 
     if !quiet {

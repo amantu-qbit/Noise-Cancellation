@@ -26,6 +26,10 @@ pub struct ServerConfig {
     /// A stream or upload that is silent on the wire this long is closed,
     /// as is a client that does not read for this long.
     pub idle_timeout: Duration,
+    /// Longest a batch request may take from its first byte to the last of
+    /// its reply. Without it, an upload that trickles in just fast enough
+    /// never to be idle would hold its place for ever.
+    pub batch_timeout: Duration,
     /// Time a client has to send the head of a request, which is also how
     /// long an unused connection is kept open.
     pub header_timeout: Duration,
@@ -44,6 +48,7 @@ impl Default for ServerConfig {
             max_body_bytes: 1 << 30,
             batch_buffer_bytes: 32 << 20,
             idle_timeout: Duration::from_secs(30),
+            batch_timeout: Duration::from_secs(600),
             header_timeout: Duration::from_secs(10),
             api_keys: Vec::new(),
         }
@@ -62,6 +67,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("batch_buffer_bytes", &self.batch_buffer_bytes)
             .field("idle_timeout", &self.idle_timeout)
+            .field("batch_timeout", &self.batch_timeout)
             .field("header_timeout", &self.header_timeout)
             .field(
                 "api_keys",

@@ -34,7 +34,7 @@ pub extern "C" fn quell_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn quell_simd_backend() -> *const c_char {
     let name: &CStr = match quell::simd_backend() {
-        "avx2+fma" => c"avx2+fma",
+        "avx2" => c"avx2",
         "sse2" => c"sse2",
         "neon" => c"neon",
         _ => c"portable",

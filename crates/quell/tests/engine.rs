@@ -469,3 +469,51 @@ fn priming_is_per_channel_and_survives_only_until_reset() {
     primed.finish(&mut again);
     assert_eq!(again, live);
 }
+
+#[test]
+fn an_empty_piece_is_accepted_with_any_number_of_channels() {
+    for channels in [1usize, 2, 6] {
+        let mut stream =
+            MultiChannelDenoiser::new(Config::new(16_000), channels, Alignment::Streaming).unwrap();
+        let mut out = Vec::new();
+        stream.prime(&[]);
+        assert_eq!(stream.process(&[], &mut out), 0, "{channels} channels");
+        assert!(out.is_empty());
+    }
+}
+
+/// Numbers too small for ordinary arithmetic (denormals) cost x86 dozens of
+/// times the usual per operation; they must not reach the transform.
+#[test]
+fn input_below_any_audible_level_is_silence() {
+    let mut denoiser = Denoiser::new(Config::new(16_000)).unwrap();
+    let hop = denoiser.frame_size();
+    let mut out = vec![1.0f32; hop];
+    for level in [1e-39f32, -1e-32, 1e-20, f32::MIN_POSITIVE] {
+        for _ in 0..4 {
+            denoiser.process_frame(&vec![level; hop], &mut out);
+            assert!(
+                out.iter().all(|&y| y == 0.0),
+                "input {level:e} left {:e}",
+                out[0]
+            );
+        }
+    }
+    // An ordinary quiet signal is not cut off: -120 dB passes.
+    let quiet: Vec<f32> = (0..hop).map(|n| 1e-6 * (n as f32 * 0.3).sin()).collect();
+    denoiser.process_frame(&quiet, &mut out);
+    denoiser.process_frame(&quiet, &mut out);
+    assert!(out.iter().any(|&y| y != 0.0));
+}
+
+#[test]
+fn asking_about_a_rate_keeps_nothing_and_every_such_rate_works() {
+    for rate in (0..=200_000u32).step_by(50) {
+        let supported = quell::is_supported_sample_rate(rate);
+        assert_eq!(
+            supported,
+            Denoiser::new(Config::new(rate)).is_ok(),
+            "{rate} Hz"
+        );
+    }
+}

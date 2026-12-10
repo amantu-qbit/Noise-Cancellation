@@ -158,6 +158,8 @@ struct HeaderParser {
     phase: Phase,
     scratch: Vec<u8>,
     spec: Option<WavSpec>,
+    /// Whether the file as a whole was written without knowing its length.
+    open_ended: bool,
 }
 
 impl HeaderParser {
@@ -166,6 +168,7 @@ impl HeaderParser {
             phase: Phase::Riff,
             scratch: Vec::new(),
             spec: None,
+            open_ended: false,
         }
     }
 
@@ -214,6 +217,8 @@ impl HeaderParser {
                     {
                         return Err(WavError::Invalid("missing RIFF/WAVE header"));
                     }
+                    let size = u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]]);
+                    self.open_ended = size == 0 || size == u32::MAX;
                     self.scratch.clear();
                     self.phase = Phase::ChunkHead;
                 }
@@ -239,9 +244,11 @@ impl HeaderParser {
                                 .ok_or(WavError::Invalid("data chunk before fmt chunk"))?;
                             // Writers that do not know the length up front
                             // leave 0 or all ones; in both cases the samples
-                            // run to the end of the input.
+                            // run to the end of the input. A zero in a file
+                            // of known length is a recording with no audio.
                             let length = match size {
-                                0 | 0xffff_ffff => None,
+                                0xffff_ffff => None,
+                                0 if self.open_ended => None,
                                 n => Some(n),
                             };
                             self.scratch.clear();
@@ -399,7 +406,9 @@ impl<R: Read> WavReader<R> {
     pub fn read_all(&mut self) -> io::Result<Vec<f32>> {
         let mut out = Vec::new();
         if let Some(n) = self.samples_remaining() {
-            out.reserve(n.min(1 << 28) as usize);
+            // The header may claim anything: reserve little and let the
+            // vector grow with what is really there.
+            out.reserve(n.min(1 << 20) as usize);
         }
         while self.read_samples(&mut out, 1 << 16)? > 0 {}
         Ok(out)
@@ -551,6 +560,14 @@ fn parse_fmt(fmt: &[u8]) -> Result<WavSpec, WavError> {
     if channels == 0 {
         return Err(WavError::Invalid("zero channels"));
     }
+    // Samples stored with padding (24 bits in four bytes, say) would be
+    // read as noise.
+    let block = u16_at(12) as u32;
+    if block != 0 && block != channels as u32 * (bits as u32 / 8) {
+        return Err(WavError::Unsupported(format!(
+            "blocks of {block} bytes for {channels} channel(s) of {bits} bits"
+        )));
+    }
     if sample_rate == 0 {
         return Err(WavError::Invalid("zero sample rate"));
     }
@@ -568,6 +585,7 @@ pub struct WavWriter<W> {
     writer: W,
     spec: WavSpec,
     data_bytes: u64,
+    padded: bool,
     buf: Vec<u8>,
 }
 
@@ -580,7 +598,11 @@ fn write_header<W: Write>(
 ) -> io::Result<()> {
     let block = spec.channels as u32 * spec.bytes_per_sample() as u32;
     let (riff_size, data_size) = match data_bytes {
-        Some(n) if n + HEADER_LEN - 8 <= u32::MAX as u64 => ((n + HEADER_LEN - 8) as u32, n as u32),
+        // A chunk of odd length is followed by a pad byte, which counts
+        // for the file but not for the chunk.
+        Some(n) if n + (n & 1) + HEADER_LEN - 8 <= u32::MAX as u64 => {
+            ((n + (n & 1) + HEADER_LEN - 8) as u32, n as u32)
+        }
         // Unknown or too long for a 32-bit header: mark as "until the end".
         _ => (u32::MAX, u32::MAX),
     };
@@ -625,6 +647,7 @@ impl<W: Write> WavWriter<W> {
             writer,
             spec,
             data_bytes: 0,
+            padded: false,
             buf: Vec::new(),
         })
     }
@@ -639,6 +662,7 @@ impl<W: Write> WavWriter<W> {
             writer,
             spec,
             data_bytes: 0,
+            padded: false,
             buf: Vec::new(),
         })
     }
@@ -662,6 +686,18 @@ impl<W: Write> WavWriter<W> {
         self.writer.write_all(&self.buf)
     }
 
+    /// End the audio: a data chunk of odd length (24-bit audio with an odd
+    /// number of samples) gets the pad byte that the file format asks for.
+    /// Call it after the last samples when the sink cannot seek;
+    /// [`finalize`](Self::finalize) does it by itself.
+    pub fn pad(&mut self) -> io::Result<()> {
+        if self.data_bytes % 2 == 1 && !self.padded {
+            self.padded = true;
+            self.writer.write_all(&[0])?;
+        }
+        Ok(())
+    }
+
     /// Flush the underlying writer.
     pub fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
@@ -680,6 +716,7 @@ impl<W: Write + Seek> WavWriter<W> {
         self.writer.seek(SeekFrom::Start(0))?;
         write_header(&mut self.writer, self.spec, Some(self.data_bytes))?;
         self.writer.seek(SeekFrom::End(0))?;
+        self.pad()?;
         self.writer.flush()?;
         Ok(self.writer)
     }

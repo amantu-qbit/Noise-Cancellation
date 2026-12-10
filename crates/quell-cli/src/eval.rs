@@ -101,19 +101,25 @@ pub fn run(mut args: Args) -> Result<()> {
     let pauses = pause_noise_reduction_db(clean, noisy, enhanced, rate);
 
     if json {
+        // A score that does not exist (no pause to measure, a silent
+        // reference) is null: JSON has no NaN or infinity.
+        let v = |value: f64| match value.is_finite() {
+            true => format!("{value:.3}"),
+            false => "null".to_string(),
+        };
         outln!(
             "{{\"seconds\":{:.3},\"sample_rate\":{rate},\
-             \"noisy\":{{\"snr\":{:.3},\"si_sdr\":{:.3},\"seg_snr\":{:.3}}},\
-             \"enhanced\":{{\"snr\":{:.3},\"si_sdr\":{:.3},\"seg_snr\":{:.3}}},\
-             \"pause_noise_reduction\":{:.3}}}",
+             \"noisy\":{{\"snr\":{},\"si_sdr\":{},\"seg_snr\":{}}},\
+             \"enhanced\":{{\"snr\":{},\"si_sdr\":{},\"seg_snr\":{}}},\
+             \"pause_noise_reduction\":{}}}",
             n as f64 / rate as f64,
-            before.snr,
-            before.si_sdr,
-            before.segmental_snr,
-            after.snr,
-            after.si_sdr,
-            after.segmental_snr,
-            pauses
+            v(before.snr),
+            v(before.si_sdr),
+            v(before.segmental_snr),
+            v(after.snr),
+            v(after.si_sdr),
+            v(after.segmental_snr),
+            v(pauses)
         );
     } else {
         outln!(

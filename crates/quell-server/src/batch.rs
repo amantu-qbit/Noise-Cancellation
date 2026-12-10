@@ -11,7 +11,9 @@
 //! begins only once that much has arrived.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, BodyDataStream, Bytes};
@@ -21,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use quell::wav::{WavDecoder, WavError, WavSpec, WavWriter};
 use quell::{Alignment, MultiChannelDenoiser};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 use crate::error::ApiError;
@@ -35,7 +37,19 @@ const REPLY_CHUNK_BYTES: usize = 64 << 10;
 /// yielding to other tasks in between.
 const SLICE_SAMPLES: usize = 1 << 14;
 
-type ReplySender = mpsc::Sender<Result<Bytes, io::Error>>;
+/// The way out for the reply. Every piece carries its share of the byte
+/// budget, which is returned when the connection has taken the piece, so
+/// that what waits for a slow reader is limited in bytes however small the
+/// pieces are.
+struct ReplyQueue {
+    tx: mpsc::UnboundedSender<(Bytes, OwnedSemaphorePermit)>,
+    budget: Arc<Semaphore>,
+    /// Largest piece: no larger than the whole budget.
+    piece: usize,
+    /// Set once the last byte of a sound reply is queued. A reply that ends
+    /// without it is cut off, so that the client sees an incomplete transfer.
+    complete: Arc<AtomicBool>,
+}
 
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
@@ -73,13 +87,32 @@ pub(crate) async fn handle(
     // The job reports the outcome of reading the header, then streams the
     // reply through a bounded queue.
     let (head_tx, head_rx) = oneshot::channel();
-    let slots = (state.config.batch_buffer_bytes / REPLY_CHUNK_BYTES).max(4);
-    let (reply_tx, mut reply_rx) = mpsc::channel(slots);
-    tokio::spawn(job(state.clone(), params, body, head_tx, reply_tx, permit));
+    let bytes = state
+        .config
+        .batch_buffer_bytes
+        .clamp(1024, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
+    let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+    let complete = Arc::new(AtomicBool::new(false));
+    let queue = ReplyQueue {
+        tx: reply_tx,
+        budget: Arc::new(Semaphore::new(bytes)),
+        piece: bytes.min(REPLY_CHUNK_BYTES),
+        complete: complete.clone(),
+    };
+    tokio::spawn(job(state.clone(), params, body, head_tx, queue, permit));
 
     match head_rx.await {
         Ok(Ok(content_type)) => {
-            let stream = futures_util::stream::poll_fn(move |cx| reply_rx.poll_recv(cx));
+            let mut reported = false;
+            let stream = futures_util::stream::poll_fn(move |cx| match reply_rx.poll_recv(cx) {
+                Poll::Ready(Some((piece, _share))) => Poll::Ready(Some(Ok(piece))),
+                Poll::Ready(None) if !reported && !complete.load(Ordering::Acquire) => {
+                    reported = true;
+                    Poll::Ready(Some(Err(io::Error::other("the reply was cut short"))))
+                }
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            });
             let mut response = Response::new(Body::from_stream(stream));
             response
                 .headers_mut()
@@ -167,8 +200,13 @@ enum Chunk {
     Failed(&'static str),
 }
 
-async fn next_chunk(body: &mut BodyDataStream, idle: Duration) -> Chunk {
-    match timeout(idle, body.next()).await {
+async fn next_chunk(body: &mut BodyDataStream, idle: Duration, deadline: Instant) -> Chunk {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Chunk::Failed("the request took too long");
+    }
+    match timeout(idle.min(left), body.next()).await {
+        Err(_) if left <= idle => Chunk::Failed("the request took too long"),
         Err(_) => Chunk::Failed("timed out waiting for the upload"),
         Ok(None) => Chunk::End,
         Ok(Some(Ok(bytes))) => Chunk::Data(bytes),
@@ -178,15 +216,19 @@ async fn next_chunk(body: &mut BodyDataStream, idle: Duration) -> Chunk {
 
 /// Queue bytes of the reply. Fails when the client is gone or has not read
 /// for the idle timeout while the queue was full.
-async fn reply(tx: &ReplySender, bytes: Vec<u8>, idle: Duration) -> Result<usize, &'static str> {
+async fn reply(queue: &ReplyQueue, bytes: Vec<u8>, idle: Duration) -> Result<usize, &'static str> {
     let total = bytes.len();
     let mut bytes = Bytes::from(bytes);
     while !bytes.is_empty() {
-        let piece = bytes.split_to(bytes.len().min(REPLY_CHUNK_BYTES));
-        match timeout(idle, tx.send(Ok(piece))).await {
-            Ok(Ok(())) => {}
+        let piece = bytes.split_to(bytes.len().min(queue.piece));
+        let share = queue.budget.clone().acquire_many_owned(piece.len() as u32);
+        let share = match timeout(idle, share).await {
+            Ok(Ok(share)) => share,
             Ok(Err(_)) => return Err("the client went away"),
             Err(_) => return Err("the client stopped reading"),
+        };
+        if queue.tx.send((piece, share)).is_err() {
+            return Err("the client went away");
         }
     }
     Ok(total)
@@ -197,11 +239,12 @@ async fn job(
     params: BatchParams,
     body: Body,
     head: oneshot::Sender<Result<&'static str, ApiError>>,
-    tx: ReplySender,
+    queue: ReplyQueue,
     _permit: OwnedSemaphorePermit,
 ) {
     let _active = state.metrics.begin(Endpoint::Batch);
     let idle = state.config.idle_timeout;
+    let deadline = Instant::now() + state.config.batch_timeout;
     let limit = state.config.max_body_bytes;
     let mut body = body.into_data_stream();
     let mut source = match params.raw {
@@ -216,7 +259,7 @@ async fn job(
         if let Some(layout) = source.layout() {
             break layout;
         }
-        let outcome = match next_chunk(&mut body, idle).await {
+        let outcome = match next_chunk(&mut body, idle, deadline).await {
             Chunk::Data(bytes) => {
                 received += bytes.len() as u64;
                 if received > limit {
@@ -258,6 +301,8 @@ async fn job(
 
     // The reply mirrors the request: raw PCM for raw PCM; for a WAV file, a
     // WAV file of the same length in the nearest format that can be written.
+    // The length that the header of the reply promises, in samples.
+    let mut promised: Option<u64> = None;
     let (mut sink, content_type, mut pending) = match &source {
         Source::Raw(_, layout) => (
             Sink::Raw(*layout, Vec::new()),
@@ -266,7 +311,11 @@ async fn job(
         ),
         Source::Wav(decoder) => {
             let spec: WavSpec = decoder.spec().expect("layout is known").writable();
-            let writer = match decoder.declared_samples() {
+            // Whole sample frames only, as the decoder delivers them.
+            promised = decoder
+                .declared_samples()
+                .map(|total| total - total % channels as u64);
+            let writer = match promised {
                 Some(total) => WavWriter::with_length(Vec::new(), spec, total),
                 None => WavWriter::new_streaming(Vec::new(), spec),
             };
@@ -290,6 +339,7 @@ async fn job(
     // short, which the client sees as an incomplete transfer.
     let mut cleaned: Vec<f32> = Vec::new();
     let mut sent: u64 = 0;
+    let mut written: u64 = 0;
     // The opening is held back until there is enough of it to learn the
     // noise from, or the upload has ended.
     let prime = params.prime_samples(sample_rate, channels);
@@ -329,10 +379,11 @@ async fn job(
                 busy,
             );
             samples.clear();
+            written += cleaned.len() as u64;
             pending.extend_from_slice(&sink.write(&cleaned));
         }
         if !pending.is_empty() {
-            match reply(&tx, std::mem::take(&mut pending), idle).await {
+            match reply(&queue, std::mem::take(&mut pending), idle).await {
                 Ok(n) => sent += n as u64,
                 Err(why) => break Some(why),
             }
@@ -343,7 +394,7 @@ async fn job(
         // Give streams a turn between pieces of a fast upload.
         tokio::task::yield_now().await;
 
-        match next_chunk(&mut body, idle).await {
+        match next_chunk(&mut body, idle, deadline).await {
             Chunk::Data(bytes) => {
                 received += bytes.len() as u64;
                 if received > limit {
@@ -363,15 +414,28 @@ async fn job(
         None => {
             cleaned.clear();
             denoiser.finish(&mut cleaned);
-            let tail = sink.write(&cleaned);
-            match reply(&tx, tail, idle).await {
-                Ok(n) => state.metrics.bytes(Endpoint::Batch, 0, n as u64),
+            written += cleaned.len() as u64;
+            let mut tail = sink.write(&cleaned);
+            if let Sink::Wav(writer) = &mut sink {
+                let _ = writer.pad();
+                tail.extend_from_slice(&std::mem::take(writer.get_mut()));
+            }
+            // A file that ends before its header said it would has a reply
+            // whose header promises too much: that reply is not complete.
+            let whole = promised.is_none_or(|total| total == written);
+            match reply(&queue, tail, idle).await {
+                Ok(n) if whole => {
+                    state.metrics.bytes(Endpoint::Batch, 0, n as u64);
+                    queue.complete.store(true, Ordering::Release);
+                }
+                Ok(n) => {
+                    state.metrics.bytes(Endpoint::Batch, 0, n as u64);
+                    state.metrics.failed();
+                }
                 Err(_) => state.metrics.failed(),
             }
         }
-        Some(why) => {
-            state.metrics.failed();
-            let _ = tx.send(Err(io::Error::other(why))).await;
-        }
+        // Dropping the queue without marking it complete cuts the reply off.
+        Some(_) => state.metrics.failed(),
     }
 }

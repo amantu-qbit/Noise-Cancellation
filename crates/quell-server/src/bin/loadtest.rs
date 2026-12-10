@@ -347,7 +347,10 @@ async fn read_metrics(options: &Options) -> Option<Reading> {
         cpu_seconds: value("process_cpu_seconds_total")?,
         resident_bytes: value("process_resident_memory_bytes")?,
         active_streams: value("quell_requests_active{endpoint=\"stream\"}")?,
-        total_streams: value("quell_requests_total{endpoint=\"stream\"}")?,
+        // Uploads count as well: a server that has worked holds memory
+        // that is not the streams' doing.
+        total_streams: value("quell_requests_total{endpoint=\"stream\"}")?
+            + value("quell_requests_total{endpoint=\"batch\"}").unwrap_or(0.0),
         audio_seconds: value("quell_audio_seconds_total{endpoint=\"stream\"}")?,
         busy_seconds: value("quell_processing_seconds_total{endpoint=\"stream\"}")?,
     })
@@ -425,8 +428,15 @@ async fn run(options: Options) -> Result<bool, String> {
         options.format.name()
     );
     if let Some(key) = &options.api_key {
+        // The key may hold characters that mean something in a URL.
         url.push_str("&api_key=");
-        url.push_str(key);
+        for byte in key.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                url.push(byte as char);
+            } else {
+                url.push_str(&format!("%{byte:02X}"));
+            }
+        }
     }
     let shared = Arc::new(Shared {
         clip: clip(&options, message_frames),
@@ -651,7 +661,7 @@ async fn run(options: Options) -> Result<bool, String> {
 }
 
 fn main() -> ExitCode {
-    let options = match parse_args(std::env::args().skip(1)) {
+    let options = match parse_args(console::arguments(2)) {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {

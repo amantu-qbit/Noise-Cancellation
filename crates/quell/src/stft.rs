@@ -19,12 +19,14 @@
 use crate::fft::RealFft;
 use crate::Error;
 use std::f64::consts::PI;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Frames per second at every sample rate.
 pub const FRAMES_PER_SECOND: u32 = 100;
 /// Input samples are limited to this magnitude (+24 dB over full scale).
 const MAX_SAMPLE: f32 = 16.0;
+/// Input below this level (-300 dB) is taken as silence.
+const MIN_SAMPLE: f32 = 1e-15;
 
 /// Lowest and highest sample rates the engine accepts.
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
@@ -43,14 +45,19 @@ pub struct Plan {
 impl Plan {
     /// Fetch the shared plan for `sample_rate`, building it on first use.
     pub fn get(sample_rate: u32) -> Result<Arc<Plan>, Error> {
-        static CACHE: OnceLock<Mutex<Vec<Arc<Plan>>>> = OnceLock::new();
+        // A plan lives as long as a stream uses it: the tables of a rate that
+        // nobody uses any more are not kept (all 1841 rates together would
+        // take 65 MiB).
+        static CACHE: OnceLock<Mutex<Vec<Weak<Plan>>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(plan) = cache.iter().find(|p| p.sample_rate == sample_rate) {
-            return Ok(plan.clone());
+        cache.retain(|plan| plan.strong_count() > 0);
+        let known = cache.iter().filter_map(Weak::upgrade);
+        if let Some(plan) = known.into_iter().find(|p| p.sample_rate == sample_rate) {
+            return Ok(plan);
         }
         let plan = Arc::new(Plan::build(sample_rate)?);
-        cache.push(plan.clone());
+        cache.push(Arc::downgrade(&plan));
         Ok(plan)
     }
 
@@ -129,8 +136,9 @@ pub const fn scratch_len(size: usize) -> usize {
 /// Length of the transform used for a window of `frame` samples: the first
 /// length from `frame` up that is eight times a product of twos, threes,
 /// fives and sevens. Those are the lengths at which the transform works on
-/// four values at a time with its cheapest passes. Every length that the
-/// usual sample rates give is one of them already.
+/// four values at a time with its cheapest passes. The windows of 8, 16, 24,
+/// 32, 48 and 96 kHz have such a length already; the 882 samples of 44.1 kHz
+/// are extended to 896.
 pub const fn transform_size(frame: usize) -> usize {
     let mut size = if frame < 32 {
         32
@@ -155,7 +163,8 @@ pub const fn transform_size(frame: usize) -> usize {
 
 /// Whether `sample_rate` can be processed.
 pub fn is_supported_sample_rate(sample_rate: u32) -> bool {
-    Plan::get(sample_rate).is_ok()
+    (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate)
+        && sample_rate.is_multiple_of(FRAMES_PER_SECOND)
 }
 
 /// Per-stream analysis/synthesis state: 20 ms of audio. Everything else a
@@ -208,8 +217,10 @@ impl Stft {
             *t = x * w;
         }
         for (((t, p), &x), &w) in t_new.iter_mut().zip(prev.iter_mut()).zip(input).zip(w_new) {
-            // Keep NaN, infinity and absurd levels out of the filter state.
-            let x = if x.is_finite() {
+            // Keep NaN, infinity and absurd levels out of the filter state,
+            // and also levels so low that the arithmetic on them would be
+            // slow (denormal numbers cost x86 dozens of times the usual).
+            let x = if x.is_finite() && x.abs() >= MIN_SAMPLE {
                 x.max(-MAX_SAMPLE).min(MAX_SAMPLE)
             } else {
                 0.0
@@ -275,7 +286,7 @@ mod tests {
 
     #[test]
     fn the_transform_is_the_window_or_slightly_longer() {
-        // The usual rates need no padding.
+        // These rates need no padding.
         for rate in [8000u32, 12000, 16000, 24000, 32000, 48000, 96000, 192000] {
             let plan = Plan::get(rate).unwrap();
             assert_eq!(plan.transform_size(), 2 * plan.hop(), "rate {rate}");

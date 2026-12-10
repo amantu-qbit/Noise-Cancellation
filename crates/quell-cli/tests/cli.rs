@@ -279,3 +279,155 @@ fn a_reader_that_goes_away_ends_the_program_quietly() {
         .expect("cannot run quell");
     assert_eq!(status.code(), Some(1), "ended with {status}");
 }
+
+/// Interleaved 16-bit silence with a little noise, as raw bytes.
+fn raw_stereo(sample_frames: usize) -> Vec<u8> {
+    (0..sample_frames * 2)
+        .flat_map(|n| (((n * 7919) % 2001) as i16 - 1000).to_le_bytes())
+        .collect()
+}
+
+fn with_input(args: &[&str], input: &[u8]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(QUELL)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("cannot run quell");
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    output
+}
+
+#[test]
+fn stereo_input_that_ends_inside_a_sample_frame_is_not_fatal() {
+    // One byte beyond whole frames: the stray byte is dropped.
+    let whole = raw_stereo(1600);
+    let mut ragged = whole.clone();
+    ragged.push(0x55);
+    let clean = with_input(&["stream", "-r", "16000", "-c", "2"], &whole);
+    let odd = with_input(&["stream", "-r", "16000", "-c", "2"], &ragged);
+    assert!(odd.status.success(), "{}", text(&odd.stderr));
+    assert_eq!(odd.stdout, clean.stdout);
+    // A single stray byte and nothing else.
+    let lone = with_input(&["stream", "-r", "16000", "-c", "2"], &[1]);
+    assert!(lone.status.success(), "{}", text(&lone.stderr));
+
+    let dir = Workspace::new("ragged");
+    let (input, output) = (dir.path("in.wav"), dir.path("out.wav"));
+    let spec = quell::wav::WavSpec::pcm16(16000, 2);
+    let samples: Vec<f32> = (0..6401).map(|n| (n as f32 * 0.37).sin() * 0.1).collect();
+    let mut file = quell::wav::encode(spec, &samples[..6400]).unwrap();
+    // One more sample than whole frames, declared in the header.
+    file.extend_from_slice(&[0, 1]);
+    let data = (file.len() - 44) as u32;
+    file[40..44].copy_from_slice(&data.to_le_bytes());
+    file[4..8].copy_from_slice(&(data + 36).to_le_bytes());
+    std::fs::write(&input, &file).unwrap();
+    ok(&["denoise", "-q", &input, &output]);
+    assert_eq!(layout(&output), (16000, 2, 3200));
+}
+
+#[test]
+fn a_run_that_is_refused_leaves_the_output_alone() {
+    let dir = Workspace::new("refused");
+    let (input, output) = (dir.path("in.wav"), dir.path("precious.wav"));
+    // 11.025 kHz is not a rate the engine takes.
+    let spec = quell::wav::WavSpec::pcm16(11025, 1);
+    std::fs::write(&input, quell::wav::encode(spec, &[0.0; 1000]).unwrap()).unwrap();
+    std::fs::write(&output, b"do not lose me").unwrap();
+    let refused = quell(&["denoise", &input, &output]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(std::fs::read(&output).unwrap(), b"do not lose me");
+
+    // Two names for one file are the same file.
+    #[cfg(unix)]
+    {
+        let (noisy, link) = (dir.path("noisy.wav"), dir.path("link.wav"));
+        ok(&["synth", "--seconds", "1", "-o", &noisy]);
+        std::fs::hard_link(&noisy, &link).unwrap();
+        let before = std::fs::read(&noisy).unwrap();
+        let same = quell(&["denoise", &noisy, &link]);
+        assert_eq!(same.status.code(), Some(1));
+        assert!(
+            text(&same.stderr).contains("same file"),
+            "{}",
+            text(&same.stderr)
+        );
+        assert_eq!(std::fs::read(&noisy).unwrap(), before);
+    }
+}
+
+#[test]
+fn scores_that_do_not_exist_are_null_in_json() {
+    let dir = Workspace::new("eval-json");
+    let (flat, noisy) = (dir.path("flat.wav"), dir.path("noisy.wav"));
+    ok(&["synth", "--kind", "white", "--seconds", "1", "-o", &flat]);
+    ok(&[
+        "synth",
+        "--kind",
+        "white",
+        "--seconds",
+        "1",
+        "--seed",
+        "2",
+        "-o",
+        &noisy,
+    ]);
+    // Steady noise as the reference has no pauses to measure.
+    let report = ok(&["eval", "--json", "--clean", &flat, "--noisy", &noisy]);
+    assert!(
+        !report.contains("NaN") && !report.contains("inf"),
+        "{report}"
+    );
+    assert!(
+        report.contains("\"pause_noise_reduction\":null"),
+        "{report}"
+    );
+}
+
+#[test]
+fn absurd_benchmark_sizes_are_refused() {
+    for args in [
+        &["bench", "--seconds", "1e18"][..],
+        &["bench", "--streams", "99999999999"],
+    ] {
+        let output = quell(args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "quell {args:?}: {}",
+            output.status
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_text_is_reported() {
+    use std::os::unix::ffi::OsStrExt;
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.wav");
+    let output = Command::new(QUELL)
+        .arg("denoise")
+        .arg(odd)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "ended with {}",
+        output.status
+    );
+    assert!(
+        text(&output.stderr).contains("not valid UTF-8"),
+        "{}",
+        text(&output.stderr)
+    );
+}

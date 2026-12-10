@@ -85,6 +85,9 @@ pub(crate) async fn handle(
         .read_buffer_size(READ_BUFFER_BYTES)
         // Write each reply at once: there is nothing to batch it with.
         .write_buffer_size(0)
+        // What a client that does not read may leave waiting here: without a
+        // limit, the answers to a flood of pings would pile up for ever.
+        .max_write_buffer_size(limit.saturating_mul(2).max(64 << 10))
         .on_upgrade(move |socket| serve(socket, state, params, permit))
 }
 
@@ -95,7 +98,9 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
         code,
         reason: reason.into(),
     };
-    if socket.send(Message::Close(Some(frame))).await.is_ok() {
+    // A peer that reads nothing must not hold the stream open.
+    let sent = timeout(CLOSE_WAIT, socket.send(Message::Close(Some(frame)))).await;
+    if matches!(sent, Ok(Ok(()))) {
         linger(socket).await;
     }
 }
@@ -148,11 +153,7 @@ async fn serve(
         "latency_ms": 10,
         "attenuation_db": params.engine.attenuation_db,
     });
-    if socket
-        .send(Message::Text(ready.to_string().into()))
-        .await
-        .is_err()
-    {
+    if !send(&mut socket, Message::Text(ready.to_string().into()), idle).await {
         return;
     }
 
@@ -218,6 +219,8 @@ async fn serve(
                 let mut clock = Instant::now();
                 let mut slices = samples.chunks(step).peekable();
                 let mut since_yield = 0;
+                // Events that fell due in this message: frame count and peak.
+                let mut events: Vec<(u64, f32)> = Vec::new();
                 while let Some(slice) = slices.next() {
                     let before = cleaned.len();
                     denoiser.process(slice, &mut cleaned);
@@ -225,6 +228,11 @@ async fn serve(
                         vad_peak = vad_peak.max(denoiser.speech_probability());
                         vad_frames_seen +=
                             ((cleaned.len() - before) / (frame_samples * layout.channels)) as u64;
+                        while vad_frames_seen >= vad_due {
+                            events.push((vad_due, vad_peak));
+                            vad_peak = 0.0;
+                            vad_due += params.vad_frames as u64;
+                        }
                     }
                     since_yield += slice.len();
                     if since_yield >= SLICE_FRAMES * layout.channels && slices.peek().is_some() {
@@ -257,14 +265,12 @@ async fn serve(
                     .metrics
                     .bytes(Endpoint::Stream, data.len() as u64, sent as u64);
 
-                if params.vad_frames > 0 && vad_frames_seen >= vad_due {
+                for (due, peak) in events {
                     let event = json!({
                         "type": "vad",
-                        "time": frames_out as f64 / layout.sample_rate as f64,
-                        "speech_probability": (vad_peak as f64 * 1000.0).round() / 1000.0,
+                        "time": due as f64 / 100.0,
+                        "speech_probability": (peak as f64 * 1000.0).round() / 1000.0,
                     });
-                    vad_peak = 0.0;
-                    vad_due = vad_frames_seen + params.vad_frames as u64;
                     if !send(&mut socket, Message::Text(event.to_string().into()), idle).await {
                         state.metrics.failed();
                         return;

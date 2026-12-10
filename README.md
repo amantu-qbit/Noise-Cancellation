@@ -41,8 +41,8 @@ neural networks. Quell has none yet; adding one is the next step
 ([Roadmap](#roadmap)). Krisp itself is proprietary and was not run here, so
 nothing below is a measured comparison with it.
 
-What Quell offers today: a thousandth of a core per stream or less, 10 ms of
-delay, no model files, no GPU, and code you can read and run yourself.
+What Quell offers today: a thousandth of a core or less per 16 kHz stream in
+the engine, about twice that through the server, 10 ms of delay, no model files, no GPU, and code you can read and run yourself.
 
 ## Quick start
 
@@ -102,7 +102,7 @@ ws://host:8080/v1/stream?sample_rate=16000
 | `format`         | `s16le`  | `s16le` or `f32le`                                       |
 | `attenuation_db` | `24`     | Most that noise is turned down, 0 to 100                 |
 | `high_pass`      | `true`   | Cut rumble below 50 Hz                                   |
-| `vad`            | `0`      | Send a speech-probability event every this many ms       |
+| `vad`            | `0`      | Send a speech-probability event per this many ms of audio |
 | `api_key`        |          | For clients that cannot set headers                      |
 
 Send raw PCM in binary messages of any size. Cleaned PCM comes back in binary
@@ -112,7 +112,7 @@ with a message of the same size. Text messages are JSON.
 | From the server                                               | When                        |
 | ------------------------------------------------------------- | --------------------------- |
 | `{"type":"ready","sample_rate":16000,"frame_samples":160,…}`  | The stream is open          |
-| `{"type":"vad","time":1.0,"speech_probability":0.98}`         | Every `vad` ms              |
+| `{"type":"vad","time":1.0,"speech_probability":0.98}`         | Per `vad` ms of audio       |
 | `{"type":"configured"}`, `{"type":"reset"}`                   | A request below was applied |
 | `{"type":"finished","frames_in":…,"frames_out":…}`            | After `finish`, then closes |
 | `{"type":"error","code":"…","message":"…"}`                   | A text message was refused  |
@@ -129,9 +129,15 @@ Python.
 ### Recordings: `POST /v1/denoise`
 
 The body is a WAV file, or raw PCM with `sample_rate`, `channels` and `format`
-in the query. The reply has the same format and length, and is produced while
+in the query. The reply has the same sample rate, channels and duration, in
+the same sample format where that can be written (8-bit, A-law and mu-law
+come back as 16-bit PCM, 64-bit float as 32-bit float). It is produced while
 the upload is still arriving, so memory does not grow with the length of the
 recording. `attenuation_db` and `high_pass` work as above.
+
+A reply that the server could not finish (the upload broke off, ended before
+its header said it would, or took longer than `--batch-timeout`) is cut off
+without its final chunk, so an HTTP client reports an incomplete transfer.
 
 `prime` (default `3`, at most `10`) is the number of seconds at the start that
 the noise is learned from before anything is cleaned, so that speech in the
@@ -142,21 +148,23 @@ first second survives. The reply only begins once that much has arrived; use
 
 | Endpoint       | Purpose                                                        |
 | -------------- | -------------------------------------------------------------- |
-| `GET /v1/info` | Version, instruction set, limits, whether a key is needed      |
+| `GET /v1/info` | Version, instruction set and limits                            |
 | `GET /healthz` | Liveness                                                       |
 | `GET /metrics` | Prometheus: streams, audio seconds, CPU seconds, bytes, errors |
 
 Errors are JSON, `{"error":{"code":"…","message":"…"}}`, with status 400, 401,
-404, 413, 426 or 503.
+404, 405, 413, 415, 426 or 503.
 
 **Keys.** Put one key per line in a file and pass `--api-key-file`, or set
 `QUELL_API_KEYS=key1,key2`. Clients send `Authorization: Bearer <key>`, an
-`x-api-key` header, or `api_key` in the query.
+`x-api-key` header, or `api_key` in the query. With keys set, everything
+but `/healthz` asks for one.
 
 **TLS.** `quelld` speaks plain HTTP. Put it behind a proxy that terminates TLS.
 
-**Limits.** Concurrent streams, uploads, channels, message and body sizes and
-idle time are all capped, with defaults shown by `quelld --help`. On SIGTERM
+**Limits.** Concurrent streams, uploads, channels, message and body sizes,
+idle time, the time a client may go without reading and the total time of an
+upload are all capped, with defaults shown by `quelld --help`. On SIGTERM
 the server stops accepting, lets requests finish for `--shutdown-grace`
 seconds and closes streams with code 1001.
 
@@ -171,7 +179,8 @@ docker run --rm -p 8080:8080 quelld
 ```
 
 The image is distroless and runs as a non-root user; its health check is
-`quelld --check`. The Dockerfile was written without a Docker daemon at hand
+`quelld --check`, which sees environment variables only, so move the server
+to another address with `-e QUELL_LISTEN=...` rather than `--listen`. The Dockerfile was written without a Docker daemon at hand
 and has not been built yet: treat the first build as its test.
 
 ### Load testing
@@ -231,7 +240,7 @@ cc app.c -I crates/quell-ffi/include target/release/libquell_ffi.a -lpthread -ld
 ## Performance
 
 Everything below was measured on one machine: a KVM guest with 4 cores of an
-Intel Xeon at 2.3 GHz (AVX2 and FMA in use), Linux 6.18, Rust 1.97. It is a
+Intel Xeon at 2.3 GHz (AVX2 in use), Linux 6.18, Rust 1.97. It is a
 shared cloud VM, and repeated runs of the same build differed by up to 40 %
 when the host was busy; the figures are from quiet runs.
 
@@ -246,7 +255,9 @@ when the host was busy; the figures are from quiet runs.
 | 44.1 kHz | 8.9 µs            | 24 µs           | 1,000×               | 17.5 KiB          |
 | 48 kHz   | 9.5 µs            | 24 µs           | 1,000×               | 18.8 KiB          |
 
-The work per frame hardly depends on the audio. The tail is about 15 µs
+The work per frame hardly depends on the audio (input too faint to be
+represented normally, below -300 dB, is treated as silence so that it cannot
+slow the arithmetic down). The tail is about 15 µs
 above the median at every rate, which points at the machine interrupting a
 frame rather than at the engine; a longer frame is simply hit more often.
 
@@ -275,7 +286,8 @@ message to having its audio back; the 10 ms delay of the engine comes on top.
 | 1,000 at 8 kHz  | 0.92 cores | 0.61 ms            | 2.50 ms | 3.97 ms |               |
 | 300 at 48 kHz   | 0.76 cores | 0.38 ms            | 1.25 ms | 2.24 ms |               |
 
-A stream costs the server about 22 KiB and 0.12 to 0.19 % of a core, more than
+At 16 kHz a stream costs the server about 22 KiB and 0.12 to 0.19 % of a core
+(0.25 % at 48 kHz), more than
 half of it WebSocket and TCP work rather than noise suppression. At 2,000
 streams the server used 1.9 cores, but the load generator could no longer keep
 time on the cores that were left (a hundredth of its own sends went out 39 ms
@@ -288,7 +300,7 @@ late or worse), so that run says nothing about latency.
   side by side in the four lanes of a vector register, with dedicated passes
   for the radices 2, 3, 4, 5 and 7.
 - The frame pipeline is compiled twice, once for SSE2 or NEON and once for
-  AVX2 and FMA, and the faster one the CPU supports is picked at start.
+  AVX2, and the faster one the CPU supports is picked at start.
 - Up to 48 kHz a stream owns two small allocations, its 20 ms of history and
   its noise statistics. Everything else a frame needs is scratch memory on
   the stack, shared by every stream on a thread and always in the cache.
@@ -357,7 +369,9 @@ target/release/quell eval --clean clean.wav --noisy noisy.wav
 - The high-pass cuts rumble but takes only about 16 dB off a constant offset.
 - Output is not guaranteed to be identical bit for bit across CPU
   architectures.
-- Processing a frame needs up to 32 KiB of stack.
+- Processing a frame needs up to 32 KiB of stack in an optimised build. Built
+  without optimisation it needs about 300 KiB, so a crate that depends on
+  `quell` should set `[profile.dev.package.quell] opt-level = 3`.
 
 ## Roadmap
 

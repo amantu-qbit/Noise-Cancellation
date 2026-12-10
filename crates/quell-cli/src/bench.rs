@@ -111,6 +111,9 @@ pub fn run(mut args: Args) -> Result<()> {
     if streams == 0 || threads == 0 || !seconds.is_finite() || seconds <= 0.0 {
         return Err("--streams, --threads and --seconds must be positive".into());
     }
+    if seconds > 86_400.0 || streams > 1_000_000 || threads > 1_024 {
+        return Err("at most 86400 seconds, 1000000 streams and 1024 threads".into());
+    }
     let config = options.config(rate);
 
     // Memory per stream: build one to load the shared tables, then measure
@@ -130,7 +133,6 @@ pub fn run(mut args: Args) -> Result<()> {
     let audio = mix_at_snr(&speech, &noise, 10.0);
     let frames = (seconds * 100.0).round().max(1.0) as usize;
 
-    let started = Instant::now();
     let results: Vec<Stats> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|_| scope.spawn(|| worker(&config, &audio, frames, streams, portable)))
@@ -140,7 +142,9 @@ pub fn run(mut args: Args) -> Result<()> {
             .map(|h| h.join().expect("benchmark thread panicked"))
             .collect()
     });
-    let wall = started.elapsed();
+    // The threads run side by side: together they took as long as the
+    // slowest of them, setting up and warming up not counted.
+    let wall = results.iter().map(|r| r.wall).max().unwrap_or_default();
 
     let mut ticks: Vec<u64> = results
         .iter()

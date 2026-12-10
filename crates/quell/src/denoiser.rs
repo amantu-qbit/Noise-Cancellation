@@ -122,8 +122,7 @@ pub(crate) fn kernel() -> Kernel {
             return Kernel::Portable;
         }
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if std::arch::is_x86_feature_detected!("avx2") {
             return Kernel::Avx2;
         }
         Kernel::Portable
@@ -134,7 +133,7 @@ pub(crate) fn kernel() -> Kernel {
 pub fn simd_backend() -> &'static str {
     match kernel() {
         #[cfg(target_arch = "x86_64")]
-        Kernel::Avx2 => "avx2+fma",
+        Kernel::Avx2 => "avx2",
         Kernel::Portable => {
             if cfg!(target_arch = "aarch64") {
                 "neon"
@@ -367,7 +366,7 @@ impl Denoiser {
             Kernel::Portable => self.frame_portable(io, scratch),
             #[cfg(target_arch = "x86_64")]
             // SAFETY: this variant is only selected after the CPU reported
-            // AVX2 and FMA support.
+            // AVX2 support.
             Kernel::Avx2 => unsafe { self.frame_avx2(io, scratch) },
         }
     }
@@ -378,7 +377,7 @@ impl Denoiser {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
     unsafe fn frame_avx2(&mut self, io: Io<'_>, scratch: &mut [f32]) -> FrameInfo {
         self.run(io, scratch)
     }

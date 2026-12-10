@@ -304,7 +304,7 @@ impl MultiChannelDenoiser {
         }
         for (c, channel) in self.channels.iter_mut().enumerate() {
             self.planar_in.clear();
-            self.planar_in.extend(audio[c..].iter().step_by(ch));
+            self.planar_in.extend(audio.iter().skip(c).step_by(ch));
             channel.prime(&self.planar_in);
         }
     }
@@ -324,7 +324,7 @@ impl MultiChannelDenoiser {
         for (c, channel) in self.channels.iter_mut().enumerate() {
             self.planar_in.clear();
             self.planar_in
-                .extend(input[c..].iter().step_by(ch).take(frames));
+                .extend(input.iter().skip(c).step_by(ch).take(frames));
             self.planar_out[c].clear();
             channel.process(&self.planar_in, &mut self.planar_out[c]);
         }

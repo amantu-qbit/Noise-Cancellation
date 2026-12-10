@@ -890,7 +890,12 @@ async fn connections_beyond_the_limit_wait_for_room() {
         "a connection beyond the limit was served"
     );
     drop(first);
-    let reply = timeout(WAIT, third).await.unwrap().unwrap().unwrap();
+    // Room was made: the wait is over at once, not when something times out.
+    let reply = timeout(Duration::from_secs(2), third)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(reply.status, 200);
 }
 
@@ -943,4 +948,291 @@ async fn shutdown_lets_an_upload_in_flight_finish() {
         .expect("the server did not stop")
         .unwrap()
         .unwrap();
+}
+
+/// Waits until `series` of the metrics page reads `value`.
+async fn settles(server: &TestServer, series: &str, value: f64) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let now = server.metric(series).await;
+        if now == value {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{series} stays at {now}, expected {value}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_info_page_needs_the_key_and_wrong_methods_are_answered_in_json() {
+    let server = TestServer::start(ServerConfig {
+        api_keys: vec!["s3cret".into()],
+        ..ServerConfig::default()
+    })
+    .await;
+    for path in ["/", "/v1/info"] {
+        assert_eq!(
+            client::get(&server.addr, path).await.unwrap().status,
+            401,
+            "{path}"
+        );
+        let with_key = format!("{path}?api_key=s3cret");
+        let page = client::get(&server.addr, &with_key).await.unwrap();
+        assert_eq!(page.status, 200, "{path}");
+        let info: Value = serde_json::from_slice(&page.body).unwrap();
+        assert_eq!(info["auth_required"], true);
+    }
+    let wrong = client::request(&server.addr, "DELETE", "/healthz", &[], b"")
+        .await
+        .unwrap();
+    assert_eq!(wrong.status, 405);
+    let error: Value = serde_json::from_slice(&wrong.body).unwrap();
+    assert_eq!(error["error"]["code"], "method_not_allowed");
+}
+
+/// The times of the speech-probability events of a stream fed in messages
+/// of `message_ms`.
+async fn vad_times(server: &TestServer, message_ms: usize, messages: usize) -> Vec<f64> {
+    let mut socket = connect(&server.ws("sample_rate=16000&vad=100")).await;
+    let audio = encode(SampleFormat::S16le, &noisy(16000, 3));
+    let bytes = message_ms * 32;
+    for message in audio.chunks(bytes).take(messages) {
+        assert_eq!(message.len(), bytes, "the test signal is too short");
+        socket
+            .send(Message::binary(message.to_vec()))
+            .await
+            .unwrap();
+    }
+    socket
+        .send(Message::text(r#"{"type":"finish"}"#))
+        .await
+        .unwrap();
+    let mut times = Vec::new();
+    loop {
+        match next(&mut socket).await {
+            Message::Text(text) => {
+                let event: Value = serde_json::from_str(text.as_str()).unwrap();
+                if event["type"] == "vad" {
+                    let probability = event["speech_probability"].as_f64().unwrap();
+                    assert!((0.0..=1.0).contains(&probability));
+                    times.push(event["time"].as_f64().unwrap());
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    times
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speech_probability_events_keep_their_schedule_whatever_the_message_size() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    // 700 ms of audio: seven events are due, however it is cut up.
+    let expected = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+    for (message_ms, messages) in [(10, 70), (70, 10), (35, 20), (700, 1)] {
+        assert_eq!(
+            vad_times(&server, message_ms, messages).await,
+            expected,
+            "messages of {message_ms} ms"
+        );
+    }
+}
+
+/// A raw connection that uploads `megabytes` of 16 kHz audio as fast as the
+/// server takes it and never reads a byte of the reply.
+async fn upload_without_reading(addr: &str, megabytes: usize) -> TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let length = megabytes << 20;
+    let head = format!(
+        "POST /v1/denoise?sample_rate=16000&prime=0 HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Length: {length}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let block = vec![0x11u8; 1 << 16];
+    let mut left = length;
+    // The server stops taking the upload once its reply has nowhere to go.
+    while left > 0 {
+        match timeout(
+            Duration::from_millis(300),
+            stream.write(&block[..left.min(1 << 16)]),
+        )
+        .await
+        {
+            Ok(Ok(n)) if n > 0 => left -= n,
+            _ => break,
+        }
+    }
+    stream
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_client_that_does_not_read_loses_its_place_and_its_connection() {
+    use tokio::io::AsyncReadExt;
+    let server = TestServer::start(ServerConfig {
+        max_batch: 1,
+        batch_buffer_bytes: 64 << 10,
+        idle_timeout: Duration::from_millis(400),
+        ..ServerConfig::default()
+    })
+    .await;
+    let mut stalled = upload_without_reading(&server.addr, 48).await;
+    // The only place for a batch request is free again without the client
+    // having done anything, and the request counts as failed.
+    settles(&server, "quell_requests_active{endpoint=\"batch\"}", 0.0).await;
+    assert_eq!(server.metric("quell_failed_total").await, 1.0);
+
+    // What the client finds when it finally reads is a reply that was cut
+    // off, not one that looks complete.
+    let mut reply = Vec::new();
+    let _ = timeout(WAIT, stalled.read_to_end(&mut reply))
+        .await
+        .expect("the connection was left open");
+    assert!(
+        reply.starts_with(b"HTTP/1.1 200"),
+        "{:?}",
+        &reply[..reply.len().min(40)]
+    );
+    assert!(
+        !reply.ends_with(b"0\r\n\r\n"),
+        "the reply ends as if it were complete"
+    );
+
+    // A small reply that fits the buffer and is never read does not keep
+    // its connection either.
+    let mut small = upload_without_reading(&server.addr, 0).await;
+    {
+        use tokio::io::AsyncWriteExt;
+        // Not reading, and nothing more to send: the connection just sits.
+        small.flush().await.unwrap();
+    }
+    let file = wav::encode(WavSpec::pcm16(16000, 1), &noisy(16000, 5)).unwrap();
+    let reply = client::request(&server.addr, "POST", "/v1/denoise", &[], &file)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "the place was not given back");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pings_from_a_client_that_never_reads_do_not_pile_up() {
+    let server = TestServer::start(ServerConfig {
+        max_message_bytes: 16 << 10,
+        idle_timeout: Duration::from_millis(400),
+        ..ServerConfig::default()
+    })
+    .await;
+    let (socket, _) = connect_async(server.ws("sample_rate=16000")).await.unwrap();
+    let (mut sink, _unread) = socket.split();
+    let flood = tokio::spawn(async move {
+        let payload = vec![7u8; 120];
+        // Every ping asks for an answer of the same size.
+        while sink
+            .send(Message::Ping(payload.clone().into()))
+            .await
+            .is_ok()
+        {}
+    });
+    // The server gives the stream up although the client is still there.
+    settles(&server, "quell_requests_active{endpoint=\"stream\"}", 0.0).await;
+    flood.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_that_trickles_in_is_ended_by_the_overall_time_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = TestServer::start(ServerConfig {
+        idle_timeout: Duration::from_secs(5),
+        batch_timeout: Duration::from_millis(700),
+        ..ServerConfig::default()
+    })
+    .await;
+    let mut stream = TcpStream::connect(&server.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/denoise?sample_rate=16000 HTTP/1.1\r\nHost: {}\r\n\
+         Content-Length: 1000000\r\n\r\n",
+        server.addr
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    // Never silent for long, and never getting anywhere.
+    let trickle = tokio::spawn(async move {
+        while writer.write_all(&[0u8; 64]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut reply = Vec::new();
+    let _ = timeout(WAIT, reader.read_to_end(&mut reply))
+        .await
+        .expect("the upload was allowed to go on");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "ended only by the idle timeout"
+    );
+    assert!(
+        !reply.ends_with(b"0\r\n\r\n"),
+        "the reply ends as if it were complete"
+    );
+    settles(&server, "quell_requests_active{endpoint=\"batch\"}", 0.0).await;
+    trickle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_shorter_than_its_header_says_gets_a_reply_that_is_cut_off() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    let samples = noisy(16000, 9);
+    let whole = wav::encode(WavSpec::pcm16(16000, 1), &samples).unwrap();
+    let sound = client::request(&server.addr, "POST", "/v1/denoise", &[], &whole)
+        .await
+        .unwrap();
+    assert_eq!(sound.status, 200);
+    assert_eq!(sound.body.len(), whole.len());
+
+    // The same file, cut in the middle of its audio.
+    let cut = &whole[..whole.len() / 2];
+    let reply = client::request(&server.addr, "POST", "/v1/denoise", &[], cut).await;
+    assert!(
+        reply.is_err(),
+        "a reply whose header promises too much looked complete"
+    );
+    assert_eq!(server.metric("quell_failed_total").await, 1.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reply_to_an_upload_starts_before_the_upload_has_ended() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = TestServer::start(ServerConfig::default()).await;
+    let audio = encode(SampleFormat::S16le, &noisy(16000, 21));
+    let mut stream = TcpStream::connect(&server.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/denoise?sample_rate=16000&prime=0 HTTP/1.1\r\nHost: {}\r\n\
+         Connection: close\r\nContent-Length: {}\r\n\r\n",
+        server.addr,
+        audio.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let (first, second) = audio.split_at(audio.len() / 2);
+    stream.write_all(first).await.unwrap();
+
+    // With half of the upload still to come, most of the first half is back.
+    let mut reply = Vec::new();
+    let mut buffer = [0u8; 8192];
+    while reply.len() < first.len() * 3 / 4 {
+        let n = timeout(WAIT, stream.read(&mut buffer))
+            .await
+            .expect("nothing came back before the upload ended")
+            .unwrap();
+        assert!(n > 0, "the server closed the connection");
+        reply.extend_from_slice(&buffer[..n]);
+    }
+    stream.write_all(second).await.unwrap();
+    timeout(WAIT, stream.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.ends_with(b"0\r\n\r\n"), "the reply was not completed");
 }

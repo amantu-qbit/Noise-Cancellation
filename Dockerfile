@@ -4,6 +4,8 @@
 #   docker run --rm -p 8080:8080 quelld
 #
 # Settings are flags or QUELL_* environment variables; see `quelld --help`.
+# Change the listen address with -e QUELL_LISTEN=..., not with --listen: the
+# health check runs on its own and sees the environment only.
 
 FROM rust:1-bookworm AS build
 WORKDIR /src

@@ -61,6 +61,26 @@ pub fn standard_error(text: Arguments<'_>) {
     let _ = err.write_fmt(text).and_then(|()| err.write_all(b"\n"));
 }
 
+/// The arguments of the program. One that is not text (a file name in an
+/// old encoding, say) ends the program with `status` and a line that says
+/// so; `std::env::args` would panic instead.
+pub fn arguments(status: i32) -> Vec<String> {
+    let mut arguments = Vec::new();
+    for argument in std::env::args_os().skip(1) {
+        match argument.into_string() {
+            Ok(argument) => arguments.push(argument),
+            Err(argument) => {
+                standard_error(format_args!(
+                    "{}: the argument {argument:?} is not valid UTF-8",
+                    env!("CARGO_BIN_NAME")
+                ));
+                std::process::exit(status);
+            }
+        }
+    }
+    arguments
+}
+
 /// Whether `error` says that the reader of a pipe went away.
 #[allow(dead_code)] // Not every program that shares this file has such errors.
 pub fn is_closed_pipe(error: &(dyn Error + 'static)) -> bool {

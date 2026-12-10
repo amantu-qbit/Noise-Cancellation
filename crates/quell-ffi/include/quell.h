@@ -15,7 +15,8 @@
  *
  * Processing a frame takes a few microseconds and never allocates memory,
  * takes a lock or calls into the operating system, so it may be done on a
- * real-time audio thread. It uses up to 32 KiB of stack.
+ * real-time audio thread. It uses up to 32 KiB of stack in an
+ * optimised build of the library.
  *
  * A denoiser must not be used from two threads at the same time; different
  * denoisers are independent. Link with libquell_ffi.
@@ -41,7 +42,7 @@ typedef struct QuellDenoiser QuellDenoiser;
 const char *quell_version(void);
 
 /* The instruction set the library selected on this machine, such as
- * "avx2+fma", "sse2" or "neon". The string is static. */
+ * "avx2", "sse2" or "neon". The string is static. */
 const char *quell_simd_backend(void);
 
 /* 1 if audio at this sample rate can be processed, 0 if not. 8000, 16000,
@@ -50,7 +51,9 @@ int quell_sample_rate_supported(uint32_t sample_rate);
 
 /* Create a denoiser for one mono stream, with noise attenuated by up to
  * 24 dB and rumble below 50 Hz cut. Returns NULL if the sample rate is not
- * supported. */
+ * supported, and only then: if the few kilobytes it needs cannot be
+ * allocated, the library ends the process, as it does on an internal
+ * error. */
 QuellDenoiser *quell_create(uint32_t sample_rate);
 
 /* Free a denoiser. NULL is ignored. */
@@ -89,8 +92,11 @@ float quell_process_i16(QuellDenoiser *denoiser, const int16_t *input, int16_t *
  * A new stream is assumed to open with noise alone, which costs the first
  * syllable when somebody is already speaking. Where the opening seconds are
  * at hand before they must be played, as with a file, pass them here first
- * and then process them as usual. Two or three seconds are enough. Only
- * whole frames are used; the audio may be passed in consecutive pieces.
+ * and then process them as usual. Two or three seconds are enough. The
+ * audio may be passed in consecutive pieces, but each piece must hold whole
+ * frames (a multiple of quell_frame_size() samples): what is left over at
+ * the end of a piece is dropped, so a piece shorter than one frame teaches
+ * nothing although the call returns QUELL_OK.
  * Call this before the first frame or right after quell_reset(). */
 int quell_prime(QuellDenoiser *denoiser, const float *audio, size_t samples);
 

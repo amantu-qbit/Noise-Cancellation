@@ -20,6 +20,7 @@ mod config;
 mod error;
 pub mod metrics;
 mod params;
+mod stall;
 mod stream;
 
 use std::future::Future;
@@ -87,8 +88,16 @@ async fn health() -> &'static str {
     "ok\n"
 }
 
-async fn info(State(state): State<Arc<AppState>>) -> Response {
+async fn info(
+    State(state): State<Arc<AppState>>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let config = &state.config;
+    if !config.accepts(api_key(&headers, query.as_deref()).as_deref()) {
+        state.metrics.rejected(metrics::Rejection::Unauthorized);
+        return ApiError::unauthorized().into_response();
+    }
     json(
         serde_json::json!({
             "name": "quell",
@@ -145,6 +154,15 @@ async fn not_found() -> Response {
     .into_response()
 }
 
+async fn wrong_method() -> Response {
+    ApiError {
+        status: StatusCode::METHOD_NOT_ALLOWED,
+        code: "method_not_allowed",
+        message: "this endpoint does not take that method; see /v1/info".into(),
+    }
+    .into_response()
+}
+
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(info))
@@ -154,6 +172,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/v1/stream", get(stream::handle))
         .route("/v1/denoise", post(batch::handle))
         .fallback(not_found)
+        .method_not_allowed_fallback(wrong_method)
         .with_state(state)
 }
 
@@ -228,7 +247,10 @@ pub async fn serve(
         let _ = stream.set_nodelay(true);
         let service = TowerToHyperService::new(app.clone());
         let connection = http
-            .serve_connection(TokioIo::new(stream), service)
+            .serve_connection(
+                TokioIo::new(stall::StallGuard::new(stream, state.config.idle_timeout)),
+                service,
+            )
             .with_upgrades();
         let mut stop = stop_rx.clone();
         tokio::spawn(async move {

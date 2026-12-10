@@ -30,8 +30,11 @@ OPTIONS:
         --max-body-bytes <SIZE>     Largest batch upload [QUELL_MAX_BODY_BYTES, default 1g]
         --batch-buffer-bytes <SIZE> Reply held per batch request for a client that is not
                                     reading yet [QUELL_BATCH_BUFFER_BYTES, default 32m]
-        --idle-timeout <SECONDS>    Close a stream or upload that is silent for this long
+        --idle-timeout <SECONDS>    Close a stream or upload that is silent for this long,
+                                    or a client that does not read for this long
                                     [QUELL_IDLE_TIMEOUT, default 30]
+        --batch-timeout <SECONDS>   Longest a batch request may take in all
+                                    [QUELL_BATCH_TIMEOUT, default 600]
         --header-timeout <SECONDS>  Time to send a request; also closes connections left
                                     unused [QUELL_HEADER_TIMEOUT, default 10]
         --shutdown-grace <SECONDS>  Time for requests to finish on SIGTERM
@@ -108,7 +111,7 @@ fn options(
             "-t" => "--threads",
             other => other,
         };
-        const KNOWN: [&str; 13] = [
+        const KNOWN: [&str; 14] = [
             "--listen",
             "--threads",
             "--max-connections",
@@ -120,6 +123,7 @@ fn options(
             "--max-body-bytes",
             "--batch-buffer-bytes",
             "--idle-timeout",
+            "--batch-timeout",
             "--shutdown-grace",
             "--api-key-file",
         ];
@@ -259,6 +263,11 @@ fn options(
                 "QUELL_IDLE_TIMEOUT",
                 defaults.idle_timeout.as_secs_f64(),
             )?,
+            batch_timeout: seconds(
+                "--batch-timeout",
+                "QUELL_BATCH_TIMEOUT",
+                defaults.batch_timeout.as_secs_f64(),
+            )?,
             api_keys,
         },
     }))
@@ -343,7 +352,7 @@ async fn run(options: Options) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = console::arguments(2);
     let options = match options(&args, &|name| std::env::var(name).ok()) {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
