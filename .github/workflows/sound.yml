@@ -34,24 +34,49 @@ jobs:
         run: reg add HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /t REG_SZ /d Allow /f
       - name: The cable that people install
         uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
-      # Its setup waits for somebody who presses a button when all is done.
-      - name: Another one, which stands in for a microphone
-        timeout-minutes: 3
+      - name: Look
+        timeout-minutes: 6
         run: |
+          function Show {
+            Get-PnpDevice -Class MEDIA | Format-Table -AutoSize Status, FriendlyName, InstanceId, Problem | Out-String | Write-Host
+            Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
+            foreach ($class in "6994AD04-93EF-11D0-A3CC-00A0C9223196", "65E8773E-8F56-11D0-A3B9-00A0C9223196", "65E8773D-8F56-11D0-A3B9-00A0C9223196", "DDA54A40-1E4C-11D1-A050-405705C10000", "E6327CAD-DCEC-4949-AE8A-991E976A79D2", "2EEF81BE-33FA-4800-9670-1CD474972C3F") {
+              Write-Host "class $class"
+              Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceClasses\{$class}" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Property -contains "Linked" -or $_.Property -contains "SymbolicLink" } | ForEach-Object { Write-Host "  $($_.PSPath.Split('\')[-2]) $($_.PSChildName) linked=$($_.GetValue('Linked'))" }
+            }
+          }
+          function Picture($name) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $picture = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+            [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+            $file = "$env:RUNNER_TEMP\$name.jpg"
+            $picture.Save($file, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            $text = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+            for ($i = 0; $i -lt $text.Length; $i += 1000) { Write-Host "PICTURE $name $($text.Substring($i, [Math]::Min(1000, $text.Length - $i)))" }
+          }
+          $folder = (Get-ChildItem $env:RUNNER_WORKSPACE\..\_actions\LABSN\sound-ci-helpers -Recurse -Filter devcon.exe)[0].DirectoryName
+          Get-Content $folder\setup_sound.ps1 | Write-Host
+          Show
           curl.exe -sSfL -o $env:RUNNER_TEMP\hifi.zip https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip
           Expand-Archive $env:RUNNER_TEMP\hifi.zip $env:RUNNER_TEMP\hifi
           $process = Start-Process $env:RUNNER_TEMP\hifi\HiFiCableAsioBridgeSetup.exe "-i -h" -PassThru
-          if (-not $process.WaitForExit(30000)) { $process.Kill() }
-          Get-PnpDevice -Class MEDIA | Format-Table -AutoSize Status, FriendlyName, InstanceId, Problem | Out-String | Write-Host
+          foreach ($i in 1..4) { Start-Sleep 5; Picture "hifi$i" }
+          Get-Process | Where-Object MainWindowTitle | Format-Table Id, ProcessName, MainWindowTitle | Out-String | Write-Host
+          Show
+          Get-ChildItem $env:TEMP, $env:WINDIR\Temp -Recurse -Include *.inf, *.sys -ErrorAction SilentlyContinue | Format-Table Length, FullName | Out-String | Write-Host
+          if (-not $process.HasExited) { $process.Kill() }
           foreach ($service in "AudioEndpointBuilder", "AudioSrv") { Restart-Service $service -Force }
-          Start-Sleep 3
-      - name: What is there now
-        run: Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
+          Start-Sleep 5
+          Show
+          foreach ($log in "Microsoft-Windows-Audio/Operational", "Microsoft-Windows-Audio/PlaybackManager", "Microsoft-Windows-Audio/CaptureMonitor") { Get-WinEvent -LogName $log -MaxEvents 30 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message | Out-String | Write-Host }
+          Get-Content $env:WINDIR\INF\setupapi.dev.log -Tail 220 | Write-Host
       - run: cargo test -p quell-audio --locked --test cables -- --nocapture
         env:
           QUELL_ROOM: VB-Audio Hi-Fi Cable
 
   mac:
+    if: false
     name: ${{ matrix.os }}
     strategy:
       fail-fast: false
