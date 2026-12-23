@@ -51,6 +51,8 @@ for target in "$@"; do
     hosts+=("$host")
 done
 for library in "${libraries[@]}"; do join "$library" "${hosts[@]}"; done
+# What only a debugger wants is a third of the static library.
+if [ -f "$folder/libquell_ffi.a" ]; then strip -S "$folder/libquell_ffi.a"; fi
 # Names inside of a library for macOS are those of the machine it was built on.
 if [ -f "$folder/libquell_ffi.dylib" ]; then
     install_name_tool -id @rpath/libquell_ffi.dylib "$folder/libquell_ffi.dylib"

@@ -3,9 +3,10 @@
 use crate::player::Player;
 use crate::Error;
 use objc2_core_audio::{
-    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceUID,
-    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyTranslateUIDToDevice,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyFirmwareVersion,
+    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceIsRunningSomewhere,
+    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyModelUID,
+    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
     kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioObjectUnknown,
     AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
     AudioDeviceStop, AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
@@ -95,8 +96,17 @@ impl Device {
 
     /// The microphone that apps get if they do not ask for a certain one.
     pub fn default_input() -> Option<Self> {
-        // SAFETY: the property is the number of a device.
-        unsafe { get(SYSTEM, kAudioHardwarePropertyDefaultInputDevice, None) }
+        Self::default(kAudioHardwarePropertyDefaultInputDevice)
+    }
+
+    /// The same for loudspeakers.
+    pub fn default_output() -> Option<Self> {
+        Self::default(kAudioHardwarePropertyDefaultOutputDevice)
+    }
+
+    fn default(selector: u32) -> Option<Self> {
+        // SAFETY: the callers ask for properties that are the number of a device.
+        unsafe { get(SYSTEM, selector, None) }
             .filter(|&device| device != kAudioObjectUnknown)
             .map(Self)
     }
@@ -110,9 +120,17 @@ impl Device {
         self.text(kAudioDevicePropertyDeviceUID)
     }
 
-    /// The version of the driver, as far as ours is concerned.
-    pub fn firmware_version(self) -> Option<String> {
-        self.text(kAudioObjectPropertyFirmwareVersion)
+    /// What kind of device it is. Ours tells its version by it.
+    pub fn model(self) -> Option<String> {
+        self.text(kAudioDevicePropertyModelUID)
+    }
+
+    /// Whether any app records from it or plays into it.
+    pub fn is_running_somewhere(self) -> bool {
+        // SAFETY: the property is a number of 32 bits.
+        let answer =
+            unsafe { get::<u32>(self.0, kAudioDevicePropertyDeviceIsRunningSomewhere, None) };
+        answer == Some(1)
     }
 
     fn text(self, selector: u32) -> Option<String> {

@@ -27,7 +27,9 @@ if command -v apt-get >/dev/null; then
 else
     dnf install -y -q xorg-x11-server-Xvfb dbus-daemon "$folder/Quell-linux-$arch.rpm"
     start quell-desktop
-    dnf remove -y -q quell
+    # The AppImage counts on some libraries that every desktop has, such as the
+    # one for fonts. Here they came with the package, and are to stay.
+    dnf remove -y -q --setopt=clean_requirements_on_remove=False quell
 fi
 if command -v quell-desktop >/dev/null; then
     echo "The app is still there after it was removed." >&2

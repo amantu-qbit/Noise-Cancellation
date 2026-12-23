@@ -3,7 +3,8 @@
 use crate::abi::{CfUuid, Uuid};
 use crate::clock::Timebase;
 use crate::BUNDLE_ID;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::panic;
 use std::ptr::{self, NonNull};
 
 /// `kCFStringEncodingUTF8`
@@ -57,6 +58,16 @@ pub fn timebase() -> Timebase {
 pub fn log(line: &CStr) {
     // SAFETY: both strings end with a zero, and the format takes one string.
     unsafe { syslog(NOTICE, c"%s".as_ptr(), line.as_ptr()) };
+}
+
+/// Lets the last words of the driver get into the log, should it ever end with a panic. The
+/// report that macOS writes about a crash does not have them.
+pub fn log_panics() {
+    panic::set_hook(Box::new(|panic| {
+        if let Ok(line) = CString::new(format!("Quell Microphone has failed: {panic}")) {
+            log(&line);
+        }
+    }));
 }
 
 /// The bytes of a CFUUID.

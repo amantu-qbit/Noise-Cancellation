@@ -18,7 +18,7 @@ installs it and plays into it, and a program that tries it out on a real Mac.
 | `feed/`        | `quell-feed`, the app's side: install, update, remove, play into the microphone |
 | `check/`       | `quell-check`, which tries out the microphone on a Mac, sample by sample        |
 | `bundle.sh`    | Builds the driver for both kinds of Macs, puts it together and signs it         |
-| `check.sh`     | The whole trial on a Mac: test, build, install, record, replace, record, remove |
+| `check.sh`     | The whole trial on a Mac: test, build, install, record, update, record, remove  |
 
 It is made for macOS 12 and newer, on Apple silicon and Intel. It is no kernel extension: Core
 Audio runs it in a separate process with few rights.
@@ -32,11 +32,13 @@ if quell_feed::state() == State::Missing {
     // Asks for the password of an administrator, and takes some seconds.
     quell_feed::install(&resources.join("Quell Microphone.driver"))?;
 }
-let feed = Feed::open(move |samples| {
-    // One channel at 48 kHz, mostly 480 samples at a time. No locks and no allocation in here.
-    cleaned.pop_into(samples);
-})?;
-// The microphone is live until `feed` is dropped.
+if quell_feed::is_in_use() {
+    let feed = Feed::open(move |samples| {
+        // One channel at 48 kHz, mostly 480 samples at a time. No locks and no allocation in here.
+        cleaned.pop_into(samples);
+    })?;
+    // The microphone is live until `feed` is dropped.
+}
 ```
 
 | `state()`      | What it means                                   | What to offer                         |
@@ -44,12 +46,16 @@ let feed = Feed::open(move |samples| {
 | `Missing`      | There is no driver                              | Install it                            |
 | `Ready`        | Apps can choose the microphone                  | Removal, or an update if there is one |
 | `NeedsRestart` | Core Audio has not taken notice of a change yet | A restart of the Mac, if it stays so  |
+| `Refused`      | It has left the driver out at the last start    | Removal, or to install it once more   |
 
 After an update that needs a restart, the old driver goes on working until then, and so does
 `Feed::open`.
 
 - **Never record from it.** Quell would hear itself. Leave the device with the UID
   `MICROPHONE_UID` out of every list, and do not follow the default input if that is it.
+- **Open the feed only while `is_in_use()`,** and close it some seconds after. As long as a feed is
+  open, the Mac does not go to sleep by itself, and as long as Quell records from the real
+  microphone, macOS shows its orange dot.
 - **Install and remove on a thread of their own.** Both wait for the person and then for Core Audio,
   up to half a minute. Core Audio starts again, which interrupts all sound on the Mac for about a
   second, so stop the live sound and drop the feed before.
@@ -112,7 +118,8 @@ files from being changed, but does not say who has made them.
 - **With nightly Rust,** `MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p
   quell-microphone` looks for mistakes in the unsafe code.
 - **On a Mac,** `./check.sh` runs the tests, builds the driver, installs it, and tries the real
-  thing: delay, level, gaps, silence before and after, two apps at once.
+  thing: delay, level, gaps, silence before and after, two apps at once while a third one has a
+  call, and an update to another version.
 - **On GitHub,** `.github/workflows/macos-microphone.yml` runs the first on Linux, and `check.sh` on
   macOS 15, 26 and 27.
 
@@ -143,6 +150,12 @@ sample and the round in which it was written, both in one atomic number. A reade
 slot is from this round, and otherwise takes silence. So nobody hears old sound when Quell pauses,
 ends or crashes; any number of apps can record at once; and nobody ever waits for a lock.
 
+**Old sound stays out.** Core Audio itself keeps what Quell plays in a buffer of a third of a
+second, and takes it from there again if Quell is late with the next block, or hangs. The driver
+compares what it gets with what it got one round before, and makes silence of what is the same to
+the last bit. A tone that fits into that buffer without a remainder, of 750 Hz for example, does not
+get through for that reason. Voices do.
+
 **A fixed delay of 256 frames**, 5.3 ms. Core Audio plays ahead of time and records behind it, so
 none at all would do if every thread were always on time. This is by how much Quell may be late
 before there is a gap. The microphone reports it, so that apps can take it into account.
@@ -165,12 +178,18 @@ they leave alone.
 **Installed by a script with an administrator's rights.** `install` copies the driver to a place
 that root can read, and runs one script by way of AppleScript's `do shell script … with
 administrator privileges`, which shows Apple's own dialog. Every word of the command is quoted by
-AppleScript itself, and what the script deletes is written out in it. The script makes the new
-driver ready next to the folder, checks its signature, and only then swaps it in, since macOS
-refuses files whose contents have changed in place. Then it ends Core Audio's server with
-`killall coreaudiod`; launchd starts it again at once. (`launchctl kickstart -k` is refused since
+AppleScript itself, and what the script deletes is written out in it. While the person types the
+password, the copy lies where other programs can write. So the script also gets a digest of the
+driver, taken from the app before, and refuses anything else. It makes the new driver ready next to
+the folder, checks its signature, and only then swaps it in, since macOS refuses files whose
+contents have changed in place. Then it ends Core Audio's server, by force if it does not listen
+within three seconds; launchd starts it again at once. (`launchctl kickstart -k` is refused since
 macOS 14.4.) Helpers of the newer kind need a Developer ID, and the older function for this is
 deprecated.
+
+**The version is part of the model.** The app has to know whether Core Audio runs the driver that is
+installed or still an older one. Core Audio does not pass on the firmware version of a device. So
+the hidden output says that its model is "QuellMicrophoneFeed 0.1.0".
 
 No line of it was copied or translated from another driver. BlackHole, the best known one, is under
 the GPL, and Quell is under MIT.
@@ -205,7 +224,9 @@ use microphones (*System Settings > Privacy & Security > Microphone*).
 ## What macOS asks of people
 
 Quell is signed, but ad hoc: there is no Apple Developer ID behind it. What follows is what Apple
-and others have written about that by December 2026. It has not been tried out with Quell yet.
+and others have written about that by December 2026. On GitHub's Macs, with macOS 15, 26 and 27, the
+driver installs, updates and works, but those Macs have System Integrity Protection turned off and
+do not mark what they download. So this part is still to be seen on an ordinary Mac.
 
 ### The first start
 
@@ -244,8 +265,8 @@ mark of the download, and `install` does not copy that. [Noican][noican] on the 
 that macOS 15 and newer take only drivers with a Developer ID, but not how that was found out. Apple
 promises neither. GitHub's Macs cannot settle it, for their protection is off.
 
-If `state()` is still `NeedsRestart` after a restart, that Mac does not take it. What is left then
-is a driver with a Developer ID, or a virtual cable that has one, such as [BlackHole][blackhole].
+If `state()` is `Refused`, that Mac does not take it. What is left then is a driver with a Developer
+ID, or a virtual cable that has one, such as [BlackHole][blackhole].
 
 ### What a certificate would change
 

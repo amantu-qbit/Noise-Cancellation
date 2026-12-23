@@ -33,6 +33,9 @@ pub fn timebase() -> Timebase {
 
 pub fn log(_line: &CStr) {}
 
+/// Tests are to show their panics themselves.
+pub fn log_panics() {}
+
 /// The bytes behind a pointer that stands for a CFUUID.
 ///
 /// # Safety

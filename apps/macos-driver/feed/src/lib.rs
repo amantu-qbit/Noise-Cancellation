@@ -13,7 +13,7 @@
 //! }
 //! let feed = Feed::open(|samples| next_samples(samples))?;
 //! // Other apps now record from the microphone what `next_samples` makes, until the feed is
-//! // dropped.
+//! // dropped. [`is_in_use`](quell_feed::is_in_use) tells whether any of them does.
 //! # drop(feed);
 //! # Ok(())
 //! # }
@@ -23,7 +23,7 @@
 
 #![warn(missing_docs, missing_debug_implementations)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
 #[cfg(target_os = "macos")]
@@ -43,6 +43,10 @@ pub const MICROPHONE_UID: &str = "QuellMicrophone";
 
 /// The UID of the hidden device that the app plays into.
 pub const FEED_UID: &str = "QuellMicrophoneFeed";
+
+/// How the model of that device begins. The version of the driver follows.
+#[cfg(any(target_os = "macos", test))]
+const FEED_MODEL: &str = "QuellMicrophoneFeed ";
 
 /// Samples per second of the sound that [`Feed::open`] asks for.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -64,6 +68,9 @@ pub enum State {
     /// It is installed, but Core Audio has not loaded it yet, or still has another version. This
     /// is so for some seconds after a change. If it stays so, only a restart of the Mac helps.
     NeedsRestart,
+    /// It is installed, but Core Audio has left it out when the Mac was started, and will do so
+    /// again. What remains is to [`remove`] it, or to try once more with [`install`].
+    Refused,
     /// Apps can choose it, and [`Feed::open`] works.
     Ready,
 }
@@ -73,28 +80,49 @@ pub fn state() -> State {
     let Some(installed) = installed_version() else {
         return State::Missing;
     };
-    // A driver whose version Core Audio does not tell is taken for the right one.
-    let is_right = |version: Option<String>| version.is_none_or(|version| version == installed);
-    if system::loaded_driver().is_some_and(|driver| is_right(driver.version)) {
-        State::Ready
-    } else {
-        State::NeedsRestart
+    state_of(&installed, system::loaded_driver(), system::was_left_out)
+}
+
+fn state_of(installed: &str, loaded: Option<Driver>, was_left_out: fn() -> bool) -> State {
+    match loaded {
+        Some(Driver { version }) if version.as_deref() == Some(installed) => State::Ready,
+        None if was_left_out() => State::Refused,
+        _ => State::NeedsRestart,
     }
 }
 
-/// Whether the driver of the microphone is in its place.
+/// A driver that Core Audio has loaded.
+struct Driver {
+    /// Only a driver that is older than this way of telling it has none.
+    version: Option<String>,
+}
+
+/// Whether there is a driver in the place where ours belongs, be it a whole one or not.
 pub fn is_installed() -> bool {
-    installed_version().is_some()
+    cfg!(target_os = "macos") && place().exists()
 }
 
 /// The version of the driver in its place. If it differs from the [`version`] of the one that
 /// comes with the app, it is time for an update, which is done with [`install`].
 pub fn installed_version() -> Option<String> {
     if cfg!(target_os = "macos") {
-        version(&Path::new(FOLDER).join(BUNDLE))
+        version(&place())
     } else {
         None
     }
+}
+
+fn place() -> PathBuf {
+    Path::new(FOLDER).join(BUNDLE)
+}
+
+/// Whether some app records from the microphone at this moment.
+///
+/// As long as a [`Feed`] is open, the Mac does not go to sleep by itself, and as long as the app
+/// records from a real microphone, it shows that to the person. So neither should be open for
+/// longer than somebody listens. The question costs little, and may be asked a few times a second.
+pub fn is_in_use() -> bool {
+    system::is_in_use()
 }
 
 /// The version of the driver in `bundle`, `None` if there is no driver.
@@ -134,7 +162,7 @@ pub fn install(bundle: &Path) -> Result<(), Error> {
 /// [`Error::Canceled`] if nobody typed a password, and [`Error::NeedsRestart`] if the driver is
 /// gone from its place but its devices do not disappear.
 pub fn remove() -> Result<(), Error> {
-    if is_installed() {
+    if is_installed() || system::loaded_driver().is_some() {
         system::remove()
     } else {
         Ok(())
@@ -235,6 +263,24 @@ mod tests {
         assert_eq!(MICROPHONE_UID, quell_microphone::MICROPHONE_UID);
         assert_eq!(FEED_UID, quell_microphone::FEED_UID);
         assert_eq!(SAMPLE_RATE, quell_microphone::SAMPLE_RATE);
+        let version = quell_microphone::FEED_MODEL.strip_prefix(FEED_MODEL);
+        assert!(version.is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit())));
+    }
+
+    #[test]
+    fn only_the_installed_driver_makes_the_microphone_ready() {
+        let loaded = |version: Option<&str>| {
+            Some(Driver {
+                version: version.map(str::to_owned),
+            })
+        };
+        let state = |loaded| state_of("0.2.0", loaded, || true);
+        assert_eq!(state(loaded(Some("0.2.0"))), State::Ready);
+        // After an update, as long as the old driver still runs.
+        assert_eq!(state(loaded(Some("0.1.0"))), State::NeedsRestart);
+        assert_eq!(state(loaded(None)), State::NeedsRestart);
+        assert_eq!(state(None), State::Refused);
+        assert_eq!(state_of("0.2.0", None, || false), State::NeedsRestart);
     }
 
     #[test]

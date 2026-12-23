@@ -61,7 +61,8 @@ jobs:
           sudo security authorizationdb write system.privilege.admin allow
           who='do shell script "id -u" with administrator privileges'
           if [ "$(perl -e 'alarm 30; exec @ARGV' osascript -e "$who")" != 0 ]; then
-            echo "::notice::macOS wants a person to type the password, so this was not tried out"
+            echo "::warning title=Password::macOS wants a person to type it, so the app's own way of" \
+              "installing the microphone was not tried out"
             exit 0
           fi
           cd "$FOLDER"
@@ -71,3 +72,10 @@ jobs:
           target/release/quell-check install "target/bundle/Quell Microphone.driver"
           target/release/quell-check sound
           target/release/quell-check remove
+      - name: Keep what macOS has to say about a failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-${{ matrix.os }}
+          path: ${{ env.FOLDER }}/target/report
+          if-no-files-found: ignore

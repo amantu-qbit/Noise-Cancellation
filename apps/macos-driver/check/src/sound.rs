@@ -1,22 +1,27 @@
 //! Plays into the feed and compares it with what arrives at the microphone.
 
+use crate::call::talk;
 use crate::core_audio::{device, Io, Result};
 use crate::signal::{sample, Run, Take};
 use quell_feed::{Feed, FEED_UID, MICROPHONE_UID, SAMPLE_RATE};
 use quell_microphone::{clock::PERIOD, DELAY};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, mem, thread};
 
-/// The block sizes of two apps that record: one that talks, and one that takes its time.
+/// The block sizes of two apps that record: one that talks, and one that takes its time. For so
+/// many seconds they do.
 const LISTENERS: [&str; 2] = ["480", "1024"];
+const SECONDS: &str = "6";
 
 /// Of so many samples in a hundred it is enough if they arrive. The virtual machines on which this
-/// runs are busy, and sometimes do not call an app in time. Then there is silence, or Core Audio
-/// [repeats](is_repeated) what is still in its buffer. That any other sample comes at a wrong time,
-/// or is not what was played, is never right.
+/// runs are busy, and sometimes do not call an app in time. Then there is silence. That a sample
+/// comes at a wrong time, or is not what was played, is never right, but for what [`is_repeated`].
 const ENOUGH: i64 = 90;
+
+/// One of so many samples may come once more.
+const RARE: i64 = 200;
 
 /// So long after the beginning and before the end of the sound, 0.1 seconds, Core Audio may fade
 /// it. Nobody says that it does, and nobody says that it does not.
@@ -33,7 +38,8 @@ pub fn check() -> Result<()> {
     the_app_plays().and(result)
 }
 
-/// Plays samples that tell their sample time, while two other processes record them.
+/// Plays samples that tell their sample time, while two other processes record them, and a third
+/// one has a call.
 fn several_apps_record() -> Result<()> {
     println!("Two apps record what is played into the feed, sample by sample:");
     let feed = Io::start(device(FEED_UID)?, 512, |cycle| {
@@ -42,28 +48,69 @@ fn several_apps_record() -> Result<()> {
         }
     })?;
     thread::sleep(Duration::from_millis(500));
-    let program = env::current_exe().map_err(|error| error.to_string())?;
-    let listeners = LISTENERS.map(|frames| {
-        Command::new(&program)
-            .args(["listen", frames, "5"])
-            .stdout(Stdio::piped())
-            .spawn()
-    });
+    // What the app goes by when it decides whether to open the real microphone.
+    let is_in_use_before = quell_feed::is_in_use();
+    let listeners = [
+        start_app(&["listen", LISTENERS[0], SECONDS])?,
+        start_app(&["listen", LISTENERS[1], SECONDS])?,
+    ];
+    thread::sleep(Duration::from_secs(1));
+    // Comes and goes twice while the others record.
+    let caller = start_app(&["call"])?;
+    thread::sleep(Duration::from_secs(1));
+    let is_in_use_meanwhile = quell_feed::is_in_use();
     let mut all_passed = true;
     for listener in listeners {
-        let output = listener.and_then(|listener| listener.wait_with_output());
-        let output = output.map_err(|error| error.to_string())?;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            println!("  | {line}");
-        }
-        all_passed &= output.status.success();
+        all_passed &= has_passed(listener)?;
     }
+    if !has_passed(caller)? {
+        // That a Mac without loudspeakers has no voice processing says nothing about ours.
+        println!("::warning title=Call app::the microphone was not tried with voice processing");
+    }
+    let end = Instant::now();
+    while quell_feed::is_in_use() && end.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    println!(
+        "in use before, meanwhile, and {:.0?} later: {is_in_use_before}, {is_in_use_meanwhile}, {}",
+        end.elapsed(),
+        quell_feed::is_in_use()
+    );
     drop(feed);
-    if all_passed {
-        Ok(())
-    } else {
-        Err("an app did not get what was played".into())
+    if !all_passed {
+        return Err("an app did not get what was played".into());
     }
+    if is_in_use_before || !is_in_use_meanwhile || quell_feed::is_in_use() {
+        return Err("Core Audio does not know whether somebody records".into());
+    }
+    Ok(())
+}
+
+fn start_app(arguments: &[&str]) -> Result<Child> {
+    let program = env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = Command::new(program);
+    let child = command.args(arguments).stdout(Stdio::piped()).spawn();
+    child.map_err(|error| error.to_string())
+}
+
+/// Waits for the end of an app, and shows what it had to say.
+fn has_passed(app: Child) -> Result<bool> {
+    let output = app.wait_with_output().map_err(|error| error.to_string())?;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        println!("  | {line}");
+    }
+    Ok(output.status.success())
+}
+
+/// An app that has two calls, once with everything that Apple does to a voice and once without.
+/// What is played is no voice, so the level says little unless it is left alone.
+pub fn call() -> Result<()> {
+    let microphone = device(MICROPHONE_UID)?;
+    for (what, is_processed) in [("with", true), ("without", false)] {
+        let heard = talk(microphone, Duration::from_millis(1_500), is_processed)?;
+        println!("a call app, {what} voice processing: {heard}");
+    }
+    Ok(())
 }
 
 /// An app that records what [`several_apps_record`] plays.
@@ -100,7 +147,7 @@ pub fn listen(frames: &str, seconds: &str) -> Result<()> {
             "too few samples came: the microphone is too slow, or this Mac too busy".into(),
         );
     }
-    if wrong > 0 {
+    if wrong > 0 || repeated > recorded / RARE {
         return Err("there was sound that was not played at this time".into());
     }
     if right < recorded * ENOUGH / 100 {
@@ -203,8 +250,9 @@ const TOO_LITTLE: &str = "too little of the sound has arrived. If there was noth
 /// Whether this is sound that was played a whole number of periods before.
 ///
 /// Core Audio puts what an app plays into a buffer of its own, one period long, and hands it to the
-/// driver from there. If the app is late, the buffer still holds the sound of the last round, and
-/// that comes once more. No driver can tell it from what was meant to be played.
+/// driver from there. If the app is late, the buffer still holds the sound of the last round. The
+/// driver leaves that out, but one kind escapes it: a block that came too late to be heard when it
+/// was due, in a place where the app is late again in the next round.
 fn is_repeated(run: &Run, delay: i64) -> bool {
     (run.delay() - delay) % i64::from(PERIOD) == 0
 }

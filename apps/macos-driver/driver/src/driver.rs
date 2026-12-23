@@ -301,6 +301,7 @@ unsafe extern "C" fn initialize(driver: DriverRef, _host: *const Host) -> Status
     // SAFETY: the pointer is null or that of a driver.
     unsafe {
         with(driver, |_| {
+            system::log_panics();
             // The first thing to look for on a Mac where the microphone does not appear.
             system::log(CStr::from_bytes_with_nul(LINE.as_bytes()).unwrap_or_default());
             Ok(())

@@ -130,6 +130,13 @@ fn the_microphone_is_an_input_that_people_can_choose() {
         text(object::FIRMWARE_VERSION).as_deref(),
         Ok(env!("CARGO_PKG_VERSION"))
     );
+    // This is where the app finds the version, for Core Audio does not pass on the other one.
+    assert_eq!(
+        server
+            .text(server.feed, global(device::MODEL_UID))
+            .as_deref(),
+        Ok(concat!("QuellMicrophoneFeed ", env!("CARGO_PKG_VERSION")))
+    );
 
     let number = |selector, scope| server.value::<u32>(device, at(selector, scope));
     assert_eq!(number(device::IS_HIDDEN, scope::GLOBAL), Ok(0));

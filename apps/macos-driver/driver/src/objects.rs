@@ -5,7 +5,7 @@ use crate::abi::{
     Channel, Format, Layout, ObjectId, Range, RangedFormat, Status,
 };
 use crate::clock::PERIOD;
-use crate::{system, DELAY, FEED_UID, MICROPHONE_NAME, MICROPHONE_UID, SAMPLE_RATE};
+use crate::{system, DELAY, FEED_MODEL, FEED_UID, MICROPHONE_NAME, MICROPHONE_UID, SAMPLE_RATE};
 use std::mem::size_of;
 use std::slice;
 
@@ -19,6 +19,7 @@ pub struct Device {
     pub id: ObjectId,
     pub stream: ObjectId,
     pub uid: &'static str,
+    pub model: &'static str,
     pub name: &'static str,
     /// Whether apps record from it or play into it: the input or the output scope.
     pub direction: u32,
@@ -36,6 +37,8 @@ pub static DEVICES: [Device; 2] = [
         id: 2,
         stream: 3,
         uid: MICROPHONE_UID,
+        // The same in all versions: apps may remember what they know about a model.
+        model: MICROPHONE_UID,
         name: MICROPHONE_NAME,
         direction: scope::INPUT,
         operation: operation::READ_INPUT,
@@ -47,6 +50,7 @@ pub static DEVICES: [Device; 2] = [
         id: 4,
         stream: 5,
         uid: FEED_UID,
+        model: FEED_MODEL,
         name: "Quell Microphone Feed",
         direction: scope::OUTPUT,
         operation: operation::WRITE_MIX,
@@ -248,7 +252,8 @@ fn device_property(device: &'static Device, address: &Address, is_running: bool)
         object::NAME => Answer::Text(device.name),
         object::MANUFACTURER => Answer::Text("Quell"),
         object::FIRMWARE_VERSION => Answer::Text(env!("CARGO_PKG_VERSION")),
-        device::UID | device::MODEL_UID => Answer::Text(device.uid),
+        device::UID => Answer::Text(device.uid),
+        device::MODEL_UID => Answer::Text(device.model),
         device::TRANSPORT => number(value::TRANSPORT_VIRTUAL),
         // A device is related to itself. That it has something to do with the other one is nobody
         // else's business: the feed is hidden for a reason.

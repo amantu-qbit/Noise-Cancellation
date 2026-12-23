@@ -37,6 +37,10 @@ pub const MICROPHONE_UID: &str = "QuellMicrophone";
 /// or versions of the app and the driver that do not belong together would misunderstand each other.
 pub const FEED_UID: &str = "QuellMicrophoneFeed";
 
+/// What the feed gives as its model, with the version of the driver at the end. Core Audio keeps the
+/// firmware version of a device to itself, but tells its model to everybody.
+pub const FEED_MODEL: &str = concat!("QuellMicrophoneFeed ", env!("CARGO_PKG_VERSION"));
+
 /// What people look for in the list of microphones.
 pub const MICROPHONE_NAME: &str = "Quell Microphone";
 

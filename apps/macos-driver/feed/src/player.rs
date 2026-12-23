@@ -52,13 +52,15 @@ impl Player {
             samples.fill(0.0);
             return;
         }
-        // SAFETY: the state is `BUSY` through this call, so nobody else touches `render`.
+        // Lets go of `render` however this ends.
+        let inside = Inside(self);
+        // SAFETY: the state is `BUSY` until `inside` is dropped, so nobody else touches `render`.
         if let Some(render) = unsafe { &mut *self.render.get() } {
             render(samples);
         }
         self.last
             .store(self.age().as_millis() as u64, Ordering::Relaxed);
-        self.state.store(IDLE, Ordering::Release);
+        drop(inside);
     }
 
     /// Waits for the callback that may be inside, and drops `render`. There is no way back.
@@ -88,6 +90,14 @@ impl Player {
     }
 }
 
+struct Inside<'a>(&'a Player);
+
+impl Drop for Inside<'_> {
+    fn drop(&mut self) {
+        self.0.state.store(IDLE, Ordering::Release);
+    }
+}
+
 impl fmt::Debug for Player {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("Player")
@@ -99,6 +109,7 @@ impl fmt::Debug for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::{self, AssertUnwindSafe};
     use std::sync::mpsc;
     use std::sync::Arc;
 
@@ -152,6 +163,17 @@ mod tests {
             go_on.send(()).expect("the callback waits");
             assert_eq!(callback.join().expect("no panic"), [1.0; 4]);
         });
+    }
+
+    #[test]
+    fn a_render_that_panics_does_not_keep_the_player_from_closing() {
+        let player = Player::new(Box::new(|_| panic!("on purpose")));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| player.play(&mut [0.0; 4])));
+        assert!(result.is_err());
+        player.close();
+        let mut samples = [1.0; 4];
+        player.play(&mut samples);
+        assert_eq!(samples, [0.0; 4]);
     }
 
     #[test]

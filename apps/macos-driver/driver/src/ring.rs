@@ -1,11 +1,18 @@
 //! Where samples wait on their way from the feed to the microphone.
 
+use crate::clock::PERIOD;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Frames that the ring holds, 0.68 seconds. The feed writes up to two of the largest blocks
 /// (4096 frames) ahead of the clock and the microphone reads as far behind it. The other half is
 /// for readers that are woken late.
 pub const LENGTH: usize = 32_768;
+
+/// So many frames at a time are looked at whether they have been there before.
+const PIECE: usize = 16;
+
+/// Marks the round of samples that nobody has played this time.
+const OLD: u32 = 1 << 31;
 
 /// A ring of samples, addressed by sample time.
 ///
@@ -26,12 +33,33 @@ impl Ring {
     }
 
     /// Puts `samples` at the sample time `start` and the ones that follow it.
+    ///
+    /// Core Audio takes them from a buffer of one period. Where Quell was late, or hangs, that still
+    /// holds what was there one round before, or two if there was a gap. No voice says the same
+    /// twice to the last bit, so what comes once more is marked, and is silence for all who read it.
     pub fn write(&self, start: i64, samples: &[f32]) {
-        for (index, sample) in samples.iter().enumerate() {
-            let (slot, round) = place(start, index);
-            let value = u64::from(round) << 32 | u64::from(sample.to_bits());
-            self.slots[slot].store(value, Ordering::Relaxed);
+        for (index, samples) in samples.chunks(PIECE).enumerate() {
+            let start = start.wrapping_add((index * PIECE) as i64);
+            let is_old = [1, 2].iter().any(|periods| {
+                self.holds(start.wrapping_sub(periods * i64::from(PERIOD)), samples)
+            });
+            let mark = if is_old { OLD } else { 0 };
+            for (index, sample) in samples.iter().enumerate() {
+                let (slot, round) = place(start, index);
+                let value = u64::from(round | mark) << 32 | u64::from(sample.to_bits());
+                self.slots[slot].store(value, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Whether just these samples were put at the sample time `start`, whether they were old by
+    /// then or not.
+    fn holds(&self, start: i64, samples: &[f32]) -> bool {
+        samples.iter().enumerate().all(|(index, sample)| {
+            let (slot, round) = place(start, index);
+            let value = self.slots[slot].load(Ordering::Relaxed);
+            (value >> 32) as u32 & !OLD == round && value as u32 == sample.to_bits()
+        })
     }
 
     /// Takes what lies at the sample time `start` and the ones that follow it.
@@ -56,7 +84,7 @@ fn place(start: i64, index: usize) -> (usize, u32) {
     let length = LENGTH as i64;
     (
         time.rem_euclid(length) as usize,
-        time.div_euclid(length).wrapping_add(1) as u32,
+        time.div_euclid(length).wrapping_add(1) as u32 & !OLD,
     )
 }
 
@@ -101,6 +129,25 @@ mod tests {
         ring.write(2 * length - 2, &[2.0; 4]);
         assert_eq!(read(&ring, length - 2, 4), [0.0; 4]);
         assert_eq!(read(&ring, 2 * length - 2, 4), [2.0; 4]);
+    }
+
+    #[test]
+    fn what_comes_again_after_a_period_is_silence() {
+        let ring = Ring::new();
+        let period = i64::from(PERIOD);
+        let samples: Vec<f32> = (1..=100).map(|n| n as f32).collect();
+        ring.write(5, &samples);
+        for round in 1..10 {
+            ring.write(5 + round * period, &samples);
+            assert_eq!(read(&ring, 5 + round * period, 100), [0.0; 100]);
+        }
+        // A gap does not make it new, and only what is really the same is old.
+        let mut others = samples.clone();
+        others[50..].fill(0.5);
+        ring.write(5 + 11 * period, &others);
+        let read = read(&ring, 5 + 11 * period, 100);
+        assert_eq!(read[..48], [0.0; 48]);
+        assert_eq!(read[48..], others[48..]);
     }
 
     #[test]

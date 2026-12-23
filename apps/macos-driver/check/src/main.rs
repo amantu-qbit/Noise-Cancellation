@@ -10,6 +10,8 @@
 //! Every command ends with "passed" or with "FAILED" and the reason.
 
 #[cfg(target_os = "macos")]
+mod call;
+#[cfg(target_os = "macos")]
 mod core_audio;
 #[cfg(target_os = "macos")]
 mod devices;
@@ -31,6 +33,7 @@ fn main() -> std::process::ExitCode {
         ["sound"] => sound::check(),
         // What "sound" runs to have other apps that record.
         ["listen", frames, seconds] => sound::listen(frames, seconds),
+        ["call"] => sound::call(),
         ["remove"] => devices::remove(),
         _ => Err("usage: quell-check install <bundle> | list | sound | remove".into()),
     };

@@ -3,12 +3,12 @@
 use crate::change::{self, Copy};
 use crate::core_audio::{Device, Stream};
 use crate::player::Player;
-use crate::{Error, Render, State, FEED_UID, MICROPHONE_UID};
-use std::ffi::OsStr;
+use crate::{Driver, Error, Render, State, FEED_MODEL, FEED_UID, MICROPHONE_UID};
+use std::ffi::{c_char, c_int, c_void, OsStr};
 use std::path::Path;
 use std::process::Command;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use std::{fs, ptr, thread};
 
 /// A block of the engine, 10 milliseconds. Whoever cleans the sound makes as much at a time.
 const BLOCK: u32 = 480;
@@ -16,6 +16,9 @@ const BLOCK: u32 = 480;
 /// How long to wait for Core Audio after a change. If its server is started twice within ten
 /// seconds, launchd makes it wait for the rest of them, and then it has to load all its drivers.
 const PATIENCE: Duration = Duration::from_secs(25);
+
+/// How long the other devices may take to come back after that.
+const RETURN: Duration = Duration::from_secs(10);
 
 /// Where macOS has the programs that the scripts use.
 const PATH: &str = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -33,37 +36,90 @@ on run argv
 end run
 "#;
 
-unsafe extern "C" {
-    safe fn geteuid() -> u32;
+/// From the start of the Mac to the moment when Core Audio must have loaded its drivers.
+const START: Duration = Duration::from_secs(60);
+
+/// Seconds and microseconds, as the system counts them.
+#[repr(C)]
+#[derive(Default)]
+struct Time {
+    seconds: i64,
+    microseconds: i32,
 }
 
-/// A driver that Core Audio has loaded.
-pub struct Driver {
-    pub version: Option<String>,
+unsafe extern "C" {
+    safe fn geteuid() -> u32;
+    fn sysctlbyname(
+        name: *const c_char,
+        value: *mut c_void,
+        size: *mut usize,
+        new: *const c_void,
+        new_size: usize,
+    ) -> c_int;
 }
 
 pub fn loaded_driver() -> Option<Driver> {
-    let version = Device::with_uid(FEED_UID)?.firmware_version();
+    let model = Device::with_uid(FEED_UID)?.model();
+    let version = model.and_then(|model| model.strip_prefix(FEED_MODEL).map(str::to_owned));
     Some(Driver { version })
+}
+
+/// Whether the Mac was started after the driver had been put into its place, so that Core Audio
+/// must have seen it.
+pub fn was_left_out() -> bool {
+    let installed = fs::metadata(crate::place()).and_then(|metadata| metadata.modified());
+    let (Ok(installed), Some(started)) = (installed, start_of_the_mac()) else {
+        return false;
+    };
+    // Every Mac has something to play sound with. If there is nothing, Core Audio itself is only
+    // just starting, for whatever reason.
+    let is_core_audio_there = Device::default_output().is_some();
+    installed < started && SystemTime::now() > started + START && is_core_audio_there
+}
+
+fn start_of_the_mac() -> Option<SystemTime> {
+    let (mut time, mut size) = (Time::default(), size_of::<Time>());
+    // SAFETY: the name ends with a zero, and the other pointers are valid for as many bytes as
+    // stated, or null where nothing is to be set.
+    let status = unsafe {
+        let value = (&raw mut time).cast();
+        sysctlbyname(c"kern.boottime".as_ptr(), value, &mut size, ptr::null(), 0)
+    };
+    let since_1970 = Duration::from_secs(u64::try_from(time.seconds).ok()?);
+    (status == 0 && size == size_of::<Time>()).then(|| SystemTime::UNIX_EPOCH + since_1970)
+}
+
+pub fn is_in_use() -> bool {
+    Device::with_uid(MICROPHONE_UID).is_some_and(Device::is_running_somewhere)
 }
 
 pub fn install(bundle: &Path) -> Result<(), Error> {
     let default_input = Device::default_input().and_then(Device::uid);
+    let digest = change::digest(PATH, bundle).map_err(Error::Files)?;
     let copy = Copy::new(bundle).map_err(Error::Files)?;
     let prompt = "Quell wants to add its microphone to this Mac, so that other apps can use it.";
-    run_as_root(change::INSTALL, &[copy.path().as_os_str()], prompt)?;
+    let arguments = [copy.path().as_os_str(), OsStr::new(&digest)];
+    run_as_root(change::INSTALL, &arguments, prompt)?;
     wait_until(|| crate::state() == State::Ready)?;
     keep_default_input(default_input);
     Ok(())
 }
 
 pub fn remove() -> Result<(), Error> {
+    let had_input = Device::default_input().is_some();
     run_as_root(
         change::REMOVE,
         &[],
         "Quell wants to remove its microphone from this Mac.",
     )?;
-    wait_until(|| loaded_driver().is_none())
+    wait_until(|| loaded_driver().is_none())?;
+    // Just after its start, Core Audio does not know any devices yet, so ours has not gone alone.
+    // The app is to find the others again. If ours was the only one, there are none.
+    let start = Instant::now();
+    while had_input && Device::default_input().is_none() && start.elapsed() < RETURN {
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 fn run_as_root(script: &str, arguments: &[&OsStr], prompt: &str) -> Result<(), Error> {

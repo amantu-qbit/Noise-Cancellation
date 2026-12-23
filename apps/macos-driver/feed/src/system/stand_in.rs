@@ -1,15 +1,18 @@
 //! Stands in for macOS on other systems, where there is no such microphone.
 
-use crate::{Error, Render};
+use crate::{Driver, Error, Render};
 use std::path::Path;
-
-/// A driver that Core Audio has loaded.
-pub struct Driver {
-    pub version: Option<String>,
-}
 
 pub fn loaded_driver() -> Option<Driver> {
     None
+}
+
+pub fn was_left_out() -> bool {
+    false
+}
+
+pub fn is_in_use() -> bool {
+    false
 }
 
 pub fn install(_bundle: &Path) -> Result<(), Error> {

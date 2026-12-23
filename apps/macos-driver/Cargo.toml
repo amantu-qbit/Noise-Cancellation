@@ -14,7 +14,8 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+# The names of functions stay, for the reports that macOS writes about crashes.
+strip = "debuginfo"
 
 # The tests of the driver play an hour of sound.
 [profile.test]

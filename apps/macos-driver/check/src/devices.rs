@@ -1,7 +1,7 @@
 //! Installs and removes the driver, and shows what Core Audio tells about its devices.
 
 use crate::core_audio::{bytes, device, has, number, numbers, text, Result, GLOBAL, SYSTEM};
-use quell_feed::{FEED_UID, MICROPHONE_UID};
+use quell_feed::{State, FEED_UID, MICROPHONE_UID};
 use quell_microphone::abi::{code, device, object, scope, stream, value};
 use quell_microphone::{DELAY, MICROPHONE_NAME};
 use std::path::Path;
@@ -22,7 +22,9 @@ pub fn install(bundle: &Path) -> Result<()> {
     let new = default_devices();
     println!("default devices before: {old:?}\ndefault devices now:    {new:?}");
 
-    if quell_feed::installed_version() != Some(version) {
+    let running = text(device(FEED_UID)?, device::MODEL_UID, GLOBAL)?;
+    println!("the driver that runs says it is {running:?}");
+    if quell_feed::installed_version().as_ref() != Some(&version) || !running.ends_with(&version) {
         return Err("another version is in its place".into());
     }
     let is_ours =
@@ -36,12 +38,19 @@ pub fn install(bundle: &Path) -> Result<()> {
 }
 
 pub fn remove() -> Result<()> {
-    let start = Instant::now();
+    let (old, start) = (default_devices(), Instant::now());
     quell_feed::remove().map_err(|error| error.to_string())?;
     println!("gone after {:.1} seconds", start.elapsed().as_secs_f32());
-    println!("default devices: {:?}", default_devices());
+    let new = default_devices();
+    println!("default devices before: {old:?}\ndefault devices now:    {new:?}");
     if quell_feed::is_installed() || device(MICROPHONE_UID).is_ok() {
         return Err("something is still there".into());
+    }
+    let is_missing = |(old, new): (&Option<String>, &Option<String>)| {
+        new.is_none() && old.as_deref().is_some_and(|uid| uid != MICROPHONE_UID)
+    };
+    if old.iter().zip(&new).any(is_missing) {
+        return Err("the other devices are not back yet".into());
     }
     Ok(())
 }
@@ -73,6 +82,9 @@ const MORE: [(&str, u32); 8] = [
     ("kAudioDevicePropertyMute", code(b"mute")),
 ];
 
+/// The classes of controls that make a device louder, softer or silent.
+const VOLUMES: [u32; 4] = [code(b"vlme"), code(b"mute"), code(b"levl"), code(b"solo")];
+
 pub fn list() -> Result<()> {
     println!(
         "the driver is {:?}: {:?}",
@@ -88,6 +100,7 @@ pub fn list() -> Result<()> {
     }
 
     let (microphone, feed) = (device(MICROPHONE_UID)?, device(FEED_UID)?);
+    let mut has_volume = false;
     for device in [microphone, feed] {
         println!("\ndevice {device}");
         show(device, &[object::ALL, device::ALL, &MORE]);
@@ -95,10 +108,18 @@ pub fn list() -> Result<()> {
             println!("\nstream {stream} of device {device}");
             show(stream, &[object::ALL, stream::ALL]);
         }
+        // The driver has none, but macOS adds one of its own.
+        for control in numbers(device, device::CONTROLS, GLOBAL)? {
+            println!("\ncontrol {control} of device {device}");
+            show(control, &[object::ALL]);
+            let class = number(control, object::CLASS, GLOBAL)?;
+            has_volume |= VOLUMES.contains(&class);
+        }
     }
 
     println!();
     let is = |device, selector, scope, expected| number(device, selector, scope) == Ok(expected);
+    let is_virtual = |device| is(device, device::TRANSPORT, GLOBAL, value::TRANSPORT_VIRTUAL);
     let name = text(microphone, object::NAME, GLOBAL);
     let rate = bytes(microphone, device::SAMPLE_RATE, GLOBAL);
     let is_default = default_devices()
@@ -141,14 +162,12 @@ pub fn list() -> Result<()> {
             !is(feed, device::CAN_BE_DEFAULT, output, 1),
         ),
         ("and is not", !is_default),
+        ("the microphone is virtual", is_virtual(microphone)),
+        ("so is the feed", is_virtual(feed)),
+        ("nothing can turn them down", !has_volume),
         (
-            "both are virtual",
-            is(
-                microphone,
-                device::TRANSPORT,
-                GLOBAL,
-                value::TRANSPORT_VIRTUAL,
-            ),
+            "the driver that runs is the one that is installed",
+            quell_feed::state() == State::Ready,
         ),
         (
             "the microphone tells its delay",

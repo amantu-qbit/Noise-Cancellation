@@ -139,7 +139,7 @@ pub fn device(uid: &str) -> Result<AudioObjectID> {
     Ok(device)
 }
 
-fn done(function: &str, status: i32) -> Result<()> {
+pub fn done(function: &str, status: i32) -> Result<()> {
     match status {
         0 => Ok(()),
         _ => Err(format!(
