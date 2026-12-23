@@ -269,8 +269,9 @@ with the driver inside if it finds `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_
 
 - Restarting Core Audio while sound was playing is said to have crashed [a Mac with a T2 chip][t2],
   according to one report. Quell only does it when people install, update or remove the driver.
-- The sound check counts single samples, so it may find gaps on a Mac that is very busy, and
-  GitHub's sometimes are.
+- The sound check counts single samples, so it finds gaps on a Mac that is very busy, and one of
+  GitHub's is. When an app is late there, Core Audio repeats what it played a third of a second
+  before, for a hundredth of a second: its own buffer still holds that.
 
 ## Sources
 

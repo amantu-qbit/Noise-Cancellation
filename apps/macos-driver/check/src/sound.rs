@@ -3,7 +3,7 @@
 use crate::core_audio::{device, Io, Result};
 use crate::signal::{sample, Run, Take};
 use quell_feed::{Feed, FEED_UID, MICROPHONE_UID, SAMPLE_RATE};
-use quell_microphone::DELAY;
+use quell_microphone::{clock::PERIOD, DELAY};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,8 +13,9 @@ use std::{env, mem, thread};
 const LISTENERS: [&str; 2] = ["480", "1024"];
 
 /// Of so many samples in a hundred it is enough if they arrive. The virtual machines on which this
-/// runs are busy, and sometimes do not call an app in time. Then there is silence. That any sample
-/// comes at a wrong time, or is not what was played, is never right.
+/// runs are busy, and sometimes do not call an app in time. Then there is silence, or Core Audio
+/// [repeats](is_repeated) what is still in its buffer. That any other sample comes at a wrong time,
+/// or is not what was played, is never right.
 const ENOUGH: i64 = 90;
 
 /// So long after the beginning and before the end of the sound, 0.1 seconds, Core Audio may fade
@@ -78,12 +79,14 @@ pub fn listen(frames: &str, seconds: &str) -> Result<()> {
     let recorded = take.samples.len() as i64;
     let longest = runs.iter().max_by_key(|run| run.length);
     let delay = longest.map_or(i64::from(DELAY), Run::delay);
-    let (right, wrong): (Vec<_>, Vec<_>) = runs.iter().partition(|run| run.delay() == delay);
-    let (right, wrong) = (samples(&right), samples(&wrong));
+    let (right, others): (Vec<&Run>, Vec<&Run>) = runs.iter().partition(|run| run.delay() == delay);
+    let (repeated, wrong): (Vec<&Run>, Vec<&Run>) =
+        others.into_iter().partition(|run| is_repeated(run, delay));
+    let [right, repeated, wrong] = [right, repeated, wrong].map(|runs| samples(&runs));
     println!(
-        "blocks of {frames}: of {recorded} samples, {right} came with a delay of {delay}, {wrong} \
-         with another one, and {} were silent",
-        recorded - right - wrong,
+        "blocks of {frames}: of {recorded} samples, {right} came with a delay of {delay}, \
+         {repeated} were repeated, {wrong} came with another delay, and {} were silent",
+        recorded - right - repeated - wrong,
     );
     if delay != i64::from(DELAY) {
         // Then the numbers of the driver are not those that apps see. How long it really takes,
@@ -196,6 +199,15 @@ fn latency(played: &[(i64, Instant)], take: &Take, runs: &[Run]) -> Option<Durat
 const TOO_LITTLE: &str = "too little of the sound has arrived. If there was nothing but silence, \
     and other apps can record from the microphone, then macOS does not allow it to this program \
     (System Settings > Privacy & Security > Microphone)";
+
+/// Whether this is sound that was played a whole number of periods before.
+///
+/// Core Audio puts what an app plays into a buffer of its own, one period long, and hands it to the
+/// driver from there. If the app is late, the buffer still holds the sound of the last round, and
+/// that comes once more. No driver can tell it from what was meant to be played.
+fn is_repeated(run: &Run, delay: i64) -> bool {
+    (run.delay() - delay) % i64::from(PERIOD) == 0
+}
 
 fn samples(runs: &[&Run]) -> i64 {
     runs.iter().map(|run| run.length).sum()

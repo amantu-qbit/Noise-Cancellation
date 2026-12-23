@@ -300,6 +300,9 @@ fn source() -> String {
          #include <CoreFoundation/CFPlugInCOM.h>\n\
          #include <CoreAudio/AudioServerPlugIn.h>\n\
          #include <CoreAudio/AudioHardware.h>\n\
+         #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000\n\
+         #define mMasterHostTicksPerFrame mMainHostTicksPerFrame\n\
+         #endif\n\
          #undef CFUUIDGetConstantUUIDWithBytes\n\
          #define CFUUIDGetConstantUUIDWithBytes(allocator, {bytes}) ({value})\n\
          {assertions}"
