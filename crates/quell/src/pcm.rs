@@ -164,8 +164,8 @@ pub fn sample_to_i16(s: f32) -> i16 {
 pub fn s16le_to_f32(bytes: &[u8], dst: &mut Vec<f32>) -> usize {
     let n = bytes.len() / 2;
     dst.reserve(n);
-    for pair in bytes.chunks_exact(2) {
-        dst.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 * (1.0 / 32768.0));
+    for &pair in bytes.as_chunks().0 {
+        dst.push(i16::from_le_bytes(pair) as f32 * (1.0 / 32768.0));
     }
     n
 }
@@ -183,8 +183,8 @@ pub fn f32_to_s16le(src: &[f32], dst: &mut Vec<u8>) {
 pub fn f32le_to_f32(bytes: &[u8], dst: &mut Vec<f32>) -> usize {
     let n = bytes.len() / 4;
     dst.reserve(n);
-    for quad in bytes.chunks_exact(4) {
-        let v = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+    for &quad in bytes.as_chunks().0 {
+        let v = f32::from_le_bytes(quad);
         // Never let NaN or infinity into the filter state.
         dst.push(if v.is_finite() { v } else { 0.0 });
     }

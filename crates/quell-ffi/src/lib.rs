@@ -348,7 +348,7 @@ mod tests {
             let (mut want, mut got) = ([0.0f32; 160], [0.0f32; 160]);
             unsafe {
                 assert_eq!(quell_latency(d), reference.latency_samples());
-                for frame in audio.chunks_exact(160) {
+                for frame in audio.as_chunks::<160>().0 {
                     reference.process_frame(frame, &mut want);
                     assert!(quell_process(d, frame.as_ptr(), got.as_mut_ptr()) >= 0.0);
                     assert_eq!(got, want);

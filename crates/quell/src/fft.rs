@@ -898,7 +898,8 @@ impl RealFft {
             }
             let (spare_re, spare_im) = rest.split_at_mut(h);
             self.passes.run::<f32>(wr, wi, spare_re, spare_im);
-            for ((pair, &r), &i) in output.chunks_exact_mut(2).zip(wr.iter()).zip(wi.iter()) {
+            let (pairs, _) = output.as_chunks_mut::<2>();
+            for ((pair, &r), &i) in pairs.iter_mut().zip(wr.iter()).zip(wi.iter()) {
                 pair[0] = i;
                 pair[1] = r;
             }

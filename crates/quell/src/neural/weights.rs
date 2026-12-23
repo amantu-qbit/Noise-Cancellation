@@ -93,10 +93,9 @@ impl Weights {
             return None;
         }
         let mut lines = vec![Line([0.0; 16]); TOTAL / 16].into_boxed_slice();
-        for (line, bytes) in lines.iter_mut().zip(numbers.chunks_exact(32)) {
-            for (x, b) in line.0.iter_mut().zip(bytes.chunks_exact(2)) {
-                *x = half_to_float(u16::from_le_bytes([b[0], b[1]]));
-            }
+        let halves = numbers.as_chunks().0.iter().copied();
+        for (x, half) in lines.iter_mut().flat_map(|line| &mut line.0).zip(halves) {
+            *x = half_to_float(u16::from_le_bytes(half));
         }
         Some(Weights(lines))
     }

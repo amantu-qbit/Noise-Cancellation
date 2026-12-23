@@ -274,32 +274,32 @@ fn decode_samples(spec: WavSpec, bytes: &[u8], out: &mut Vec<f32>) {
     out.reserve(bytes.len() / spec.bytes_per_sample());
     match (spec.encoding, spec.bits_per_sample) {
         (Encoding::Pcm, 8) => out.extend(bytes.iter().map(|&b| (b as f32 - 128.0) / 128.0)),
-        (Encoding::Pcm, 16) => out.extend(
-            bytes
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
-        ),
-        (Encoding::Pcm, 24) => out.extend(
-            bytes
-                .chunks_exact(3)
-                .map(|b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0),
-        ),
-        (Encoding::Pcm, 32) => out.extend(
-            bytes
-                .chunks_exact(4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0),
-        ),
+        (Encoding::Pcm, 16) => {
+            let samples = bytes.as_chunks().0.iter();
+            out.extend(samples.map(|&b| i16::from_le_bytes(b) as f32 / 32768.0));
+        }
+        (Encoding::Pcm, 24) => {
+            let samples = bytes.as_chunks().0.iter();
+            out.extend(
+                samples
+                    .map(|&[a, b, c]| (i32::from_le_bytes([0, a, b, c]) >> 8) as f32 / 8_388_608.0),
+            );
+        }
+        (Encoding::Pcm, 32) => {
+            let samples = bytes.as_chunks().0.iter();
+            out.extend(samples.map(|&b| i32::from_le_bytes(b) as f32 / 2_147_483_648.0));
+        }
         // Never let NaN or infinity out of the decoder.
-        (Encoding::Float, 32) => out.extend(bytes.chunks_exact(4).map(|b| {
-            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        (Encoding::Float, 32) => out.extend(bytes.as_chunks().0.iter().map(|&b| {
+            let v = f32::from_le_bytes(b);
             if v.is_finite() {
                 v
             } else {
                 0.0
             }
         })),
-        (Encoding::Float, 64) => out.extend(bytes.chunks_exact(8).map(|b| {
-            let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
+        (Encoding::Float, 64) => out.extend(bytes.as_chunks().0.iter().map(|&b| {
+            let v = f64::from_le_bytes(b) as f32;
             if v.is_finite() {
                 v
             } else {

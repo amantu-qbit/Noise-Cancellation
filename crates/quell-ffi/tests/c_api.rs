@@ -2,23 +2,27 @@
 //! runs it: the header, the exported symbols and the linking instructions
 //! all have to be right for that to work.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The static library Cargo built for this package. `cargo test` leaves it
-/// next to the test binary, in `<profile>/deps`; `cargo build` also puts a
-/// copy one directory up.
-fn static_library() -> PathBuf {
+/// The static library that Cargo built along with this test. Where it lies
+/// depends on the version of Cargo: next to the test, one directory up, or in
+/// a directory of its own among those of this package.
+fn static_library() -> Option<PathBuf> {
     let exe = std::env::current_exe().expect("the test knows its own path");
-    let deps = exe.parent().expect("the test binary is in a directory");
-    let name = "libquell_ffi.a";
-    let beside = deps.join(name);
-    if beside.exists() {
-        return beside;
+    let mut found: Vec<PathBuf> = Vec::new();
+    for above in exe.ancestors().skip(1).take(4) {
+        let near = std::fs::read_dir(above).into_iter().flatten().flatten();
+        let places = near.flat_map(|entry| [entry.path(), entry.path().join("out")]);
+        for place in places.chain([above.to_path_buf()]) {
+            found.push(place.join("libquell_ffi.a"));
+        }
     }
-    deps.parent().unwrap_or(deps).join(name)
+    found.retain(|path| path.exists());
+    found.sort_by_key(|path| path.metadata().and_then(|m| m.modified()).ok());
+    found.pop()
 }
 
 fn compiler() -> Option<String> {
@@ -42,8 +46,7 @@ fn a_c_program_links_and_runs() {
         return;
     };
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let library = static_library();
-    assert!(library.exists(), "{} was not built", library.display());
+    let library = static_library().expect("Cargo built the static library");
 
     let out_dir = std::env::temp_dir().join(format!("quell-ffi-test-{}", std::process::id()));
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -63,7 +66,7 @@ fn a_c_program_links_and_runs() {
         .arg("-o")
         .arg(&program)
         .arg(&library)
-        // What the Rust standard library needs on Linux.
+        // What the Rust standard library needs.
         .args(["-lpthread", "-ldl", "-lm"])
         .output()
         .expect("the compiler starts");

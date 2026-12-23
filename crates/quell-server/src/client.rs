@@ -134,18 +134,15 @@ pub async fn request(
         writer.write_all(body).await?;
         writer.flush().await
     };
-    let receive = async {
-        let mut raw = Vec::new();
-        reader.read_to_end(&mut raw).await?;
-        io::Result::Ok(raw)
-    };
-    let (sent, raw) = tokio::join!(send, receive);
-    let raw = raw?;
+    let mut raw = Vec::new();
+    let receive = reader.read_to_end(&mut raw);
+    let (sent, received) = tokio::join!(send, receive);
     // A server may answer and close before it has read the whole body, for
-    // example to refuse it; the answer then matters more than the failed write.
+    // example to refuse it; the answer then matters more than how the
+    // connection ended.
     match parse(&raw) {
         Ok(response) => Ok(response),
-        Err(error) => Err(sent.err().unwrap_or(error)),
+        Err(error) => Err(received.err().or(sent.err()).unwrap_or(error)),
     }
 }
 

@@ -1186,8 +1186,9 @@ async fn a_batch_client_that_does_not_read_loses_its_place_and_its_connection() 
     let _ = timeout(WAIT, stalled.read_to_end(&mut reply))
         .await
         .expect("the connection was left open");
+    // Some systems throw away what was not read when a connection is reset.
     assert!(
-        reply.starts_with(b"HTTP/1.1 200"),
+        reply.is_empty() != reply.starts_with(b"HTTP/1.1 200"),
         "{:?}",
         &reply[..reply.len().min(40)]
     );

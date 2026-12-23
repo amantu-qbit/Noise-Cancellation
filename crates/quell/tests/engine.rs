@@ -463,9 +463,9 @@ fn channels_are_processed_independently() {
 
         let want_left = denoise(rate, config.clone(), &left);
         let want_right = denoise(rate, config.clone(), &right);
-        for (i, pair) in out.chunks_exact(2).enumerate() {
-            assert_eq!(pair[0], want_left[i]);
-            assert_eq!(pair[1], want_right[i]);
+        for (i, [l, r]) in out.as_chunks().0.iter().enumerate() {
+            assert_eq!(*l, want_left[i]);
+            assert_eq!(*r, want_right[i]);
         }
 
         // Pieces shorter than a frame, which often yield nothing, give the
@@ -582,9 +582,9 @@ fn primes_each_channel_until_reset(config: Config) {
     primed.finish(&mut left);
     let live = denoise(rate, config.clone(), &noisy);
     assert_ne!(left, live, "priming should change the result");
-    for (i, frame) in out.chunks_exact(2).enumerate() {
-        assert_eq!(frame[0], left[i], "primed channel, sample {i}");
-        assert_eq!(frame[1], live[i], "unprimed channel, sample {i}");
+    for (i, [l, r]) in out.as_chunks().0.iter().enumerate() {
+        assert_eq!(*l, left[i], "primed channel, sample {i}");
+        assert_eq!(*r, live[i], "unprimed channel, sample {i}");
     }
 
     // The opening may arrive in pieces of whole frames.

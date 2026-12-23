@@ -17,10 +17,10 @@
 mod batch;
 pub mod client;
 mod config;
+mod connection;
 mod error;
 pub mod metrics;
 mod params;
-mod stall;
 mod stream;
 
 use std::future::Future;
@@ -39,6 +39,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
+
+use connection::Connection;
 
 pub use config::{streams_per_thread, ServerConfig};
 pub use error::ApiError;
@@ -253,7 +255,7 @@ pub async fn serve(
         let service = TowerToHyperService::new(app.clone());
         let connection = http
             .serve_connection(
-                TokioIo::new(stall::StallGuard::new(stream, state.config.idle_timeout)),
+                TokioIo::new(Connection::new(stream, state.config.idle_timeout)),
                 service,
             )
             .with_upgrades();

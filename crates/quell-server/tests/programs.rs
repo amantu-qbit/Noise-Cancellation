@@ -205,11 +205,16 @@ fn the_load_tester_drives_a_server_that_then_stops_cleanly() {
     assert!((3.9..=4.1).contains(&audio), "{audio} s of audio came back");
     assert!(report["round_trip_ms"]["p50"].as_f64().unwrap() > 0.0);
     let cost = &report["server"];
-    assert!(cost["idle_bytes"].is_u64(), "{cost}");
-    assert!(
-        (3.9..=4.1).contains(&cost["audio_seconds"].as_f64().unwrap()),
-        "{cost}"
-    );
+    if cfg!(target_os = "linux") {
+        assert!(cost["idle_bytes"].is_u64(), "{cost}");
+        assert!(
+            (3.9..=4.1).contains(&cost["audio_seconds"].as_f64().unwrap()),
+            "{cost}"
+        );
+    } else {
+        // The server knows what it uses from /proc.
+        assert!(cost.is_null(), "{cost}");
+    }
 
     let table = run(
         LOADTEST,
@@ -276,10 +281,14 @@ fn a_reader_that_goes_away_ends_the_programs_quietly() {
             output.status,
             text(&output.stderr)
         );
-        assert!(
-            output.stderr.is_empty(),
-            "{program} {args:?} said: {}",
-            text(&output.stderr)
-        );
+        // Elsewhere the load tester has something to say about costs that it
+        // cannot show.
+        if cfg!(target_os = "linux") {
+            assert!(
+                output.stderr.is_empty(),
+                "{program} {args:?} said: {}",
+                text(&output.stderr)
+            );
+        }
     }
 }

@@ -616,8 +616,10 @@ mod tests {
             let (_, want) = wav::read_file(format!("{DATA}/{name}_expected.wav")).unwrap();
             let want_voice: Vec<f32> = std::fs::read(format!("{DATA}/{name}_expected.voice"))
                 .unwrap()
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
                 .collect();
             for kernel in kernels() {
                 let plan = Plan::get(spec.sample_rate).unwrap();
