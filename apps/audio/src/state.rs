@@ -316,6 +316,7 @@ pub struct File {
     pub state: FileState,
     /// From 0 to 1.
     pub progress: f32,
+    /// Why it has failed. Of a file that is done, what is missing or silent.
     pub error: Option<String>,
     /// By how many dB the noise was lowered.
     pub removed_db: Option<f32>,

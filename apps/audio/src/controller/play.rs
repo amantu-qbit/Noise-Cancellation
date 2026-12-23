@@ -1,12 +1,11 @@
 //! The trial, and playing what was recorded.
 
 use super::{default, Controller};
-use crate::files::Pair;
+use crate::files::{Pair, Sides};
 use crate::player::{Player, Tape};
 use crate::slot::{Moving, Slot};
 use crate::state::{Code, Event, Playback, Playing, Problem, Side, TrialState};
 use crate::trial::Recording;
-use std::path::PathBuf;
 
 /// Something that the person wants to hear.
 pub struct Request {
@@ -18,11 +17,7 @@ pub struct Request {
 
 enum What {
     Trial,
-    File {
-        id: u32,
-        before: PathBuf,
-        after: PathBuf,
-    },
+    File { id: u32, sides: Sides },
 }
 
 impl Controller {
@@ -86,11 +81,11 @@ impl Controller {
     }
 
     pub fn file_play(&mut self, id: u32, side: Side, position: f32) {
-        if let Some([before, after]) = self.files.sides(id) {
+        if let Some(sides) = self.files.sides(id) {
             self.trial_stop();
             self.complaint = None;
             self.state.playing = Some(Playing { id, side });
-            self.play(What::File { id, before, after }, position);
+            self.play(What::File { id, sides }, position);
         }
     }
 
@@ -269,13 +264,12 @@ impl Controller {
         let position = play.position;
         let take = self.take.as_ref().map(|take| take.from(position));
         let sides = match &play.what {
-            What::File { before, after, .. } => Some((before.clone(), after.clone())),
+            What::File { sides, .. } => Some(sides.clone()),
             What::Trial => None,
         };
         Some(move || -> Result<Box<dyn Tape>, Problem> {
-            if let Some((before, after)) = sides {
-                let pair = Pair::open(&before, &after, position);
-                return match pair {
+            if let Some(sides) = sides {
+                return match Pair::open(&sides, position) {
                     Ok(pair) => Ok(Box::new(pair)),
                     Err(failure) => Err(Problem::new(Code::Other, failure.message())),
                 };

@@ -983,6 +983,36 @@ fn files_are_cleaned_one_after_another() {
 }
 
 #[test]
+fn a_damaged_file_is_done_and_tells_what_is_missing() {
+    let bench = Bench::new();
+    let whole = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sounds/tones.flac");
+    let mut bytes = std::fs::read(whole).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 100].fill(0);
+    std::fs::create_dir_all(&bench.folder).unwrap();
+    let damaged = bench.folder.join("damaged.flac");
+    std::fs::write(&damaged, bytes).unwrap();
+    bench.files_add(vec![whole.into(), damaged]);
+    let state = bench.until("both are done", |state| {
+        let done = |file: &File| file.state == FileState::Done;
+        state.files.len() == 2 && state.files.iter().all(done)
+    });
+    let [whole, damaged] = &state.files[..] else {
+        panic!()
+    };
+    assert_eq!(whole.error, None);
+    let error = damaged.error.as_deref();
+    let sentence = "Some parts of this file were damaged and are silent.";
+    assert_eq!(error, Some(sentence));
+    assert_eq!((whole.duration, damaged.duration), (Some(1.0), Some(1.0)));
+    // Apart from that it is like any other.
+    bench.file_play(2, Side::After, 0.9);
+    bench.until("it plays", |state| state.playing.is_some());
+    let state = bench.until("it is over", |state| state.playing.is_none());
+    assert_eq!(state.live.error, None);
+}
+
+#[test]
 fn work_on_files_stops_with_the_file_and_with_the_app() {
     let mut bench = Bench::new();
     let files = vec![bench.file("a.wav", 300.0), bench.file("b.wav", 300.0)];

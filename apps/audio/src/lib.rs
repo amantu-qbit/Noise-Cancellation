@@ -43,6 +43,7 @@
 //! - An error may be there whatever `live.status` is: a trial or a file that could not be played,
 //!   or nothing to listen with. The next action takes it away. While `live.on` is true, the status
 //!   is about the call alone.
+//! - A file that is done may have an error as well, which tells what of it is missing or silent.
 //! - Windows: the microphone is a virtual cable of somebody else. Show where to get it instead of
 //!   calling [`Engine::microphone_install`], and call [`Engine::microphone_check`] afterwards.
 //! - macOS: `NSMicrophoneUsageDescription` in `Info.plist`, without which the system ends the app,

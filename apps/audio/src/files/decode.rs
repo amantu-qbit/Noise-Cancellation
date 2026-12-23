@@ -1,120 +1,121 @@
-//! Reads the sound in files of all kinds.
+//! Reads the sound in files of all kinds. What is damaged becomes silence, so that everything
+//! behind it stays in its place.
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
-use symphonia::core::codecs::audio::AudioDecoder;
-use symphonia::core::errors::{Error, Result as Outcome};
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, Track, TrackType};
-use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::units::{TimeBase, Timestamp};
+use super::convert::{is_possible, Converter};
+use super::formats::{check, Failure};
+use super::packets::{Event, Packets, PATIENCE};
+use super::part::{Part, Sound};
+use super::source::View;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
-/// The longest gap that a damaged piece of a file leaves, in seconds.
-const GAP: f64 = 1.0;
-/// More frames than a packet of any format has. Decoders set memory aside for as many as a file
-/// claims, and one that is damaged may claim anything.
-const PACKET: u64 = 1 << 20;
-/// Seconds that a decoder is given before the place that is wanted. Some need a moment until all
-/// is right, and some files know their places only roughly.
-const APPROACH: f64 = 0.2;
+/// Frames of silence that are handed out at a time.
+const PORTION: u64 = 1 << 14;
 
 /// A file that sound is read from, piece by piece.
 pub struct Decoder {
-    reader: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track: u32,
+    path: PathBuf,
+    packets: Packets,
+    /// The recording that is read, of which there are several if files were joined.
+    part: Part,
+    /// The form of the sound that is handed out, which is that of the first part.
     rate: u32,
     channels: usize,
     length: Option<u64>,
-    fine: bool,
-    base: Base,
-    /// The latest piece, interleaved.
-    piece: Vec<f32>,
-    /// Whether the latest piece has not been handed out yet.
-    waiting: bool,
+    /// What brings the present part into that form, if it has another.
+    fit: Option<Fit>,
+    /// What waits to be handed out.
+    pieces: VecDeque<Piece>,
+    /// Frames that were put there, and those that have been taken.
+    made: u64,
+    taken: u64,
     /// Frames before this one are left out.
     from: u64,
-    read: Arc<AtomicU64>,
-    size: u64,
+    /// Where to find some of the packets again.
+    marks: Vec<Mark>,
+    /// The packet to begin with, if it is still to come.
+    awaited: Option<Mark>,
+    /// Packets in a row that could not be decoded.
+    bad: usize,
+    /// Whether something is silent because of a damage, or missing, or more was to come.
+    silent: bool,
+    missing: bool,
+    short: bool,
+    ended: bool,
 }
 
-/// Why a file cannot be read.
-#[derive(Debug)]
-pub enum Failure {
-    /// It is not there, or the system does not let us have it.
-    Closed(io::Error),
-    /// It holds nothing that sounds.
-    Unknown,
+/// The way through a file that has been read to its end.
+#[derive(Clone, Debug, Default)]
+pub struct Map {
+    /// What the readers have seen of it.
+    views: Vec<View>,
+    /// Where to find some of the packets again, about one for every second.
+    marks: Vec<Mark>,
 }
 
-impl Failure {
-    /// What to tell the person.
-    pub fn message(&self) -> &'static str {
-        match self {
-            Failure::Unknown => "This is not an audio file Quell can read.",
-            Failure::Closed(error) => match error.kind() {
-                io::ErrorKind::NotFound => "The file is not there any more.",
-                io::ErrorKind::PermissionDenied => "Quell is not allowed to read this file.",
-                _ => "The file could not be read.",
-            },
-        }
-    }
+/// A packet, and the first frame that it has given.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    /// The number of the file, if several were joined, that of the recording in it, and the stamp
+    /// of the packet in there.
+    place: (usize, usize, i64),
+    frame: u64,
+    /// Seconds of small gaps before it that nothing was put into.
+    behind: f64,
+}
+
+enum Piece {
+    /// Interleaved samples.
+    Sound(Vec<f32>),
+    /// So many silent frames.
+    Silence(u64),
+}
+
+/// Brings sound into another form: rate and channels.
+struct Fit {
+    form: (u32, usize),
+    into: (u32, usize),
+    converter: Option<Converter>,
+    /// Frames that were there before, and those that have been put in since.
+    begin: u64,
+    count: u64,
 }
 
 impl Decoder {
     pub fn open(path: &Path) -> Result<Self, Failure> {
-        let about = path.metadata().map_err(Failure::Closed)?;
-        // Windows would not let us open a folder, others would.
-        if !about.is_file() {
-            return Err(Failure::Unknown);
+        let mut packets = Packets::open(path)?;
+        let mut part = Part::new(packets.enter()?);
+        if let Some(failure) = part.failure.take() {
+            return Err(failure);
         }
-        let file = File::open(path).map_err(Failure::Closed)?;
-        let (size, read) = (about.len(), Arc::new(AtomicU64::new(0)));
-        let source = Source {
-            file,
-            size,
-            read: read.clone(),
-        };
-        let stream = MediaSourceStream::new(Box::new(source), Default::default());
-        let mut hint = Hint::new();
-        if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-            hint.with_extension(extension);
-        }
-        let probe = symphonia::default::get_probe();
-        let reader = careful(|| probe.probe(&hint, stream, Default::default(), Default::default()));
-        let reader = reader.map_err(|_| Failure::Unknown)?;
-        let track = reader
-            .default_track(TrackType::Audio)
-            .ok_or(Failure::Unknown)?;
-        let decoder = decoder(track)?;
-        let base = Base::new(track);
         let mut decoder = Self {
-            track: track.id,
+            path: path.into(),
+            packets,
+            part,
             rate: 0,
             channels: 0,
-            length: track.num_frames,
-            fine: fine(decoder.as_ref()),
-            base,
-            decoder,
-            reader,
-            piece: Vec::new(),
-            waiting: false,
+            length: None,
+            fit: None,
+            pieces: VecDeque::new(),
+            made: 0,
+            taken: 0,
             from: 0,
-            read,
-            size,
+            marks: Vec::new(),
+            awaited: None,
+            bad: 0,
+            silent: false,
+            missing: false,
+            short: false,
+            ended: false,
         };
         // What a file says about itself may be wrong or missing. What comes out of it is not.
-        if !decoder.decode().map_err(Failure::Closed)? || decoder.rate == 0 {
-            return Err(Failure::Unknown);
+        while decoder.rate == 0 {
+            if !decoder.advance()? {
+                return Err(Failure::Unknown);
+            }
         }
-        decoder.waiting = true;
-        let duration = decoder.base.duration;
-        let length = duration.map(|seconds| (seconds * decoder.rate as f64).round() as u64);
-        decoder.length = decoder.length.or(length).filter(|&length| length > 0);
+        let length = decoder.part.length();
+        decoder.length = length.map(|length| (length * decoder.rate as f64).round() as u64);
         Ok(decoder)
     }
 
@@ -134,197 +135,283 @@ impl Decoder {
 
     /// Whether 16 bits are not enough for its samples.
     pub fn fine(&self) -> bool {
-        self.fine
+        self.part.is_fine()
     }
 
     /// How much of the file has been read, from 0 to 1.
     pub fn progress(&self) -> f64 {
-        (self.read.load(Relaxed) as f64 / self.size.max(1) as f64).min(1.0)
+        self.packets.progress()
     }
 
-    /// Go to the frame `frame`.
-    pub fn seek(&mut self, frame: u64) -> io::Result<()> {
-        let ts = self
-            .base
-            .stamp((frame as f64 / self.rate as f64 - APPROACH).max(0.0));
-        let to = SeekTo::Timestamp {
-            ts,
-            track_id: self.track,
+    /// The way through the file, as far as it has been read.
+    pub fn map(&self) -> Map {
+        Map {
+            views: self.packets.views().to_vec(),
+            marks: self.marks.clone(),
+        }
+    }
+
+    /// What the person has to know about a file that has been read to its end.
+    pub fn harm(&self) -> Option<&'static str> {
+        // What is missing may be too short to show in the time of the packets.
+        let is_told = self.silent || self.missing || self.short;
+        let is_hurt = !is_told && self.packets.views().iter().any(|view| view.is_hurt);
+        match (self.silent, self.missing || is_hurt, self.short) {
+            (true, false, false) => Some("Some parts of this file were damaged and are silent."),
+            (true, ..) => Some("Some parts of this file were damaged and are silent or missing."),
+            (_, true, _) => Some("Some parts of this file were damaged and are missing."),
+            (_, _, true) => Some("This file is shorter than it says. Its end may be missing."),
+            _ => None,
+        }
+    }
+
+    /// Go to the frame `frame`. The map is from when the whole file was read. A file that counts
+    /// its frames itself needs none, as those do that Quell has written.
+    pub fn seek(&mut self, frame: u64, map: Option<&Map>) -> Result<(), Failure> {
+        let about = if let Some(map) = map {
+            // Decoders need a moment until all is right. They get one second at least.
+            let behind = map.marks.partition_point(|mark| mark.frame <= frame);
+            let Some(enter) = behind.checked_sub(2) else {
+                *self = Self::open(&self.path)?;
+                self.from = frame;
+                return Ok(());
+            };
+            let (file, part, stamp) = map.marks[enter].place;
+            self.packets = Packets::within(&self.path, &map.views[..=file])?;
+            self.awaited = Some(map.marks[enter + 1]);
+            self.packets.seek(part, stamp)?
+        } else {
+            self.packets = Packets::open(&self.path)?;
+            let about = self.packets.seek(0, frame as i64)?;
+            let first = match self.packets.ahead() {
+                Some(Event::Packet(packet)) => packet.pts.get() as u64,
+                _ => 0,
+            };
+            (self.made, self.taken) = (first, first);
+            about
         };
-        careful(|| self.reader.seek(SeekMode::Accurate, to)).map_err(io::Error::other)?;
-        self.decoder.reset();
-        (self.waiting, self.from) = (false, frame);
+        self.part = Part::within(about);
+        self.fit = None;
+        self.pieces.clear();
+        (self.from, self.ended) = (frame, false);
         Ok(())
     }
 
     /// Append the next piece, interleaved, to `samples`. Returns false at the end of the file.
-    pub fn read(&mut self, samples: &mut Vec<f32>) -> io::Result<bool> {
-        let there = std::mem::take(&mut self.waiting) || self.decode()?;
-        if there {
-            samples.extend_from_slice(&self.piece);
-        }
-        Ok(there)
-    }
-
-    /// Decode the next piece. Returns false at the end of the file.
-    fn decode(&mut self) -> io::Result<bool> {
+    pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<bool, Failure> {
         loop {
-            let packet = match careful(|| self.reader.next_packet()) {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(false),
-                // A file that ends too early is good up to there.
-                Err(Error::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Ok(false)
+            let Some(piece) = self.pieces.pop_front() else {
+                if !self.advance()? {
+                    return Ok(false);
                 }
-                Err(Error::IoError(error)) => return Err(error),
-                // Whatever follows is something else than what the file has begun with.
-                Err(_) => return Ok(false),
+                continue;
             };
-            if packet.track_id != self.track {
-                continue;
+            let count = match &piece {
+                Piece::Sound(sound) => (sound.len() / self.channels) as u64,
+                Piece::Silence(count) => (*count).min(PORTION),
+            };
+            let early = self.from.saturating_sub(self.taken).min(count);
+            self.taken += count;
+            if let Piece::Silence(all) = piece {
+                if all > count {
+                    self.pieces.push_front(Piece::Silence(all - count));
+                }
             }
-            // What an encoder has put in front is not counted.
-            let place = packet.pts.get() + packet.trim_start.get() as i64;
-            match careful(|| self.decoder.decode(&packet)) {
-                Ok(sound) => {
-                    let (rate, channels) = (sound.spec().rate(), sound.spec().channels().count());
-                    if self.rate == 0 {
-                        (self.rate, self.channels) = (rate, channels);
-                    } else if (rate, channels) != (self.rate, self.channels) {
-                        return Ok(false);
+            if early < count {
+                match piece {
+                    Piece::Sound(sound) => {
+                        samples.extend_from_slice(&sound[early as usize * self.channels..]);
                     }
-                    sound.copy_to_vec_interleaved(&mut self.piece);
+                    Piece::Silence(_) => {
+                        let count = (count - early) as usize * self.channels;
+                        samples.resize(samples.len() + count, 0.0);
+                    }
                 }
-                // A damaged piece is silent, so that everything after it stays in its place.
-                Err(Error::DecodeError(_) | Error::IoError(_)) => {
-                    let seconds = self.base.seconds(packet.dur.get() as i64).min(GAP);
-                    let frames = (seconds * self.rate as f64).round() as usize;
-                    self.piece.clear();
-                    self.piece.resize(frames * self.channels, 0.0);
-                }
-                Err(_) => return Ok(false),
-            }
-            if self.piece.is_empty() {
-                continue;
-            }
-            let origin = *self.base.origin.get_or_insert(place);
-            if self.from > 0 {
-                let start = self.base.seconds(place - origin) * self.rate as f64;
-                let early = (self.from as f64 - start).round();
-                if early < 0.0 {
-                    let late = (-early).min(GAP * self.rate as f64) as usize * self.channels;
-                    self.piece.splice(..0, std::iter::repeat_n(0.0, late));
-                }
-                let early = early.max(0.0) as usize * self.channels;
-                self.piece.drain(..early.min(self.piece.len()));
-            }
-            if !self.piece.is_empty() {
-                self.from = 0;
                 return Ok(true);
             }
         }
     }
-}
 
-fn decoder(track: &Track) -> Result<Box<dyn AudioDecoder>, Failure> {
-    let parameters = track
-        .codec_params
-        .as_ref()
-        .and_then(|parameters| parameters.audio());
-    let parameters = parameters
-        .filter(|parameters| parameters.max_frames_per_packet <= Some(PACKET))
-        .ok_or(Failure::Unknown)?;
-    let codecs = symphonia::default::get_codecs();
-    let decoder = careful(|| codecs.make_audio_decoder(parameters, &Default::default()));
-    decoder.map_err(|_| Failure::Unknown)
-}
+    /// Take in what comes next in the file. Returns false at its end.
+    fn advance(&mut self) -> Result<bool, Failure> {
+        if self.ended {
+            return Ok(false);
+        }
+        let (event, hurt) = self.packets.next().map_err(Failure::Closed)?;
+        if hurt {
+            self.part.hurt();
+        }
+        let last = self.part.last();
+        match event {
+            Event::Packet(packet) => {
+                // The reader may have passed over something without a word.
+                let is_late = self.part.is_late(&packet);
+                if is_late && self.packets.repair(last).map_err(Failure::Closed)? {
+                    return Ok(true);
+                }
+                let about = &self.part.about;
+                let place = (about.file, about.part, packet.pts.get());
+                if let Some(mark) = self.awaited.filter(|mark| mark.place == place) {
+                    (self.made, self.taken) = (mark.frame, mark.frame);
+                    (self.fit, self.awaited) = (None, None);
+                    self.part.begin(mark.behind);
+                }
+                let is_whole = self.part.is_begun();
+                match self.part.decode(packet, &self.packets) {
+                    Some(sound) => {
+                        self.bad = 0;
+                        self.put(sound, is_whole.then_some(place))?;
+                    }
+                    None => self.bad += 1,
+                }
+                if self.bad > PATIENCE {
+                    self.end();
+                    self.ended = true;
+                }
+            }
+            Event::Part(about) => {
+                self.end();
+                self.part = Part::new(about);
+            }
+            Event::End => {
+                let is_short = self.part.rest().short;
+                if is_short && self.packets.repair(last).map_err(Failure::Closed)? {
+                    return Ok(true);
+                }
+                self.end();
+                self.ended = true;
+            }
+        }
+        if self.awaited.is_some() {
+            self.pieces.clear();
+        }
+        Ok(true)
+    }
 
-/// Let somebody else's code work on a file. One that is damaged may make it panic, which shall not
-/// be worse than any other error: there are more files to be cleaned.
-fn careful<T>(work: impl FnOnce() -> Outcome<T>) -> Outcome<T> {
-    let panicked = |_| Err(Error::DecodeError("the decoder has panicked"));
-    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(panicked)
-}
+    /// Put the latest sound of the part to the others. `place` is that of its packet, if that can
+    /// be found again.
+    fn put(&mut self, sound: Sound, place: Option<(usize, usize, i64)>) -> Result<(), Failure> {
+        let form = (sound.rate, sound.channels);
+        if self.rate == 0 {
+            check(sound.rate, sound.channels)?;
+            (self.rate, self.channels) = form;
+        }
+        (self.silent, self.missing) = (self.silent | sound.damaged, self.missing | sound.missing);
+        if sound.silence > 0.0 {
+            self.pause(sound.silence);
+        }
+        let samples = std::mem::take(&mut self.part.samples);
+        let count = (samples.len() / sound.channels) as u64;
+        if count == 0 {
+            return Ok(());
+        }
+        if self.fit.as_ref().is_some_and(|fit| fit.form != form) {
+            self.finish();
+        }
+        if form != (self.rate, self.channels) && self.fit.is_none() {
+            if check(sound.rate, sound.channels).is_err()
+                || !is_possible(sound.rate, self.rate, self.channels)
+            {
+                self.pause(count as f64 / sound.rate as f64);
+                self.silent = true;
+                return Ok(());
+            }
+            self.fit = Some(Fit::new(form, (self.rate, self.channels), self.made));
+        }
+        let frame = self.fit.as_ref().map_or(self.made, Fit::next);
+        let last = self.marks.last().map_or(0, |mark| mark.frame);
+        if let Some(place) = place.filter(|_| frame >= last + self.rate as u64) {
+            let behind = self.part.behind;
+            self.marks.push(Mark {
+                place,
+                frame,
+                behind,
+            });
+        }
+        let samples = match &mut self.fit {
+            Some(fit) => fit.put(&samples),
+            None => samples,
+        };
+        self.push(samples);
+        Ok(())
+    }
 
-/// Whether samples have more than 16 bits. Those that were squeezed have fewer that matter.
-fn fine(decoder: &dyn AudioDecoder) -> bool {
-    let parameters = decoder.codec_params();
-    match decoder.codec_info().short_name {
-        "flac" => parameters.bits_per_sample > Some(16),
-        // The sixth byte of the settings that come with it.
-        "alac" => parameters.extra_data.as_ref().and_then(|data| data.get(5)) > Some(&16),
-        name => {
-            name.starts_with("pcm") && ["24", "32", "64"].iter().any(|bits| name.contains(bits))
+    fn push(&mut self, samples: Vec<f32>) {
+        self.made += (samples.len() / self.channels) as u64;
+        self.pieces.push_back(Piece::Sound(samples));
+    }
+
+    /// Put in so many seconds of silence.
+    fn pause(&mut self, seconds: f64) {
+        self.finish();
+        let frames = (seconds * self.rate as f64).round() as u64;
+        self.made += frames;
+        self.pieces.push_back(Piece::Silence(frames));
+    }
+
+    /// Put in what is still held back.
+    fn finish(&mut self) {
+        if let Some(mut fit) = self.fit.take() {
+            self.push(fit.finish());
         }
     }
+
+    /// The part is over.
+    fn end(&mut self) {
+        let rest = self.part.rest();
+        if rest.silence > 0.0 {
+            self.pause(rest.silence);
+            self.silent = true;
+        }
+        self.finish();
+        // Half a packet may be left where a file was cut off, which is told already.
+        let is_rest = self.short && self.part.last().is_none();
+        self.missing |= rest.missing && !is_rest;
+        self.short |= rest.short;
+    }
 }
 
-/// How a track counts time.
-struct Base {
-    unit: Option<TimeBase>,
-    /// Where the sound begins.
-    origin: Option<i64>,
-    /// Length in seconds.
-    duration: Option<f64>,
-}
+impl Fit {
+    fn new(from: (u32, usize), to: (u32, usize), begin: u64) -> Self {
+        Self {
+            form: from,
+            into: to,
+            converter: (from.0 != to.0).then(|| Converter::new(from.0, to.0, to.1)),
+            begin,
+            count: 0,
+        }
+    }
 
-impl Base {
-    fn new(track: &Track) -> Self {
-        let mut base = Self {
-            unit: track.time_base,
-            origin: None,
-            duration: None,
+    /// The number of the frame that comes out for the next one that is put in.
+    fn next(&self) -> u64 {
+        let ratio = self.into.0 as f64 / self.form.0 as f64;
+        self.begin + (self.count as f64 * ratio).round() as u64
+    }
+
+    fn put(&mut self, samples: &[f32]) -> Vec<f32> {
+        let ((_, from), (_, to)) = (self.form, self.into);
+        self.count += (samples.len() / from) as u64;
+        // One channel for all, or the mean of those that have to share one.
+        let mut mixed = Vec::with_capacity(samples.len() / from * to);
+        for frame in samples.chunks_exact(from) {
+            mixed.extend((0..to).map(|channel| {
+                let same = frame.iter().skip(channel % from).step_by(to);
+                same.clone().sum::<f32>() / same.count() as f32
+            }));
+        }
+        let Some(converter) = &mut self.converter else {
+            return mixed;
         };
-        base.duration = track
-            .duration
-            .map(|duration| base.seconds(duration.get() as i64));
-        base
+        let mut converted = Vec::new();
+        converter.convert(&mixed, &mut converted, false);
+        converted
     }
 
-    fn unit(&self) -> f64 {
-        self.unit.map_or(0.0, |unit| {
-            unit.numer.get() as f64 / unit.denom.get() as f64
-        })
-    }
-
-    fn seconds(&self, stamps: i64) -> f64 {
-        stamps as f64 * self.unit()
-    }
-
-    fn stamp(&self, seconds: f64) -> Timestamp {
-        Timestamp::new(self.origin.unwrap_or(0) + (seconds / self.unit()) as i64)
-    }
-}
-
-/// A file that tells how far it has been read.
-struct Source {
-    file: File,
-    size: u64,
-    read: Arc<AtomicU64>,
-}
-
-impl Read for Source {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let count = self.file.read(bytes)?;
-        self.read.fetch_add(count as u64, Relaxed);
-        Ok(count)
-    }
-}
-
-impl Seek for Source {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let place = self.file.seek(to)?;
-        self.read.store(place, Relaxed);
-        Ok(place)
-    }
-}
-
-impl MediaSource for Source {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        Some(self.size)
+    fn finish(&mut self) -> Vec<f32> {
+        let mut rest = Vec::new();
+        if let Some(converter) = &mut self.converter {
+            converter.convert(&[], &mut rest, true);
+        }
+        rest
     }
 }

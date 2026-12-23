@@ -1,11 +1,22 @@
 //! A file and its clean version, to be played side by side.
 
-use super::decode::{Decoder, Failure};
+use super::decode::{Decoder, Map};
+use super::formats::Failure;
 use crate::player::{Frame, Tape};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Frames that are read at a time.
 const PIECE: usize = 2048;
+
+/// Where the two are.
+#[derive(Clone)]
+pub struct Sides {
+    pub before: PathBuf,
+    pub after: PathBuf,
+    /// The way through the file, from when it was cleaned.
+    pub map: Arc<Map>,
+}
 
 pub struct Pair {
     /// The file and its clean version.
@@ -23,9 +34,9 @@ struct Reel {
 }
 
 impl Pair {
-    /// Open the file `before` and its clean version `after` at `position`, from 0 to 1.
-    pub fn open(before: &Path, after: &Path, position: f64) -> Result<Self, Failure> {
-        let open = |path| {
+    /// Open both at `position`, from 0 to 1.
+    pub fn open(sides: &Sides, position: f64) -> Result<Self, Failure> {
+        let open = |path: &Path| {
             let decoder = Decoder::open(path)?;
             Ok(Reel {
                 decoder,
@@ -33,7 +44,7 @@ impl Pair {
                 used: 0,
             })
         };
-        let mut reels = [open(before)?, open(after)?];
+        let mut reels = [open(&sides.before)?, open(&sides.after)?];
         let rate = reels[1].decoder.rate();
         // The clean version knows its length. A very long one does not, but then the other does.
         let length = reels[1]
@@ -43,9 +54,8 @@ impl Pair {
             .unwrap_or(1);
         let at = (position.clamp(0.0, 1.0) * length as f64) as u64;
         if at > 0 {
-            for reel in &mut reels {
-                reel.decoder.seek(at).map_err(Failure::Closed)?;
-            }
+            reels[0].decoder.seek(at, Some(&sides.map))?;
+            reels[1].decoder.seek(at, None)?;
         }
         Ok(Self {
             reels,
