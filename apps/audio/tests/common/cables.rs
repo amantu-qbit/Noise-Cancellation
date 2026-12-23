@@ -142,6 +142,56 @@ pub fn tour() {
     println!("ended within {:.0} ms", 1e3 * begun.elapsed().as_secs_f64());
 }
 
+/// Temporary: what comes of recording each output.
+pub fn probe() {
+    let host = cpal::default_host();
+    for device in host.devices().unwrap() {
+        let name = device.description().unwrap().name().to_string();
+        if !device.supports_output() || device.supports_input() {
+            println!("{name}: not only an output");
+            continue;
+        }
+        let (sender, answer) = std::sync::mpsc::channel();
+        let inside = name.clone();
+        thread::spawn(move || {
+            let device = find(&inside, |device| {
+                device.supports_output() && !device.supports_input()
+            });
+            let config = device.default_output_config().unwrap();
+            println!("{inside}: {config:?}");
+            let clock = Instant::now();
+            let level = Arc::new(Mutex::new((0usize, 0.0f32)));
+            let shared = level.clone();
+            let take = move |samples: &[f32], _: &_| {
+                let mut level = shared.lock().unwrap();
+                level.0 += samples.len();
+                level.1 = samples
+                    .iter()
+                    .fold(level.1, |most, sample| most.max(sample.abs()));
+            };
+            let stream = device.build_input_stream(config.config(), take, complain, None);
+            println!(
+                "{inside}: built after {:?}: {:?}",
+                clock.elapsed(),
+                stream.as_ref().err()
+            );
+            if let Ok(stream) = stream {
+                println!(
+                    "{inside}: play {:?} after {:?}",
+                    stream.play(),
+                    clock.elapsed()
+                );
+                let _player = Player::start(&inside, voice_in_noise());
+                thread::sleep(Duration::from_secs(4));
+                println!("{inside}: samples and loudest {:?}", level.lock().unwrap());
+            }
+            let _ = sender.send(());
+        });
+        let answer = answer.recv_timeout(Duration::from_secs(40));
+        println!("{name}: {answer:?}");
+    }
+}
+
 fn a_trial_is_recorded_and_played(app: &App) {
     app.engine.trial_record();
     let ready = |state: &State| state.trial.state == TrialState::Ready;
