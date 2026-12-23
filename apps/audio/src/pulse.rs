@@ -21,6 +21,9 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 
+/// The name under which the server knows us.
+pub const NAME: &CStr = c"Quell";
+
 /// The name of the output that the Quell microphone listens to.
 pub const SINK: &str = "quell_sink";
 
@@ -70,7 +73,7 @@ impl Connection {
         }))?;
         connection.version = reply.version.min(protocol::MAX_VERSION);
         let mut names = protocol::Props::new();
-        names.set(protocol::Prop::ApplicationName, c"Quell");
+        names.set(protocol::Prop::ApplicationName, NAME);
         names.set(protocol::Prop::ApplicationIconName, c"quell");
         names.set(
             protocol::Prop::ApplicationProcessId,
@@ -144,6 +147,12 @@ impl Line {
         let (server, _) = line.insert((Connection::open()?, now));
         ask(server)
     }
+}
+
+/// Whether the server is PipeWire, which does some things in another way than PulseAudio.
+pub fn is_pipewire(server: &protocol::ServerInfo) -> bool {
+    let name = server.server_name.as_deref().unwrap_or_default();
+    name.to_string_lossy().contains("PipeWire")
 }
 
 /// Where the server may listen, the likeliest place first. `variable` looks up a variable of the

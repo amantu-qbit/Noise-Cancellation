@@ -131,14 +131,9 @@ impl Sound for Server {
 /// The time between two blocks. PipeWire works in blocks of a power of two and would add another
 /// one to anything in between.
 fn period(server: &mut Connection) -> Duration {
-    let info = server.ask::<protocol::ServerInfo>(Command::GetServerInfo);
-    let name = info
-        .ok()
-        .and_then(|info| info.server_name)
-        .unwrap_or_default();
-    match name.to_string_lossy().contains("PipeWire") {
-        true => Duration::from_secs(512) / 48_000,
-        false => Duration::from_millis(10),
+    match server.ask(Command::GetServerInfo) {
+        Ok(info) if pulse::is_pipewire(&info) => Duration::from_secs(512) / 48_000,
+        _ => Duration::from_millis(10),
     }
 }
 

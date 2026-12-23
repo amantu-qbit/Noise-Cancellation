@@ -107,6 +107,19 @@ impl Server {
         ])
     }
 
+    /// Take away every output and microphone that is not ours, as when somebody pulls out the only
+    /// headphones.
+    fn unplug(&self) {
+        let modules = pactl(&["list", "short", "modules"]);
+        let devices = modules
+            .lines()
+            .filter(|line| line.contains("_name=") && !line.contains("quell_"));
+        // The microphones first: some servers take them away together with their outputs.
+        for device in devices.rev() {
+            pactl(&["unload-module", device.split('\t').next().unwrap()]);
+        }
+    }
+
     fn defaults(&self) -> [String; 2] {
         let info = pactl(&["info"]);
         ["Default Sink: ", "Default Source: "].map(|name| {
@@ -285,6 +298,8 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     assert_eq!(server.defaults(), defaults);
     the_server_is_started_anew(&mut server, &app);
     assert_eq!(server.defaults(), defaults);
+    what_the_computer_plays_is_not_heard_in_calls(&server);
+    let app = the_only_output_is_unplugged(&server, app);
     a_microphone_comes_and_goes(&server, &app);
     the_default_is_followed_but_never_to_ourselves(&server, &app);
     let app = the_choice_of_the_person_lasts(&mut server, app);
@@ -309,7 +324,7 @@ fn the_microphone_is_there(server: &Server, app: &App) {
     assert_eq!(ids(&state.devices.inputs), ["mic"]);
     assert_eq!(ids(&state.devices.outputs), ["speaker", "room"]);
     assert_eq!(state.devices.inputs[0].name, "MIC");
-    assert_eq!(server.ours(), 2, "what was left behind is replaced");
+    assert_eq!(server.ours(), 3, "what was left behind is replaced");
     // As a microphone, and not as what an output plays: many apps hide those.
     let sources = pactl(&["list", "sources"]);
     let ours = sources
@@ -370,7 +385,7 @@ fn the_server_is_started_anew(server: &mut Server, app: &App) {
     server.restart();
     let state = app.wait("it runs again", running);
     assert_eq!(state.microphone.state, MicrophoneState::Ready);
-    assert_eq!(server.ours(), 2);
+    assert_eq!(server.ours(), 3);
 }
 
 /// The numbers of whatever `pactl` lists as `kind` and has `line` in its description.
@@ -431,6 +446,59 @@ fn what_was_muted_once_is_heard_the_next_time(app: App) -> App {
     app
 }
 
+/// Something loud that never pauses.
+fn music() -> Vec<f32> {
+    white_noise(&mut Rng::new(6), RATE, 0.1)
+}
+
+fn the_speaker_plays() {
+    let speaker = Listener::start("speaker.monitor", Instant::now());
+    until("the speaker plays", || speaker.hears());
+}
+
+/// Somebody has picked the output that the microphone listens to by hand.
+fn what_the_computer_plays_is_not_heard_in_calls(server: &Server) {
+    let call = Listener::start("quell_microphone", Instant::now());
+    let _player = Player::start("quell_sink", music());
+    the_speaker_plays();
+    until("the call does not hear it", || !call.hears());
+    pactl(&["set-default-sink", "quell_sink"]);
+    until("what was the default before is it again", || {
+        server.defaults()[0] == "speaker"
+    });
+    the_speaker_plays();
+}
+
+/// Music plays meanwhile, and the app is started once without any output.
+fn the_only_output_is_unplugged(server: &Server, app: App) -> App {
+    let _player = Player::start("speaker", music());
+    the_speaker_plays();
+    let call = Listener::start("quell_microphone", Instant::now());
+    server.unplug();
+    app.wait("there is no output", |state| {
+        state.devices.outputs.is_empty()
+    });
+    until("the server has turned to one of ours", || {
+        server.defaults()[0].starts_with("quell_")
+    });
+    thread::sleep(Duration::from_secs(1));
+    let level = rms(&call.heard().samples);
+    assert!(level < 1e-3, "the call hears the music: {level}");
+    drop(call);
+    drop(app);
+
+    let app = App::new();
+    app.engine.set_live(true);
+    let state = app.wait("there is no microphone either", |state| {
+        failed(state) == Some(Code::NoMicrophone)
+    });
+    assert_eq!(state.microphone.state, MicrophoneState::Ready);
+    server.furnish();
+    app.wait("all is there again", running);
+    the_speaker_plays();
+    app
+}
+
 fn a_microphone_comes_and_goes(server: &Server, app: &App) {
     server.sink("booth");
     let module = server.source("usb", "booth");
@@ -450,6 +518,8 @@ fn a_microphone_comes_and_goes(server: &Server, app: &App) {
 }
 
 fn the_default_is_followed_but_never_to_ourselves(server: &Server, app: &App) {
+    // As long as nobody chooses, the server may take either of the two.
+    pactl(&["set-default-source", "mic"]);
     app.engine.choose_input(None);
     app.wait("the default is used", |state| {
         running(state) && default(state) == Some("mic")

@@ -1,22 +1,36 @@
 //! On Linux the sound server makes the microphone from its modules: an output that only Quell
 //! plays to, and a microphone that delivers what is played there. All are gone when Quell ends.
 //!
+//! When the computer has no other output, as when the only headphones are unplugged, the server
+//! plays everything to one of ours. All of it would be heard in the call from the one that the
+//! microphone listens to, so there is a second one, which nobody hears and the server prefers.
+//!
 //! What is the default is the server's business. It remembers what the person has chosen, also
 //! while that is not there, and lets the Quell microphone be the default again only if it was.
 
 use super::VirtualMicrophone;
-use crate::pulse::{self, text, Connection, Line, SINK};
+use crate::clock;
+use crate::pulse::{self, text, Connection, Line, NAME, SINK};
+use crate::scout::settle;
 use crate::sound::{Begin, Lost, Sound, Stream, Supply};
-use crate::state::{Code, Devices, Microphone, MicrophoneState, Problem};
-use pulseaudio::protocol::{self, Command};
+use crate::state::{Code, Device, Devices, Microphone, MicrophoneState, Problem};
+use pulseaudio::protocol::{self, Command, ProtocolError, PulseError};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+/// The name of the output that nobody hears.
+const NOWHERE: &str = "quell_nowhere";
 /// The name of the microphone.
 const SOURCE: &str = "quell_microphone";
 
+/// Seconds that the server gets to turn to a new output by itself. What it is told is the choice of
+/// the person from then on.
+const PATIENCE: f64 = 1.0;
+
 /// The modules in the order in which they are made, with the argument that tells them from others.
-const MODULES: [(&str, &str); 2] = [
+/// They go in the opposite order, so that the output that nobody hears is there the longest.
+const MODULES: [(&str, &str); 3] = [
+    ("module-null-sink", "sink_name=quell_nowhere "),
     ("module-null-sink", "sink_name=quell_sink "),
     ("module-remap-source", "source_name=quell_microphone "),
 ];
@@ -37,6 +51,24 @@ struct Wish {
     known: bool,
     /// Whether nothing is muted that lies between Quell and the microphone.
     open: bool,
+    /// The output that is the default, or was it before one of ours.
+    usual: Option<String>,
+    /// Since when one of ours has been it although there is another.
+    taken: Option<f64>,
+}
+
+impl Wish {
+    /// The output that should be the default instead of ours, if there are any `outputs` and none
+    /// of them has become it.
+    fn successor(&mut self, outputs: &[Device], now: f64) -> Option<String> {
+        let mut outputs = outputs.to_vec();
+        let taken = !outputs.is_empty() && outputs.iter().all(|device| !device.default);
+        self.taken = self.taken.or(Some(now)).filter(|_| taken);
+        let late = self.taken.is_some_and(|since| now - since >= PATIENCE);
+        settle(&mut outputs, &mut self.usual);
+        let usual = outputs.into_iter().find(|device| device.default && late);
+        usual.map(|device| device.id)
+    }
 }
 
 impl Modules {
@@ -67,12 +99,18 @@ impl VirtualMicrophone for Modules {
     fn check(&self, devices: &mut Devices) -> Microphone {
         let count = devices.inputs.len() + devices.outputs.len();
         devices.inputs.retain(|device| device.id != SOURCE);
-        devices.outputs.retain(|device| device.id != SINK);
+        devices
+            .outputs
+            .retain(|device| device.id != NOWHERE && device.id != SINK);
         let complete = count - devices.inputs.len() - devices.outputs.len() == MODULES.len();
         let mut wish = self.lock();
         if !(wish.known && complete) {
             wish.known = wish.wanted && self.line.ask(make).is_ok();
             wish.open = false;
+        }
+        let other = wish.successor(&devices.outputs, clock::now());
+        if let Some(other) = other.filter(|_| wish.known) {
+            let _ = self.line.ask(|server| give_way(server, &other));
         }
         let state = if wish.known {
             MicrophoneState::Ready
@@ -88,8 +126,9 @@ impl VirtualMicrophone for Modules {
     fn is_used(&self) -> bool {
         let mut wish = self.lock();
         if wish.known {
-            // What cannot be done yet is done at the next look.
+            // What cannot be done now is done at the next look.
             wish.open = wish.open || self.line.ask(unmute).is_ok_and(|done| done);
+            let _ = self.line.ask(send_others_away);
         }
         drop(wish);
         self.sound.is_recorded(SOURCE)
@@ -121,24 +160,27 @@ fn refused() -> Problem {
 
 /// What the modules are told.
 ///
-/// Both devices are the last that a server would make the default. PulseAudio ranks them by the
-/// class, where modems come last, and if it is set up to switch to whatever is new, it does not do
+/// All of our devices are the last that a server would make the default, and of our outputs the one
+/// that the microphone listens to is. PulseAudio ranks them by the class, where modems come last,
+/// and prefers what was there first; if it is set up to switch to whatever is new, it does not do
 /// so for what is on an internal bus. WirePlumber ranks them by the priority, and counts -1 if
 /// there is none.
 ///
 /// Outputs that say they are virtual are not shown by all desktops. `norewinds` makes PulseAudio
 /// ask for sound in short blocks from the beginning; PipeWire always does.
-fn arguments() -> [CString; 2] {
-    let properties = |name, priority| {
+fn arguments() -> [CString; 3] {
+    let properties = |name, icon, priority| {
         format!(
-            "\"device.description='{name}' node.nick='{name}' device.icon_name=audio-input-microphone \
+            "\"device.description='{name}' node.nick='{name}' device.icon_name={icon} \
              device.class=modem device.bus=isa device.string=quell node.virtual=true \
              priority.session={priority} priority.driver={priority}\""
         )
     };
-    let sink = properties("Quell (internal)", -3);
-    let source = properties("Quell Microphone", -2);
+    let nowhere = properties("No output (Quell)", "audio-volume-muted", -3);
+    let sink = properties("Quell (internal)", "audio-input-microphone", -4);
+    let source = properties("Quell Microphone", "audio-input-microphone", -2);
     [
+        format!("sink_name=quell_nowhere rate=48000 sink_properties={nowhere}"),
         format!(
             "sink_name=quell_sink format=float32le rate=48000 channels=1 channel_map=mono \
              norewinds=1 sink_properties={sink}"
@@ -225,6 +267,60 @@ fn sink(server: &mut Connection) -> pulse::Result<protocol::SinkInfo> {
     }))
 }
 
+/// Send whatever others play to the output that the microphone listens to away to the default.
+/// Somebody has picked ours for it by hand, perhaps long ago: the server remembers that until the
+/// stream goes back to the default.
+fn send_others_away(server: &mut Connection) -> pulse::Result<()> {
+    let info: protocol::ServerInfo = server.ask(Command::GetServerInfo)?;
+    let is_pipewire = pulse::is_pipewire(&info);
+    let default = info.default_sink_name.unwrap_or_else(|| text(NOWHERE));
+    if default == text(SINK) {
+        // Most of them follow the default by themselves.
+        return server.tell(Command::SetDefaultSink(text(NOWHERE)));
+    }
+    let streams: protocol::SinkInputInfoList = server.ask(Command::GetSinkInputInfoList)?;
+    let others: Vec<_> = streams.iter().filter(|stream| !is_own(stream)).collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    let sink = sink(server)?.index;
+    for stream in others {
+        if stream.sink_index != sink {
+            continue;
+        }
+        let away = Command::MoveSinkInput(protocol::MoveStreamParams {
+            index: Some(stream.index),
+            device_index: None,
+            device_name: Some(default.clone()),
+        });
+        let moved = server.tell(away);
+        // An output that plays to all others has a stream for each of them, which cannot be moved.
+        // PipeWire takes ours in without being told to, and goes on without it if that stream is
+        // ended. PulseAudio does neither: the whole output would go.
+        if let Err(ProtocolError::ServerError(PulseError::Invalid)) = moved {
+            if is_pipewire && stream.owner_module_index.is_some() {
+                let _ = server.tell(Command::KillSinkInput(stream.index));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_own(stream: &protocol::SinkInputInfo) -> bool {
+    let app = stream.props.get(protocol::Prop::ApplicationName);
+    app.is_some_and(|app| app.strip_suffix(b"\0").unwrap_or(app) == NAME.to_bytes())
+}
+
+/// Let `other` be the default if the output that nobody hears is. The server does so by itself,
+/// except if somebody has picked ours by hand, or if it knows nothing to rank the other one by.
+fn give_way(server: &mut Connection, other: &str) -> pulse::Result<()> {
+    let info: protocol::ServerInfo = server.ask(Command::GetServerInfo)?;
+    if info.default_sink_name == Some(text(NOWHERE)) {
+        server.tell(Command::SetDefaultSink(text(other)))?;
+    }
+    Ok(())
+}
+
 /// Remove everything that Quell has ever made. Numbers of modules are not remembered: after a
 /// restart of the server the same ones may belong to somebody else.
 fn clear(server: &mut Connection) -> pulse::Result<()> {
@@ -257,7 +353,8 @@ fn ours(server: &mut Connection) -> pulse::Result<Vec<protocol::ModuleInfo>> {
 mod tests {
     use super::*;
     use crate::pulse::pretend;
-    use protocol::{ModuleInfo, SinkInfo, SourceOutputInfo};
+    use crate::state::Kind;
+    use protocol::{ModuleInfo, SinkInfo, SinkInputInfo, SourceOutputInfo};
     use std::sync::mpsc::channel;
 
     /// The number of the output that the microphone listens to, and of what can be recorded there.
@@ -265,10 +362,28 @@ mod tests {
     const MONITOR: u32 = 8;
 
     /// A server that exists only here.
-    #[derive(Default)]
     struct Fake {
+        name: &'static str,
+        /// The output that is the default.
+        default: &'static str,
         modules: Vec<ModuleInfo>,
+        streams: Vec<SinkInputInfo>,
         recordings: Vec<SourceOutputInfo>,
+        /// The stream that cannot be moved.
+        fixed: Option<u32>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                name: "pulseaudio",
+                default: "headset",
+                modules: Vec::new(),
+                streams: Vec::new(),
+                recordings: Vec::new(),
+                fixed: None,
+            }
+        }
     }
 
     impl Fake {
@@ -278,6 +393,14 @@ mod tests {
             let mut server = pretend(move |command, question, line| {
                 let version = protocol::MAX_VERSION;
                 match &command {
+                    Command::GetServerInfo => {
+                        let info = protocol::ServerInfo {
+                            server_name: Some(text(self.name)),
+                            default_sink_name: Some(text(self.default)),
+                            ..Default::default()
+                        };
+                        protocol::write_reply_message(line, question, &info, version)
+                    }
                     Command::GetSinkInfo(_) => {
                         let sink = SinkInfo {
                             index: INNER,
@@ -290,8 +413,15 @@ mod tests {
                     Command::GetModuleInfoList => {
                         protocol::write_reply_message(line, question, &self.modules, version)
                     }
+                    Command::GetSinkInputInfoList => {
+                        protocol::write_reply_message(line, question, &self.streams, version)
+                    }
                     Command::GetSourceOutputInfoList => {
                         protocol::write_reply_message(line, question, &self.recordings, version)
+                    }
+                    Command::MoveSinkInput(there) if there.index == self.fixed => {
+                        let refused = Command::Error(PulseError::Invalid);
+                        protocol::write_command_message(line, question, &refused, version)
                     }
                     Command::LoadModule(_) => {
                         told.send(command).unwrap();
@@ -311,12 +441,72 @@ mod tests {
         }
     }
 
+    /// A stream of `app`, or of a module.
+    fn stream(index: u32, app: Option<&str>, sink_index: u32) -> SinkInputInfo {
+        let mut stream = SinkInputInfo {
+            index,
+            sink_index,
+            owner_module_index: app.is_none().then_some(1),
+            ..Default::default()
+        };
+        if let Some(app) = app {
+            let name = protocol::Prop::ApplicationName;
+            stream.props.set(name, text(app));
+        }
+        stream
+    }
+
+    fn default(name: &str) -> Command {
+        Command::SetDefaultSink(text(name))
+    }
+
     fn module(index: u32, name: &str, argument: &str) -> ModuleInfo {
         ModuleInfo {
             index,
             name: text(name),
             argument: Some(text(argument)),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_quell_plays_to_the_microphone() {
+        let server = Fake {
+            streams: vec![
+                stream(1, Some("Quell"), INNER),
+                stream(2, Some("Music"), INNER),
+                stream(3, Some("Music"), INNER + 1),
+            ],
+            ..Default::default()
+        };
+        let away = protocol::MoveStreamParams {
+            index: Some(2),
+            device_index: None,
+            device_name: Some(text("headset")),
+        };
+        let told = server.told(send_others_away);
+        assert_eq!(told, [Command::MoveSinkInput(away)]);
+    }
+
+    #[test]
+    fn a_part_of_an_output_that_plays_to_all_others_is_ended_where_the_rest_goes_on() {
+        for (name, app, expected) in [
+            ("PulseAudio (on PipeWire 1.0.5)", None, &[4][..]),
+            ("PulseAudio (on PipeWire 1.0.5)", Some("Music"), &[]),
+            ("pulseaudio", None, &[]),
+        ] {
+            let server = Fake {
+                name,
+                streams: vec![stream(1, Some("Quell"), INNER), stream(4, app, INNER)],
+                fixed: Some(4),
+                ..Default::default()
+            };
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&stream| Command::KillSinkInput(stream))
+                .collect();
+            let told = server.told(send_others_away);
+            assert_eq!(told, expected, "{name} {app:?}");
         }
     }
 
@@ -335,6 +525,7 @@ mod tests {
             let server = Fake {
                 modules: vec![module(20, "module-remap-source", remap)],
                 recordings: recordings.collect(),
+                ..Default::default()
             };
             server.told(unmute)
         };
@@ -348,6 +539,50 @@ mod tests {
         assert_eq!(changes.len(), 6, "{changes:?}");
         let of_the_mixer = |change: &Command| format!("{change:?}").contains("index: 3");
         assert!(!changes.iter().any(of_the_mixer), "{changes:?}");
+    }
+
+    #[test]
+    fn our_outputs_are_the_default_only_without_another() {
+        let told = |default| Fake {
+            default,
+            ..Default::default()
+        };
+        assert_eq!(told(SINK).told(send_others_away), [default(NOWHERE)]);
+        assert_eq!(told(NOWHERE).told(send_others_away), []);
+        let give_way = |server: &mut Connection| give_way(server, "headset");
+        assert_eq!(told(NOWHERE).told(give_way), [default("headset")]);
+        assert_eq!(told("speaker").told(give_way), []);
+    }
+
+    #[test]
+    fn the_output_that_was_the_default_becomes_it_again() {
+        let output = |id: &str, kind, default| Device {
+            id: id.into(),
+            name: id.into(),
+            default,
+            kind,
+        };
+        let outputs = |default| {
+            [
+                output("speaker", Kind::Builtin, default),
+                output("headset", Kind::Headset, false),
+            ]
+        };
+        let ours = outputs(false);
+        let mut wish = Wish::default();
+        assert_eq!(wish.successor(&ours, 0.0), None, "the server is given time");
+        assert_eq!(
+            wish.successor(&ours, 0.1),
+            None,
+            "also if somebody looks twice"
+        );
+        // Nothing is known about them, so the kind decides.
+        assert_eq!(wish.successor(&ours, 2.0), Some("headset".into()));
+        assert_eq!(wish.successor(&outputs(true), 4.0), None, "all is well");
+        assert_eq!(wish.successor(&ours, 6.0), None);
+        assert_eq!(wish.successor(&ours, 8.0), Some("speaker".into()));
+        assert_eq!(wish.successor(&[], 10.0), None, "there is none but ours");
+        assert_eq!(wish.successor(&ours, 12.0), None, "time begins anew");
     }
 
     #[test]
@@ -375,7 +610,7 @@ mod tests {
         assert_eq!(old.told(make), expected);
 
         // PipeWire gives the numbers of modules that are gone to others.
-        let ours = MODULES.iter().zip(arguments()).zip([9, 6]);
+        let ours = MODULES.iter().zip(arguments()).zip([9, 6, 8]);
         let ours = ours.map(|(((name, _), arguments), index)| {
             module(index, name, &arguments.to_string_lossy())
         });
@@ -386,7 +621,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(crashed().told(make), []);
-        let expected = [6, 9].map(Command::UnloadModule);
+        let expected = [8, 6, 9].map(Command::UnloadModule);
         assert_eq!(crashed().told(clear), expected, "the microphone goes first");
     }
 }
