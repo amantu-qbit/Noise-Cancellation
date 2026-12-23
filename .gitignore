@@ -11,3 +11,4 @@ __pycache__/
 /apps/desktop/gen/
 /apps/THIRD-PARTY.txt
 /out/
+node_modules/

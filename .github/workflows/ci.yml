@@ -88,3 +88,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+
+  interface:
+    name: Interface (${{ matrix.browser }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The web views of the systems: Chromium on Windows, WebKit on macOS and Linux.
+        browser: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm install --no-save --prefix apps/desktop/dev playwright@1.63.0
+      - run: npx --prefix apps/desktop/dev playwright install --with-deps ${{ matrix.browser }}
+      - run: node apps/desktop/dev/check.mjs ${{ matrix.browser }}
