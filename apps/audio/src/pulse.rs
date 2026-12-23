@@ -6,6 +6,7 @@
 //! given a high priority, and closing a stream is closing its connection: a server that hangs
 //! holds up nobody.
 
+use crate::clock;
 use crate::priority;
 use pulseaudio::protocol::{self, Command, CommandReply, CommandTag, ProtocolError};
 use std::ffi::{CStr, CString};
@@ -25,6 +26,11 @@ pub const SINK: &str = "quell_sink";
 
 /// The longest that a healthy server takes to answer.
 const PATIENCE: Duration = Duration::from_secs(3);
+
+/// Seconds after which a line for questions is replaced. When programs come and go at the moment in
+/// which another device becomes the default, PipeWire sometimes tells nobody who was there before,
+/// and goes on giving them the old answer. A new line always knows.
+const AGE: f64 = 10.0;
 
 /// The channel of messages that are not sound.
 const CONTROL: u32 = u32::MAX;
@@ -117,21 +123,26 @@ impl Connection {
     }
 }
 
-/// A line for questions, which is kept from one to the next.
+/// A line for questions, which is kept from one to the next, with the time when it was opened.
 #[derive(Default)]
-pub struct Line(Mutex<Option<Connection>>);
+pub struct Line(Mutex<Option<(Connection, f64)>>);
 
 impl Line {
     /// Have `ask` put questions to the server.
     pub fn ask<T>(&self, ask: impl Fn(&mut Connection) -> Result<T>) -> Result<T> {
         let mut line = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match line.as_mut().map(&ask) {
-            // An answer, even if it is that there is no such thing.
-            Some(answer @ (Ok(_) | Err(ProtocolError::ServerError(_)))) => return answer,
-            // The server may have been started anew.
-            _ => *line = None,
+        let now = clock::now();
+        if let Some((mut server, opened)) = line.take().filter(|(_, opened)| now - opened < AGE) {
+            let answer = ask(&mut server);
+            // Even that there is no such thing is an answer. Without one the server may have been
+            // started anew.
+            if matches!(answer, Ok(_) | Err(ProtocolError::ServerError(_))) {
+                *line = Some((server, opened));
+                return answer;
+            }
         }
-        ask(line.insert(Connection::open()?))
+        let (server, _) = line.insert((Connection::open()?, now));
+        ask(server)
     }
 }
 
@@ -514,6 +525,28 @@ mod tests {
             paths(&[folder, ("PULSE_SERVER", servers)]),
             ["/b/native", "/c/native", "/run/user/7/pulse/native"].map(Path::new)
         );
+    }
+
+    #[test]
+    fn a_line_is_used_again_until_it_is_old() {
+        let questions = |age: f64| {
+            let (heard, questions) = channel();
+            let server = pretend(move |command, question, line| {
+                heard.send(command).unwrap();
+                let info = protocol::ServerInfo::default();
+                protocol::write_reply_message(line, question, &info, protocol::MAX_VERSION)
+                    .unwrap();
+            });
+            let line = Line(Mutex::new(Some((server, clock::now() - age))));
+            for _ in 0..2 {
+                // Where the line is old, this asks the server of this computer, or nobody.
+                let _ =
+                    line.ask(|server| server.ask::<protocol::ServerInfo>(Command::GetServerInfo));
+            }
+            questions.try_iter().count()
+        };
+        assert_eq!(questions(0.0), 2);
+        assert_eq!(questions(AGE), 0);
     }
 
     #[test]
