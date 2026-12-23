@@ -266,10 +266,14 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     server.sink("quell_sink");
     server.source("quell_microphone", "quell_sink");
     let defaults = server.defaults();
+    // Some computers make whatever is new the default.
+    let eager = "module-switch-on-connect";
+    pactl(&["load-module", eager, "ignore_virtual=no"]);
 
     let app = App::new();
     the_microphone_is_there(&server, &app);
     assert_eq!(server.defaults(), defaults, "the defaults are left alone");
+    pactl(&["unload-module", eager]);
     let player = Player::start("room", voice_in_noise());
     let listens = || recordings().iter().any(|name| name == "Quell");
     nobody_is_recorded_without_a_reason(&app, "quell_microphone", listens);
@@ -283,6 +287,7 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     assert_eq!(server.defaults(), defaults);
     a_microphone_comes_and_goes(&server, &app);
     the_default_is_followed_but_never_to_ourselves(&server, &app);
+    let app = the_choice_of_the_person_lasts(&mut server, app);
 
     let begun = Instant::now();
     drop(app);
@@ -464,4 +469,25 @@ fn the_default_is_followed_but_never_to_ourselves(server: &Server, app: &App) {
         running(&state) && default(&state) == Some("usb"),
         "{state:?}"
     );
+}
+
+/// Ours has been made the microphone of the whole system, and still is when the app or the computer
+/// is started anew.
+fn the_choice_of_the_person_lasts(server: &mut Server, mut app: App) -> App {
+    for computer in [false, true] {
+        drop(app);
+        assert_eq!(server.ours(), 0, "nothing is left when the app ends");
+        if computer {
+            server.stop();
+            server.restart();
+        }
+        app = App::new();
+        app.wait("the microphone is there", |state| {
+            state.microphone.state == MicrophoneState::Ready
+        });
+        until("it is the one that the person has chosen", || {
+            server.defaults()[1] == "quell_microphone"
+        });
+    }
+    app
 }

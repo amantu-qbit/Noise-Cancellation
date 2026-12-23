@@ -1,5 +1,8 @@
-//! On Linux the sound server makes the microphone from two of its modules: an output that nobody
-//! hears, and a microphone that delivers what is played there. Both are gone when Quell ends.
+//! On Linux the sound server makes the microphone from its modules: an output that only Quell
+//! plays to, and a microphone that delivers what is played there. All are gone when Quell ends.
+//!
+//! What is the default is the server's business. It remembers what the person has chosen, also
+//! while that is not there, and lets the Quell microphone be the default again only if it was.
 
 use super::VirtualMicrophone;
 use crate::pulse::{self, text, Connection, Line, SINK};
@@ -118,26 +121,41 @@ fn refused() -> Problem {
 
 /// What the modules are told.
 ///
-/// The lowest of all priorities keeps the server from making them the default when they appear.
+/// Both devices are the last that a server would make the default. PulseAudio ranks them by the
+/// class, where modems come last, and if it is set up to switch to whatever is new, it does not do
+/// so for what is on an internal bus. WirePlumber ranks them by the priority, and counts -1 if
+/// there is none.
+///
 /// Outputs that say they are virtual are not shown by all desktops. `norewinds` makes PulseAudio
 /// ask for sound in short blocks from the beginning; PipeWire always does.
-const ARGUMENTS: [&str; 2] = [
-    "sink_name=quell_sink format=float32le rate=48000 channels=1 channel_map=mono norewinds=1 \
-     sink_properties=\"device.description='Quell (internal)' node.nick='Quell (internal)' \
-     device.icon_name=audio-input-microphone node.virtual=true priority.session=-1 \
-     priority.driver=-1\"",
-    "source_name=quell_microphone master=quell_sink.monitor channels=1 channel_map=mono remix=no \
-     source_properties=\"device.description='Quell Microphone' node.nick='Quell Microphone' \
-     device.icon_name=audio-input-microphone node.virtual=true priority.session=-1 \
-     priority.driver=-1\"",
-];
+fn arguments() -> [CString; 2] {
+    let properties = |name, priority| {
+        format!(
+            "\"device.description='{name}' node.nick='{name}' device.icon_name=audio-input-microphone \
+             device.class=modem device.bus=isa device.string=quell node.virtual=true \
+             priority.session={priority} priority.driver={priority}\""
+        )
+    };
+    let sink = properties("Quell (internal)", -3);
+    let source = properties("Quell Microphone", -2);
+    [
+        format!(
+            "sink_name=quell_sink format=float32le rate=48000 channels=1 channel_map=mono \
+             norewinds=1 sink_properties={sink}"
+        ),
+        format!(
+            "source_name=quell_microphone master=quell_sink.monitor channels=1 channel_map=mono \
+             remix=no source_properties={source}"
+        ),
+    ]
+    .map(|arguments| text(&arguments))
+}
 
 /// Make the modules that are not there. Those that a crash has left behind are taken over, since
 /// another app may be recording from them.
 fn make(server: &mut Connection) -> pulse::Result<()> {
-    let before: protocol::ServerInfo = server.ask(Command::GetServerInfo)?;
     let left = ours(server)?;
-    let arguments = ARGUMENTS.map(|arguments| Some(text(arguments)));
+    let arguments = arguments().map(Some);
     let whole = left.len() == MODULES.len()
         && left
             .iter()
@@ -150,30 +168,6 @@ fn make(server: &mut Connection) -> pulse::Result<()> {
             let module = Command::LoadModule(protocol::LoadModuleParams { name, arguments });
             let _: protocol::LookupReply = server.ask(module)?;
         }
-        keep_defaults(server, before)?;
-    }
-    Ok(())
-}
-
-/// Some servers are set up to make whatever is new the default.
-fn keep_defaults(server: &mut Connection, before: protocol::ServerInfo) -> pulse::Result<()> {
-    let after: protocol::ServerInfo = server.ask(Command::GetServerInfo)?;
-    let taken = |now: Option<CString>, before: Option<CString>, ours: &str| {
-        let before = before.filter(|before| {
-            let name = before.to_string_lossy();
-            name != ours && !name.ends_with(".monitor")
-        });
-        before.filter(|_| now == Some(text(ours)))
-    };
-    if let Some(sink) = taken(after.default_sink_name, before.default_sink_name, SINK) {
-        server.tell(Command::SetDefaultSink(sink))?;
-    }
-    if let Some(source) = taken(
-        after.default_source_name,
-        before.default_source_name,
-        SOURCE,
-    ) {
-        server.tell(Command::SetDefaultSource(source))?;
     }
     Ok(())
 }
@@ -299,6 +293,11 @@ mod tests {
                     Command::GetSourceOutputInfoList => {
                         protocol::write_reply_message(line, question, &self.recordings, version)
                     }
+                    Command::LoadModule(_) => {
+                        told.send(command).unwrap();
+                        let module = protocol::LookupReply(0);
+                        protocol::write_reply_message(line, question, &module, version)
+                    }
                     _ => {
                         told.send(command).unwrap();
                         protocol::write_ack_message(line, question)
@@ -349,5 +348,45 @@ mod tests {
         assert_eq!(changes.len(), 6, "{changes:?}");
         let of_the_mixer = |change: &Command| format!("{change:?}").contains("index: 3");
         assert!(!changes.iter().any(of_the_mixer), "{changes:?}");
+    }
+
+    #[test]
+    fn what_another_version_has_left_is_replaced_and_what_is_right_is_taken_over() {
+        let others = module(3, "module-null-sink", "sink_name=speaker rate=48000");
+        let old = Fake {
+            modules: vec![
+                module(
+                    5,
+                    "module-remap-source",
+                    "source_name=quell_microphone remix=no",
+                ),
+                others.clone(),
+                module(4, "module-null-sink", "sink_name=quell_sink channels=1"),
+            ],
+            ..Default::default()
+        };
+        // Nothing is said about the defaults, and so nothing about them can stand in the way.
+        let mut expected = vec![Command::UnloadModule(5), Command::UnloadModule(4)];
+        let load = |((name, _), arguments): (&(&str, &str), CString)| {
+            let (name, arguments) = (text(name), Some(arguments));
+            Command::LoadModule(protocol::LoadModuleParams { name, arguments })
+        };
+        expected.extend(MODULES.iter().zip(arguments()).map(load));
+        assert_eq!(old.told(make), expected);
+
+        // PipeWire gives the numbers of modules that are gone to others.
+        let ours = MODULES.iter().zip(arguments()).zip([9, 6]);
+        let ours = ours.map(|(((name, _), arguments), index)| {
+            module(index, name, &arguments.to_string_lossy())
+        });
+        let mut modules: Vec<_> = ours.chain([others]).collect();
+        modules.sort_by_key(|module| module.index);
+        let crashed = || Fake {
+            modules: modules.clone(),
+            ..Default::default()
+        };
+        assert_eq!(crashed().told(make), []);
+        let expected = [6, 9].map(Command::UnloadModule);
+        assert_eq!(crashed().told(clear), expected, "the microphone goes first");
     }
 }
