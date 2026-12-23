@@ -55,10 +55,10 @@ impl Scout {
                 if let Ok((_, ours)) = &mut view {
                     ours.in_use = ours.state == MicrophoneState::Ready && microphone.is_used();
                 }
-                // Nobody is woken for what he knows.
-                let news = (last.as_ref() != Some(&view)).then(|| view.clone());
+                // Nobody is woken for what they know, unless they have asked.
+                let news = (then.is_some() || last.as_ref() != Some(&view)).then(|| view.clone());
                 last = Some(view);
-                if news.is_some() || then.is_some() {
+                if news.is_some() {
                     mail.send(move |controller| controller.see(news, then));
                 }
                 then = match inbox.recv_timeout(PAUSE) {

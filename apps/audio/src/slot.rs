@@ -156,7 +156,7 @@ impl<T: Moving> Slot<T> {
         self.empty();
         // Somebody who has just given permission does not want to wait.
         let last = match problem.code {
-            Code::Permission => PAUSES.len() - 3,
+            Code::Permission | Code::Asking => PAUSES.len() - 3,
             _ => PAUSES.len() - 1,
         };
         let again = now + PAUSES[self.failures.min(last)];

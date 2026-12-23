@@ -169,7 +169,7 @@ pub fn ask_for_microphone() -> Result<(), Problem> {
                 }
             });
             let message = "macOS is asking whether Quell may use the microphone.";
-            Err(Problem::new(Code::Permission, message))
+            Err(Problem::new(Code::Asking, message))
         }
         _ => Err(denied()),
     }

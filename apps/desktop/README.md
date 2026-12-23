@@ -15,6 +15,7 @@ state says so.
 | `state` | The whole state, whenever any of it changes. The first one is the answer to `greet` |
 | `meter` | About 30 times a second while Quell is on and hears the microphone: when `live.status` is `running`, and also when it is `error` with the code `no_output`. None while the window is hidden |
 | `playback` | `{ id, position }` while a file plays, position from 0 to 1 |
+| `quit` | Somebody wants to quit, from the menu of the icon or with Command-Q, while clean recordings are not saved. The window asks, and calls `quit()` if that is the answer |
 | `drag` | `enter`, `leave` or `drop`: files are held over the window. Dropped files are added by the Rust side |
 
 States come in the order in which things happen, about 30 times a second at the most.
@@ -26,13 +27,13 @@ States come in the order in which things happen, about 30 times a second at the 
 | `version`, `platform` | Of the app; `windows`, `macos` or `linux` |
 | `live.on` | What the person wants: the noise out, or left in. Apps that use the Quell microphone get sound in both cases, so nobody falls silent who switches it off in the middle of a call |
 | `live.status` | What is the case: `off`, `waiting`, `starting`, `running`, `error`. `waiting`: it is on, but nobody needs the microphone, so it is closed until an app uses the Quell microphone. While the window is on show and `live.on` is true, the microphone is open, because the window shows what Quell hears |
-| `live.error` | `null` or `{ code, message }`. Codes: `permission`, `no_microphone`, `microphone_lost`, `no_output`, `busy`, `other`. The message is a sentence for the person, and names the device if there is one. The engine keeps trying: when the reason is gone, the error goes as well. There may be an error while `live.on` is false: the trial or a file could not be recorded or played, which the next action takes away, or an app uses the Quell microphone and gets no sound |
+| `live.error` | `null` or `{ code, message }`. Codes: `permission`, `asking` (macOS shows its question about the microphone), `no_microphone`, `microphone_lost`, `no_output`, `busy`, `other`. The message is a sentence for the person, and names the device if there is one. The engine keeps trying: when the reason is gone, the error goes as well. There may be an error while `live.on` is false: the trial or a file could not be recorded or played, which the next action takes away, or an app uses the Quell microphone and gets no sound. And there may be one while `live.status` is `running`: others hear the person, but something else went wrong, such as playing a file |
 | `live.input` | Id of the chosen microphone, or `null` for the one the system uses |
 | `live.output` | `null` for the Quell microphone, or else the id of an output that the clean sound is played to |
 | `live.limit_db` | The most by which noise is lowered, 6 to 60. 60 stands for all of it |
-| `live.echo`, `live.echo_active` | Take out what the loudspeakers play; whether that is really happening |
+| `live.echo`, `live.echo_active` | Take out what the loudspeakers play; whether that is really happening. It is not if they cannot be recorded, stand still, or are heard earlier than Quell can know what they play |
 | `live.model` | `neural`: every noise. `statistical`: steady noise only, with a fraction of the work |
-| `live.listening` | The person hears the clean sound. Ends with `live.on` |
+| `live.listening` | The person hears the clean sound. Ends with `live.on`, and when the window closes |
 | `names.input`, `names.output` | Names of the chosen devices, also while they are not connected. `null` if none was chosen or the name is not known |
 | `devices.inputs[]`, `devices.outputs[]` | `{ id, name, default, kind }`. Kinds: `builtin`, `headset`, `usb`, `bluetooth`, `virtual`, `other`. The Quell microphone is never among them |
 | `microphone.state` | Of the microphone that other apps pick: `ready`, `missing`, `installing`, `needs_restart`, or `refused`: macOS does not load it, not even after a restart, so all that is left is to remove it or to try once more |
@@ -42,7 +43,7 @@ States come in the order in which things happen, about 30 times a second at the 
 | `microphone.outdated` | macOS: a newer one has come with the app. `microphone_install` puts it in place |
 | `microphone.plays_system` | Windows: the computer plays its own sound into the cable by mistake, so the person does not hear it and everybody in a call does. It has to be put right in the sound settings |
 | `trial` | `{ state, seconds, position, side, before[], after[] }`. States: `idle`, `recording`, `ready`, `playing`. Position from 0 to 1. Sides: `before`, `after` |
-| `files[]` | `{ id, name, duration, state, progress, error, removed_db, saved, before[], after[] }`. States: `waiting`, `working`, `done`, `failed`. The duration in seconds is `null` until it is known. What is not `saved` is gone when the app ends |
+| `files[]` | `{ id, name, duration, state, progress, error, removed_db, saved, before[], after[] }`. States: `waiting`, `working`, `done`, `failed`. The duration in seconds is `null` until it is known. What is not `saved` is gone when the app ends. A file that is `done` may have an `error` as well, if it could be read only in part |
 | `playing` | `null` or `{ id, side }`: the file that plays |
 | `settings` | `{ autostart, keep_in_tray, start_on, theme, first_run_done }`. Themes: `system`, `light`, `dark` |
 
@@ -76,3 +77,13 @@ sentence for the person.
 | `set_setting({ name, value })` | |
 | `quit()` | Ends the app, for desktops that have no place for its icon |
 | `open_link({ what })` | `cable`, `source`, `releases`, `help`, `sound_settings`, `privacy_settings` |
+
+## Working on the interface
+
+Serve this folder with any web server and open `ui/index.html` in a browser: the simulated engine
+answers, and the address can put it into every state (`dev/simulator.js` lists them). Two scripts
+need [Playwright](https://playwright.dev):
+
+- `node dev/check.mjs [chromium|webkit|firefox] [part of a name]` checks what must never break. CI
+  runs it in Chromium and WebKit.
+- `node dev/shots.mjs FOLDER [scene ...]` takes the pictures for the README.

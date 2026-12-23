@@ -2,7 +2,7 @@
 
 use crate::store::{self, Kept, Names, Settings, Theme, Writer};
 use crate::{tray, window};
-use quell_audio::{Engine, Event, State};
+use quell_audio::{Engine, Event, File, FileState, State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::mem;
@@ -177,6 +177,16 @@ impl Shell {
         Ok(())
     }
 
+    /// End the app. If clean recordings would be lost, the window asks first.
+    pub fn quit(&self) {
+        if has_unsaved(&self.state()) {
+            window::show(&self.app);
+            let _ = self.app.emit_to(window::LABEL, "quit", ());
+        } else {
+            self.app.exit(0);
+        }
+    }
+
     /// The app ends.
     pub fn close(&self) {
         let mut engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
@@ -209,6 +219,11 @@ impl Inside {
     }
 }
 
+fn has_unsaved(state: &State) -> bool {
+    let lost = |file: &File| file.state == FileState::Done && !file.saved;
+    state.files.iter().any(lost)
+}
+
 /// The pictures of `state` that are not the same `before`.
 fn pictures<'a>(state: &'a State, before: Option<&State>) -> Vec<Picture<'a>> {
     fn all(state: &State) -> impl Iterator<Item = Picture<'_>> {
@@ -234,7 +249,7 @@ fn pictures<'a>(state: &'a State, before: Option<&State>) -> Vec<Picture<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quell_audio::{Choices, File, FileState};
+    use quell_audio::Choices;
 
     fn file(id: u32, after: &[f32]) -> File {
         File {
@@ -271,6 +286,19 @@ mod tests {
         assert_eq!(pictures(&new, Some(&old))[0].before, [0.25]);
         new.files.remove(1);
         assert_eq!(ids(&old, Some(&new)), [None, Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn only_clean_recordings_can_be_lost() {
+        let mut state = State {
+            files: vec![file(1, &[])],
+            ..State::new(&Choices::default())
+        };
+        assert!(!has_unsaved(&state));
+        state.files[0].state = FileState::Done;
+        assert!(has_unsaved(&state));
+        state.files[0].saved = true;
+        assert!(!has_unsaved(&state));
     }
 
     #[test]

@@ -138,5 +138,5 @@ const renderAgain = () => state && render(state);
 onRefusal(renderAgain);
 onPatienceLost(renderAgain);
 first.onPutOff(renderAgain);
-await Promise.all([on("state", render), on("playback", files.follow), on("meter", hear), on("drag", drag), on("close", close)]);
+await Promise.all([on("state", render), on("playback", files.follow), on("meter", hear), on("drag", drag), on("close", close), on("quit", quit)]);
 await ask("greet");

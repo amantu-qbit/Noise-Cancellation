@@ -130,7 +130,7 @@ if (query.has("files")) {
   pictures.set(3, pictureOf([peaks(60, false, 2), peaks(60, true, 2)], 0.42));
 }
 
-const listeners = { state: new Set(), meter: new Set(), playback: new Set(), drag: new Set(), close: new Set() };
+const listeners = { state: new Set(), meter: new Set(), playback: new Set(), drag: new Set(), close: new Set(), quit: new Set() };
 const emit = (name, payload) => listeners[name].forEach((handler) => handler(structuredClone(payload)));
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -453,7 +453,7 @@ function complain(problem) {
   changed();
 }
 
-globalThis.engine = { state, tell: changed, complain, close };
+globalThis.engine = { state, tell: changed, complain, close, quit: () => emit("quit") };
 
 export default {
   call: async (name, args) => {

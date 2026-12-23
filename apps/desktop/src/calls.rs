@@ -282,8 +282,12 @@ fn file_reveal(id: u32, app: AppHandle, quell: Quell) -> Result<(), String> {
     let path = quell.engine(|engine| engine.file_path(id)).flatten();
     let gone = || "The file is not there any more.".to_owned();
     let path = path.filter(|path| path.exists()).ok_or_else(gone)?;
-    let shown = app.opener().reveal_item_in_dir(path);
-    shown.map_err(|error| format!("The folder cannot be shown: {error}."))
+    let opener = app.opener();
+    let folder = path.parent().unwrap_or(&path).to_string_lossy();
+    // Not every desktop of Linux can point at a file, but it may open the folder.
+    let shown = opener.reveal_item_in_dir(&path);
+    let shown = shown.or_else(|_| opener.open_path(folder.clone(), None::<&str>));
+    shown.map_err(|_| format!("The folder cannot be shown. The recording is in {folder}."))
 }
 
 #[tauri::command]

@@ -10,6 +10,7 @@
 
 mod calls;
 mod links;
+mod menu;
 mod shell;
 mod store;
 mod tray;
@@ -41,7 +42,7 @@ fn end_on_request(app: &tauri::AppHandle) -> Result<(), ctrlc::Error> {
 
 fn main() {
     #[cfg(target_os = "linux")]
-    window::avoid_blank_window();
+    window::choose_renderer();
 
     if given(CHECK) {
         std::thread::spawn(|| {
@@ -74,6 +75,7 @@ fn main() {
             }
             Ok(())
         })
+        .menu(menu::make)
         .on_page_load(|view, load| {
             if load.event() == PageLoadEvent::Finished && !given(HIDDEN) {
                 window::show(view.app_handle());

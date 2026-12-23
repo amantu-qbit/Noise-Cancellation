@@ -75,20 +75,30 @@ pub fn show(app: &AppHandle) {
 pub fn hide(app: &AppHandle) {
     let Some(window) = get(app) else { return };
     let _ = window.hide();
-    app.state::<Shell>()
-        .engine(|engine| engine.set_watched(false));
+    // What nobody could turn off any more falls silent.
+    app.state::<Shell>().engine(|engine| {
+        engine.trial_stop();
+        engine.file_stop();
+        engine.set_listening(false);
+        engine.set_watched(false);
+    });
     // Without a window there is nothing to look for in the Dock.
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
 /// With the driver of NVIDIA the window stays blank on many systems unless the web view passes its
-/// picture on in the older way.
+/// picture on in the older way. Without a graphics card that way takes a third of the work.
 #[cfg(target_os = "linux")]
-pub fn avoid_blank_window() {
+pub fn choose_renderer() {
     const OLDER_WAY: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
     let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
-    if nvidia && std::env::var_os(OLDER_WAY).is_none() {
+    let cards = std::fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten();
+    let card = |file: std::fs::DirEntry| file.file_name().to_string_lossy().starts_with("render");
+    if (nvidia || !cards.into_iter().any(card)) && std::env::var_os(OLDER_WAY).is_none() {
         std::env::set_var(OLDER_WAY, "1");
     }
 }

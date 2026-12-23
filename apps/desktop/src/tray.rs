@@ -10,6 +10,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{App, AppHandle, Manager, Wry};
 
 const ICON: &str = "quell";
+/// The entry that ends the app, here and in the bar of a Mac: this module hears of both.
+pub const QUIT: &str = "quit";
 
 /// A drawing in all the sizes that a system wants, the smallest first.
 type Drawing = &'static [Image<'static>];
@@ -78,7 +80,7 @@ struct Shown {
 pub fn add(app: &mut App) -> tauri::Result<()> {
     let switch = CheckMenuItem::with_id(app, "switch", "Remove noise", true, false, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open Quell", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, QUIT, "Quit", true, None::<&str>)?;
     let line = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&switch, &open, &line, &quit])?;
     TrayIconBuilder::with_id(ICON)
@@ -93,7 +95,7 @@ pub fn add(app: &mut App) -> tauri::Result<()> {
                 shell.engine(|engine| engine.set_live(!on));
             }
             "open" => window::show(app),
-            "quit" => app.exit(0),
+            QUIT => app.state::<Shell>().quit(),
             _ => {}
         })
         .on_tray_icon_event(|icon, event| {

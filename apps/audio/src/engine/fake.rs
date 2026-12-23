@@ -25,6 +25,8 @@ pub struct Room {
     /// Why nobody can say which devices there are.
     pub silent: Option<Problem>,
     pub microphone: MicrophoneState,
+    /// Why it cannot be installed.
+    pub refuses: Option<Problem>,
     /// Whether an app records from Quell's microphone.
     pub used: bool,
     /// How the devices behave that do not behave well.
@@ -90,6 +92,7 @@ impl Default for Room {
             },
             silent: None,
             microphone: MicrophoneState::Ready,
+            refuses: None,
             used: false,
             quirks: HashMap::new(),
             open: Vec::new(),
@@ -297,7 +300,11 @@ impl VirtualMicrophone for Computer {
 
     fn install(&self) -> Result<(), Problem> {
         thread::sleep(Duration::from_millis(200));
-        self.room().microphone = MicrophoneState::Ready;
+        let mut room = self.room();
+        if let Some(problem) = &room.refuses {
+            return Err(problem.clone());
+        }
+        room.microphone = MicrophoneState::Ready;
         Ok(())
     }
 

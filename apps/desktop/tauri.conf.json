@@ -18,7 +18,8 @@
         "minHeight": 480,
         "center": true,
         "visible": false,
-        "create": false
+        "create": false,
+        "zoomHotkeysEnabled": true
       }
     ],
     "security": {

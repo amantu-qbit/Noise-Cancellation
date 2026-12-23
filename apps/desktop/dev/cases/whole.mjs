@@ -63,6 +63,11 @@ export default {
     await until("the end", () => quits() === 2);
     assert.equal(await tab.evaluate(() => engine.state.files[0].saved), true);
 
+    // The menu of the icon asks here as well.
+    const menu = await open("files=1");
+    await menu.evaluate(() => engine.quit());
+    assert.equal(await menu.isVisible("#quitting"), true);
+
     // When the window is closed the same, unless Quell goes on without it.
     const window = await open("files=1");
     const ends = countQuits(window);

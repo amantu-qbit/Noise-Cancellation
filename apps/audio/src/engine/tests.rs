@@ -525,6 +525,16 @@ fn it_needs_a_place_for_the_clean_sound() {
 
     bench.choose_output(None);
     bench.until_error(Code::NoOutput);
+    // Nobody types the password.
+    let refused = Problem::new(Code::Other, "Nothing was changed.");
+    bench.computer.room().refuses = Some(refused.clone());
+    let (sender, done) = channel();
+    bench.microphone_install(move |result| sender.send(result).unwrap());
+    let result = done.recv_timeout(Duration::from_secs_f64(LONG)).unwrap();
+    assert_eq!(result, Err(refused));
+    assert_eq!(bench.state().microphone.state, MicrophoneState::Missing);
+    bench.computer.room().refuses = None;
+
     let (sender, done) = channel();
     let again = sender.clone();
     bench.microphone_install(move |result| sender.send(result).unwrap());

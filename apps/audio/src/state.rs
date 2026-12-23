@@ -158,6 +158,8 @@ impl std::error::Error for Problem {}
 pub enum Code {
     /// The system does not let the app use the microphone.
     Permission,
+    /// The system is asking the person whether it should.
+    Asking,
     NoMicrophone,
     /// The chosen microphone is not there any more.
     MicrophoneLost,
