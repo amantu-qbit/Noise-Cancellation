@@ -34,29 +34,29 @@ jobs:
         run: reg add HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /t REG_SZ /d Allow /f
       - name: The cable that people install
         uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
-      # Its setup asks whether its maker is to be trusted, and nobody would answer here.
+      # Windows asks whether the maker of this older driver is to be trusted, and nobody would answer
+      # here. So the setup only has to unpack the driver, up to that question.
       - name: Another one, which stands in for a microphone
         timeout-minutes: 3
         run: |
           curl.exe -sSfL -o $env:RUNNER_TEMP\cable.zip https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip
           Expand-Archive $env:RUNNER_TEMP\cable.zip $env:RUNNER_TEMP\cable
           $setup = "$env:RUNNER_TEMP\cable\HiFiCableAsioBridgeSetup.exe"
-          Write-Host (Get-FileHash $setup).Hash
+          if ((Get-FileHash $setup).Hash -ne "8AD78652B0AC89CC34CE5CEE05F66C9CA8A751FEB4ED06AF34532C996B4DBADD") { throw "Another setup than before" }
+          $process = Start-Process $setup "-i -h" -PassThru
+          do { Start-Sleep 1; $driver = Get-ChildItem $env:TEMP -Recurse -Filter vbhfvaio64*.inf } until ($driver)
+          Start-Sleep 2
+          Copy-Item $driver[0].DirectoryName $env:RUNNER_TEMP\driver -Recurse
+          $process.Kill()
+          Set-Location $env:RUNNER_TEMP\driver
+          Get-ChildItem | Format-Table Length, Name | Out-String | Write-Host
           $store = [Security.Cryptography.X509Certificates.X509Store]::new("TrustedPublisher", "LocalMachine")
           $store.Open("ReadWrite")
-          $store.Add((Get-AuthenticodeSignature $setup).SignerCertificate)
+          $store.Add((Get-AuthenticodeSignature (Get-Item *.cat)[0]).SignerCertificate)
           $store.Close()
-          $process = Start-Process $setup "-i -h" -PassThru
-          if (-not $process.WaitForExit(60000)) {
-            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-            $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
-            $picture = New-Object System.Drawing.Bitmap $area.Width, $area.Height
-            [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
-            $picture.Save("$env:RUNNER_TEMP\screen.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
-            $text = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:RUNNER_TEMP\screen.jpg"))
-            for ($i = 0; $i -lt $text.Length; $i += 1000) { Write-Host "PICTURE screen $($text.Substring($i, [Math]::Min(1000, $text.Length - $i)))" }
-            $process.Kill()
-          }
+          $devcon = (Get-ChildItem $env:RUNNER_WORKSPACE\..\_actions\LABSN\sound-ci-helpers -Recurse -Filter devcon.exe)[0]
+          & $devcon remove VBAudioHFVAIO
+          & $devcon install (Get-Item vbhfvaio64*.inf)[0] VBAudioHFVAIO
           foreach ($service in "AudioEndpointBuilder", "AudioSrv") { Restart-Service $service -Force }
           Start-Sleep 3
           Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
