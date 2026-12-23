@@ -163,15 +163,23 @@ pub fn tour() {
     });
     app.engine.choose_input(Some(input.id.clone()));
 
+    // What the loudspeakers play is taken out of the microphone, and if the cable stands in for
+    // them as well, that is all that the microphone hears.
+    let mut loudspeakers = state.devices.outputs.iter().filter(|device| device.default);
+    let loudspeakers = loudspeakers.next().map(|device| device.name.as_str());
+    app.engine.set_echo(loudspeakers != Some(&output.name));
     let player = Player::start(&output.name, voice_in_noise());
     let listens = || app.engine.figures().is_some();
     nobody_is_recorded_without_a_reason(&app, ours, listens);
     others_hear_the_voice_without_the_noise(&app, &input.name, ours);
-    the_loudspeakers_are_heard(&app);
-    if state.devices.outputs.iter().any(|device| device.default) {
+    if loudspeakers.is_some() {
         a_trial_is_recorded_and_played(&app);
     }
     drop(player);
+    app.engine.set_echo(true);
+    if let (true, Some(loudspeakers)) = (the_loudspeakers_are_heard(&app), loudspeakers) {
+        the_echo_is_removed(&app, loudspeakers, &output.name, &input.name, ours);
+    }
 
     let begun = Instant::now();
     drop(app);
@@ -180,7 +188,7 @@ pub fn tour() {
 
 /// Unless they are our own cable, or on a Mac in one device with a microphone. A Mac asks somebody
 /// first whether it may.
-fn the_loudspeakers_are_heard(app: &App) {
+fn the_loudspeakers_are_heard(app: &App) -> bool {
     let device = cpal::default_host().default_output_device();
     let apart = device.is_some_and(|device| cfg!(windows) || !device.supports_input());
     let possible = apart && !app.engine.state().microphone.plays_system;
@@ -188,6 +196,7 @@ fn the_loudspeakers_are_heard(app: &App) {
         state.live.echo_active == possible
     });
     println!("the loudspeakers are heard: {possible}");
+    possible
 }
 
 fn a_trial_is_recorded_and_played(app: &App) {

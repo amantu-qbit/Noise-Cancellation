@@ -1,7 +1,7 @@
 //! The cleaning itself.
 
 use crate::state::Model;
-use quell::{Config, Denoiser, Error};
+use quell::{Config, Denoiser, Error, FrameInfo};
 
 /// The engine set up for the sound of one microphone.
 pub struct Cleaner {
@@ -11,10 +11,11 @@ pub struct Cleaner {
 }
 
 impl Cleaner {
-    pub fn new(rate: u32, model: Model, limit_db: f32) -> Result<Self, Error> {
-        let denoiser = Denoiser::new(config(rate, model, limit_db))?;
+    /// With `echo` it removes what comes from the loudspeakers, whose sound it needs for that.
+    pub fn new(rate: u32, model: Model, limit_db: f32, echo: bool) -> Result<Self, Error> {
+        let config = config(rate, model, limit_db).echo_cancellation(echo);
         Ok(Self {
-            denoiser,
+            denoiser: Denoiser::new(config)?,
             model,
             limit_db,
         })
@@ -35,17 +36,18 @@ impl Cleaner {
         }
     }
 
-    /// Clean a frame of 10 ms and return how likely it is that somebody speaks in it.
+    /// Clean a frame of 10 ms, and tell what has been learned about it.
     ///
-    /// `speaker` is what the loudspeakers were given to play, on the clock of the microphone: the
-    /// same place in both frames is the same moment, give or take a constant that
-    /// [`Speakers`](crate::work::Speakers) holds steady. It is silence if nobody knows. The engine
-    /// has no use for it yet; this is the place where it will remove the echo.
-    pub fn process_pair(&mut self, microphone: &[f32], speaker: &[f32], clean: &mut [f32]) -> f32 {
-        debug_assert_eq!(microphone.len(), speaker.len());
-        self.denoiser
-            .process_frame(microphone, clean)
-            .speech_probability
+    /// `speaker` is what the loudspeakers play, on the clock of the microphone and always the same
+    /// time later or earlier than that, or silence if nobody knows it.
+    pub fn process_pair(
+        &mut self,
+        microphone: &[f32],
+        speaker: &[f32],
+        clean: &mut [f32],
+    ) -> FrameInfo {
+        self.denoiser.play(speaker);
+        self.denoiser.process_frame(microphone, clean)
     }
 }
 

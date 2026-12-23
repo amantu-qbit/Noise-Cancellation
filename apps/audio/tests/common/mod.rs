@@ -7,11 +7,11 @@ pub mod cables;
 pub mod server;
 
 #[cfg(not(target_os = "linux"))]
-use cables::Listener;
+use cables::{Listener, Player};
 use quell::synth::{mix_at_snr, rms, speech_like, white_noise, Rng};
 use quell_audio::{Choices, Engine, State, Status};
 #[cfg(target_os = "linux")]
-use server::Listener;
+use server::{Listener, Player};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -175,4 +175,36 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
     assert!(quiet[1] < 0.03 * quiet[0], "{quiet:?}");
     assert!(loud[1] > 0.5 * loud[0], "{loud:?}");
     assert!((0.03..0.2).contains(&delay));
+}
+
+/// Somebody at the other end of a call speaks. The loudspeakers play it, and `real`, the microphone
+/// that hears what is played to `room`, hears it once more. From `ours` nobody shall.
+fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) {
+    let voice = speech_like(&mut Rng::new(11), RATE as u32, 11 * RATE);
+    let mut players = vec![Player::start(loudspeakers, voice.clone())];
+    if loudspeakers != room {
+        // The way through the air, and what a wall sends back.
+        let late = |i: usize, by: usize| voice[(i + voice.len() - by) % voice.len()];
+        let echo = |i: usize| 0.4 * late(i, RATE / 20) - 0.2 * late(i, RATE / 16);
+        players.push(Player::start(room, (0..voice.len()).map(echo).collect()));
+    }
+    let clock = Instant::now();
+    let others = [real, ours].map(|name| Listener::start(name, clock));
+    // The canceller has to find out first how the sound gets from one to the other.
+    until("fourteen seconds are heard", || {
+        others
+            .iter()
+            .all(|other| other.heard().samples.len() > 14 * RATE)
+    });
+    let [before, after] = others.map(|other| {
+        let samples = other.heard().samples;
+        rms(&samples[samples.len() - 6 * RATE..])
+    });
+    println!(
+        "the echo is {:.0} dB lower, {:?}",
+        20.0 * (before / after).log10(),
+        app.engine.figures().unwrap()
+    );
+    assert!(before > 1e-3, "the microphone hears no echo: {before}");
+    assert!(after < 0.03 * before, "{after} is left of {before}");
 }

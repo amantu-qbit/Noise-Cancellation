@@ -1,8 +1,9 @@
 //! What Quell needs from the sound system of a computer.
 
-use crate::pipe::{Outflow, Progress};
+use crate::pipe::Outflow;
 use crate::ring::{ring, Reader, Writer};
 use crate::state::{Code, Devices, Problem};
+use crate::timeline::Progress;
 use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 
@@ -115,6 +116,8 @@ pub trait Supply: Send {
 
 /// Seconds of sound that wait for the worker at the most.
 const PATIENCE: f64 = 0.5;
+/// No sample that a microphone delivers is larger.
+const LOUDEST: f32 = 8.0;
 
 /// Takes in what a device records, in its callback.
 pub struct Capture {
@@ -158,7 +161,13 @@ impl Capture {
     /// Take in the interleaved samples of a block that has arrived at `now`. Never waits and never
     /// allocates.
     pub fn take(&mut self, now: f64, samples: impl ExactSizeIterator<Item = f32>) {
-        let frames = self.ring.write(samples);
+        // An effect that has gone wrong on the way delivers what is no number, or one out of all
+        // proportion. Whatever remembers the loudness would never get over it.
+        let sane = |sample: f32| match sample.abs() <= LOUDEST {
+            true => sample,
+            false => 0.0,
+        };
+        let frames = self.ring.write(samples.map(sane));
         self.progress.advance(now, frames, self.rate);
         if let Some(worker) = self.worker.get() {
             worker.unpark();
@@ -191,5 +200,32 @@ impl Supply for Voice {
                 *frame = [*sample; 2];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_no_sound_becomes_silence() {
+        let format = Format {
+            rate: 48_000,
+            channels: 1,
+        };
+        let (mut capture, mut recorded) = capture(format, Alarm::default());
+        let wrong = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -9.0];
+        let sound = [0.5, -1.5];
+        capture.take(
+            0.01,
+            wrong
+                .into_iter()
+                .chain(sound)
+                .collect::<Vec<_>>()
+                .into_iter(),
+        );
+        let mut taken = [1.0; 7];
+        assert_eq!(recorded.ring.read(&mut taken), 7);
+        assert_eq!(taken, [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -1.5]);
     }
 }

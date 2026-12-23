@@ -94,7 +94,8 @@ pub struct Live {
     pub output: Option<String>,
     pub limit_db: f32,
     pub echo: bool,
-    /// Whether the sound of the loudspeakers is really being recorded for that.
+    /// Whether the echo of the loudspeakers is really being removed, which takes that Quell can
+    /// record what they play.
     pub echo_active: bool,
     pub model: Model,
     pub listening: bool,

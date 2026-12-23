@@ -86,7 +86,8 @@ impl Bench {
             let open = self.computer.room().open.clone();
             assert!(
                 clock::now() - begun < LONG,
-                "never: {what}, but {now:?} with {open:?}"
+                "never: {what}, but {now:?} with {open:?} and {:?}",
+                self.figures()
             );
             sleep(Duration::from_millis(2));
         }
@@ -589,6 +590,50 @@ fn the_person_can_listen_and_what_the_speakers_play_is_heard() {
     let state = bench.until("it is off", |state| state.live.status == Status::Off);
     assert!(!state.live.listening && !state.live.echo_active && state.live.echo);
     bench.until_open(&[]);
+}
+
+#[test]
+fn how_early_an_echo_comes_is_remembered_for_each_pair_of_devices() {
+    let bench = Bench::with(Choices::default(), |room| {
+        // The microphone hears the speakers at once, but what they play is known a little later.
+        for id in ["mic", "speaker"] {
+            room.quirks(id).shares = true;
+        }
+    });
+    let until_held = |what, seconds| {
+        let held = |_: &State| {
+            bench
+                .figures()
+                .is_some_and(|figures| figures.held == seconds)
+        };
+        bench.until(what, held);
+    };
+    bench.set_live(true);
+    until_held("the microphone waits for the speakers", 0.02);
+    // What the headset plays, no microphone hears.
+    bench.computer.room().set_default_output("headset");
+    bench.until_open(&["mic", OURS[0], "headset"]);
+    until_held("nothing has to be waited for", 0.0);
+    // The microphone hears no echo any more, but it had one with the speakers.
+    bench.computer.room().quirks("mic").shares = false;
+    sleep(Duration::from_millis(300));
+    bench.computer.room().set_default_output("speaker");
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    until_held("it is known that the echo comes early", 0.02);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn speakers_that_say_nothing_are_noticed() {
+    let bench = Bench::with(Choices::default(), |_| {});
+    bench.set_live(true);
+    let active = |state: &State| state.live.echo_active;
+    bench.until("the echo is removed", active);
+    bench.computer.room().quirks("speaker").stands = true;
+    let state = bench.until("nothing comes from them", |state| !active(state));
+    assert_eq!(state.live.status, Status::Running);
+    bench.computer.room().quirks("speaker").stands = false;
+    bench.until("they are heard again", active);
 }
 
 #[test]

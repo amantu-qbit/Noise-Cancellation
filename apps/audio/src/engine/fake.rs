@@ -4,10 +4,10 @@ use crate::clock;
 use crate::microphone::VirtualMicrophone;
 use crate::sound::{Begin, Capture, Format, Lost, Sound, Source, Stream, Supply};
 use crate::state::{Code, Device, Devices, Kind, Microphone, MicrophoneState, Problem};
-use quell::synth::Rng;
+use quell::synth::{white_noise, Rng};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ pub struct Quirks {
     pub hangs: bool,
     /// Its streams stand still.
     pub stands: bool,
+    /// It records the same noise at the same time as all others that do, and none of its own.
+    pub shares: bool,
 }
 
 impl Default for Quirks {
@@ -57,9 +59,13 @@ impl Default for Quirks {
             refuses: None,
             hangs: false,
             stands: false,
+            shares: false,
         }
     }
 }
+
+/// The noise that devices may share. It begins anew after ten seconds.
+static SHARED: LazyLock<Vec<f32>> = LazyLock::new(|| white_noise(&mut Rng::new(2), 480_000, NOISE));
 
 impl Default for Room {
     fn default() -> Self {
@@ -238,9 +244,17 @@ impl Sound for Computer {
         let Quirks { rate, channels, .. } = quirks;
         let mut capture = begin(Format { rate, channels });
         let mut rng = Rng::new(1);
-        Ok(self.run(id, quirks, lost, move |now, _| {
-            let block = vec![(); rate as usize / 100 * channels];
-            capture.take(now, block.iter().map(|_| NOISE * rng.gaussian()));
+        let name = id.clone();
+        Ok(self.run(id, quirks, lost, move |now, computer| {
+            let shares = computer.room().quirks(&name).shares;
+            let count = rate as usize / 100;
+            let first = (now * rate as f64).round() as usize - count;
+            let sample = |i: usize| match shares {
+                true => SHARED[(first + i / channels) % SHARED.len()],
+                false => NOISE * rng.gaussian(),
+            };
+            let block: Vec<f32> = (0..count * channels).map(sample).collect();
+            capture.take(now, block.into_iter());
         }))
     }
 

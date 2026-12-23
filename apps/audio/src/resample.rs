@@ -24,10 +24,56 @@ const BETA: f64 = 10.0;
 /// Samples taken in at a time.
 const BLOCK: usize = 256;
 
-pub struct Resampler {
-    /// The weights, `length` per row, for one place after the other.
+/// The table of weights, for looking at sound in between its samples.
+pub struct Weights {
+    /// `length` per row, for one place after the other.
     rows: Box<[f32]>,
     length: usize,
+}
+
+impl Weights {
+    /// For sound at `from` Hz that is to be converted to `to` Hz. The filter covers `length`
+    /// samples of the lower rate, a multiple of eight.
+    pub fn new(from: u32, to: u32, length: usize) -> Self {
+        // Going down, the filter has to cut at the new limit and grows accordingly.
+        let cutoff = (to as f64 / from as f64).min(1.0);
+        let length = (length as f64 / cutoff).ceil() as usize;
+        let length = length.next_multiple_of(8);
+        Self {
+            rows: rows(length, cutoff),
+            length,
+        }
+    }
+
+    /// Samples that are needed on either side of a place.
+    pub fn reach(&self) -> usize {
+        self.length / 2
+    }
+
+    /// The sound at `place`, counted in samples of `input`, or nothing if not all that is needed
+    /// for it is there.
+    #[inline]
+    pub fn at(&self, input: &[f32], place: f64) -> Option<f32> {
+        let whole = place as usize;
+        let input = input.get((whole + 1).checked_sub(self.reach())?..=whole + self.reach())?;
+        let phase = (place - whole as f64) * PHASES as f64;
+        let row = phase as usize;
+        let between = (phase - row as f64) as f32;
+        let (low, high) = self.rows[row * self.length..][..2 * self.length].split_at(self.length);
+        // Eight sums side by side, which the compiler puts into vector registers.
+        let mut sums = [0.0f32; 8];
+        let [input, low, high] = [input, low, high].map(|part| part.as_chunks::<8>().0);
+        for ((input, low), high) in input.iter().zip(low).zip(high) {
+            for i in 0..8 {
+                sums[i] += input[i] * (low[i] + between * (high[i] - low[i]));
+            }
+        }
+        Some(sums.iter().sum())
+    }
+}
+
+pub struct Resampler {
+    weights: Weights,
     /// Input samples per output sample, by the nominal rates.
     step: f64,
     speed: f64,
@@ -42,15 +88,11 @@ impl Resampler {
     /// rate, a multiple of eight.
     pub fn new(from: u32, to: u32, length: usize) -> Self {
         let step = from as f64 / to as f64;
-        // Going down, the filter has to cut at the new limit and grows accordingly.
-        let cutoff = step.recip().min(1.0);
-        let length = (length as f64 / cutoff).ceil() as usize;
-        let length = length.next_multiple_of(8);
-        let mut input = Vec::with_capacity(2 * length + BLOCK + step as usize + 1);
-        input.resize(length / 2 - 1, 0.0);
+        let weights = Weights::new(from, to, length);
+        let mut input = Vec::with_capacity(4 * weights.reach() + BLOCK + step as usize + 1);
+        input.resize(weights.reach() - 1, 0.0);
         Self {
-            rows: rows(length, cutoff),
-            length,
+            weights,
             step,
             speed: 1.0,
             place: input.len() as f64,
@@ -74,11 +116,12 @@ impl Resampler {
     pub fn convert(&mut self, samples: &[f32], mut out: impl FnMut(f32)) {
         for block in samples.chunks(BLOCK) {
             self.input.extend_from_slice(block);
-            while let Some(sample) = self.next() {
+            while let Some(sample) = self.weights.at(&self.input, self.place) {
                 out(sample);
+                self.place += self.step * self.speed;
             }
             // The filter reaches back half its length.
-            let spent = self.place as usize + 1 - self.length / 2;
+            let spent = self.place as usize + 1 - self.weights.reach();
             self.input.drain(..spent);
             self.place -= spent as f64;
         }
@@ -86,28 +129,7 @@ impl Resampler {
 
     /// The end of the input: hand out what the filter still holds back.
     pub fn finish(&mut self, out: impl FnMut(f32)) {
-        self.convert(&vec![0.0; self.length / 2], out);
-    }
-
-    fn next(&mut self) -> Option<f32> {
-        let whole = self.place as usize;
-        let input = self
-            .input
-            .get(whole + 1 - self.length / 2..=whole + self.length / 2)?;
-        let phase = (self.place - whole as f64) * PHASES as f64;
-        let row = phase as usize;
-        let between = (phase - row as f64) as f32;
-        let (low, high) = self.rows[row * self.length..][..2 * self.length].split_at(self.length);
-        // Eight sums side by side, which the compiler puts into vector registers.
-        let mut sums = [0.0f32; 8];
-        let [input, low, high] = [input, low, high].map(|part| part.as_chunks::<8>().0);
-        for ((input, low), high) in input.iter().zip(low).zip(high) {
-            for i in 0..8 {
-                sums[i] += input[i] * (low[i] + between * (high[i] - low[i]));
-            }
-        }
-        self.place += self.step * self.speed;
-        Some(sums.iter().sum())
+        self.convert(&vec![0.0; self.weights.reach()], out);
     }
 }
 

@@ -5,7 +5,13 @@
 /// Many interfaces hand out two channels with the microphone on one of them. An average of both
 /// would be half as loud as the microphone and carry the hiss of the open input. Others deliver
 /// the same signal twice, the second time upside down, and an average of these would be silence.
+///
+/// Interfaces with more channels have their microphones on the first two, and often what the
+/// computer plays on later ones. Nobody in a call shall hear that, so those are not even looked at.
 pub struct Mixer {
+    /// All channels that the microphone has.
+    count: usize,
+    /// Those that are looked at.
     channels: Vec<Channel>,
     /// Whether nothing but silence has come so far.
     silent: bool,
@@ -32,9 +38,12 @@ const TAKEN_IN: f32 = 2.5e-3;
 const OPPOSED: f32 = -0.6;
 /// The part of the way to its new value that a gain goes in a block of 10 ms.
 const GLIDE: f32 = 0.1;
+/// Channels that may have a microphone.
+const INPUTS: usize = 2;
 
 impl Mixer {
-    pub fn new(channels: usize) -> Self {
+    pub fn new(count: usize) -> Self {
+        let channels = count.min(INPUTS);
         let gain = 1.0 / channels as f32;
         let channel = Channel {
             level: 0.0,
@@ -44,6 +53,7 @@ impl Mixer {
             gain,
         };
         Self {
+            count,
             channels: vec![channel; channels],
             silent: true,
         }
@@ -51,7 +61,7 @@ impl Mixer {
 
     /// Mix `frames`, 10 ms of interleaved samples, into `out`.
     pub fn mix(&mut self, frames: &[f32], out: &mut [f32]) {
-        let count = self.channels.len();
+        let count = self.count;
         if count == 1 {
             out.copy_from_slice(frames);
             return;
@@ -70,7 +80,7 @@ impl Mixer {
             channel.power += 0.02 * (now - channel.power);
         }
         let level = |i: &usize| self.channels[*i].level;
-        let loudest = (0..count)
+        let loudest = (0..self.channels.len())
             .max_by(|a, b| level(a).total_cmp(&level(b)))
             .unwrap_or(0);
         let (top, reference) = (self.channels[loudest].level, self.channels[loudest].power);
@@ -144,6 +154,16 @@ mod tests {
         let nothing = vec![0.0; voice.len()];
         assert!(difference(&mix(&[&voice, &nothing]), &voice) < -100.0);
         assert!(difference(&mix(&[&nothing, &voice, &nothing]), &voice) < -100.0);
+    }
+
+    #[test]
+    fn what_the_computer_plays_on_later_channels_is_never_mixed_in() {
+        let voice = voice(5);
+        let music: Vec<f32> = voice.iter().rev().map(|sample| 2.0 * sample).collect();
+        let nothing = vec![0.0; voice.len()];
+        assert_eq!(mix(&[&voice, &nothing, &music, &music]), voice);
+        // Not even if the microphone is turned off.
+        assert_eq!(mix(&[&nothing, &nothing, &music, &music]), nothing);
     }
 
     #[test]

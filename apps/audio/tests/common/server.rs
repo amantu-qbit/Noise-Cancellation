@@ -162,10 +162,10 @@ fn pactl(arguments: &[&str]) -> String {
 }
 
 /// Plays a sound to an output, again and again, until it is dropped.
-struct Player(Child);
+pub struct Player(Child);
 
 impl Player {
-    fn start(output: &str, sound: Vec<f32>) -> Self {
+    pub fn start(output: &str, sound: Vec<f32>) -> Self {
         let mut player = pacat("--playback", output)
             .stdin(Stdio::piped())
             .spawn()
@@ -268,9 +268,10 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     let listens = || recordings().iter().any(|name| name == "Quell");
     nobody_is_recorded_without_a_reason(&app, "quell_microphone", listens);
     others_hear_the_voice_without_the_noise(&app, "mic", "quell_microphone");
-    app.wait("the loudspeakers are heard", |state| state.live.echo_active);
     a_browser_can_record_it();
     drop(player);
+    app.wait("the loudspeakers are heard", |state| state.live.echo_active);
+    the_echo_is_removed(&app, "speaker", "room", "mic", "quell_microphone");
     assert_eq!(server.defaults(), defaults);
     the_server_is_started_anew(&mut server, &app);
     assert_eq!(server.defaults(), defaults);

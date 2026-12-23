@@ -19,7 +19,7 @@ use crate::state::{
     Choices, Code, Device, Devices, Event, MicrophoneState, Model, Problem, State, Status, LIMITS,
 };
 use crate::trial::{Recording, Take};
-use crate::work::Outlet;
+use crate::work::{Outlet, FRAME};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -79,6 +79,9 @@ pub struct Figures {
     /// Seconds from the callback of the microphone to that of the output, without the delay of
     /// the engine. 0 while nothing is played.
     pub delay: f64,
+    /// Seconds of these by which the microphone is held back, because the echo of the
+    /// loudspeakers comes before it is known what they play.
+    pub held: f64,
     /// Seconds that the engine adds.
     pub engine_delay: f64,
     /// By how much the clock of the microphone is faster than that of the output, as a ratio.
@@ -112,6 +115,8 @@ pub struct Controller {
     names: HashMap<String, String>,
     /// The devices that were the default before.
     usual: [Option<String>; 2],
+    /// By how many frames a microphone had to be held back for the echo of an output.
+    held: HashMap<[String; 2], u32>,
     /// Whether the Quell microphone is being installed or removed, and which of both.
     changing: Option<Change>,
     /// What to do when the state has been told.
@@ -176,6 +181,7 @@ impl Controller {
             seen: None,
             names: HashMap::new(),
             usual: [None, None],
+            held: HashMap::new(),
             changing: None,
             then: Vec::new(),
             input: Slot::default(),
@@ -336,11 +342,11 @@ impl Controller {
         let input = input.ok().flatten().map(|id| (0, Some(id)));
         if let Some((ticket, lost)) = self.open(|c| &mut c.input, input, now) {
             let (sound, id) = (self.sound.clone(), self.input.device());
-            let (model, limit_db) = (self.state.live.model, self.state.live.limit_db);
+            let (method, limit_db) = (self.method(), self.state.live.limit_db);
             self.spawn(
                 |c| &mut c.input,
                 ticket,
-                move || Input::open(&*sound, id, model, limit_db, lost),
+                move || Input::open(&*sound, id, method, limit_db, lost),
             );
         }
 
@@ -354,6 +360,7 @@ impl Controller {
         let listening = number
             .filter(|_| live && self.state.live.listening)
             .zip(ears_free);
+        let overheard = listening.is_some() || (heard.is_some() && heard == ears);
         let speakers = number.filter(|_| self.state.live.echo).zip(ears);
         let some = |(number, id)| (number, Some(id));
 
@@ -379,17 +386,20 @@ impl Controller {
         }
         if let Some((ticket, lost)) = self.open(|c| &mut c.speakers, speakers.map(some), now) {
             let (sound, id) = (self.sound.clone(), self.speakers.device());
+            let pair = [self.input.device(), id.clone()];
+            let held = self.held.get(&pair).copied().unwrap_or(0);
             if let Some(rate) = self.input.item().map(|input| input.rate) {
                 self.spawn(
                     |c| &mut c.speakers,
                     ticket,
-                    move || Loopback::open(&*sound, id, rate, lost),
+                    move || Loopback::open(&*sound, id, rate, held, lost),
                 );
             }
         }
 
         // Tell the worker what is there.
         let watched = self.watched && live;
+        let method = self.method();
         let Some(input) = self.input.item() else {
             return;
         };
@@ -399,11 +409,23 @@ impl Controller {
         input.worker.tidy();
         input.worker.set_limit(self.state.live.limit_db);
         input.worker.set_raw(!live);
+        input.worker.set_overheard(overheard);
         input.worker.set_watched(watched);
         // In the middle of a recording a change would shift one side against the other.
-        if input.model != self.state.live.model && self.recording.is_none() {
-            input.change_model(self.state.live.model, self.state.live.limit_db);
+        if input.method != method && self.recording.is_none() {
+            input.change_method(method, self.state.live.limit_db);
         }
+        if let Some(held) = self.speakers.item().map(|speakers| speakers.echo.held()) {
+            let pair = [self.input.device(), self.speakers.device()];
+            self.held.insert(pair, held);
+        }
+    }
+
+    /// How the sound is to be cleaned. If it cannot be known what the loudspeakers play, their echo
+    /// is not looked for either: that is better for the voice.
+    fn method(&self) -> (Model, bool) {
+        let live = &self.state.live;
+        (live.model, live.echo && self.speakers.problem().is_none())
     }
 
     /// Say what `slot` should hold. If something has to be opened for that, its number is
@@ -538,9 +560,12 @@ impl Controller {
             None => Status::Starting,
         };
         let error = problem.cloned();
+        let removes = self.input.item().is_some_and(|input| input.method.1);
         let live = &mut self.state.live;
         (live.status, live.error) = (status, error);
-        live.echo_active = live.on && self.speakers.number().is_some();
+        let reached = self.speakers.moves()
+            && (self.speakers.item()).is_some_and(|speakers| !speakers.echo.is_missed());
+        live.echo_active = live.on && removes && reached;
     }
 
     /// Tell what the sound looks like, if it is time. That it has nowhere to go does not matter:
@@ -570,10 +595,12 @@ impl Controller {
         let mut shared = lock(&self.shared);
         if let (Some(input), Some(output)) = (self.input.item(), self.main.item()) {
             let gauge = output.gauge();
+            let echo = self.speakers.item().map(|speakers| &speakers.echo);
             shared.figures = Some(Figures {
                 rate: input.rate,
                 load: input.worker.load(),
                 delay: gauge.delay,
+                held: echo.map_or(0, |echo| echo.held()) as f64 * FRAME,
                 engine_delay: input.latency as f64 / input.rate as f64,
                 drift: gauge.drift,
                 gaps: gauge.gaps,

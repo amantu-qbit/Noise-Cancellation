@@ -65,12 +65,14 @@ mod player;
 mod priority;
 #[cfg(target_os = "linux")]
 mod pulse;
+mod reference;
 mod resample;
 mod ring;
 mod scout;
 mod slot;
 mod sound;
 mod state;
+mod timeline;
 mod trial;
 mod work;
 

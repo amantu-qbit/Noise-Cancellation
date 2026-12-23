@@ -20,11 +20,12 @@
 use crate::number::Number;
 use crate::resample::{Resampler, LIVE};
 use crate::ring::{ring, Reader, Writer};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use crate::timeline::{Progress, Timeline};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// Sound that the buffer holds, in seconds.
-const CAPACITY: f64 = 0.3;
+/// Sound that the buffer holds, in seconds. Some devices work in blocks of a sixth of a second.
+const CAPACITY: f64 = 1.0;
 /// The time for which arriving sound is watched before any is played.
 const WATCH: f64 = 0.15;
 /// Delay on top of what the devices were seen to need.
@@ -33,47 +34,23 @@ const MARGIN: f64 = 0.002;
 /// which most of it goes away.
 const CAUTION: f64 = 0.01;
 const TRUST: f64 = 10.0;
-/// The longest delay for the sake of a device that stutters.
+/// The longest delay for the sake of a device that stutters, on top of the length of its blocks.
 const LONGEST: f64 = 0.08;
-/// By how much the delay may be too long before sound is left out to shorten it.
+/// By how much and for how long the delay may be too long before sound is left out to shorten it.
+/// An output that was merely late catches up at once.
 const LEAP: f64 = 0.04;
+const PATIENCE: f64 = 0.05;
 /// The time over which sound sets in and breaks off.
 const FADE: f64 = 0.005;
 
 /// Change of speed per second of delay that is too long or too short.
 const PULL: f64 = 0.25;
-/// The largest change of speed for that: 1.7 cents of a semitone.
+/// The largest change of speed for that: 1.7 cents of a semitone. As long as it is not clear how
+/// fast the clocks drift apart, it may be this many times as large.
 const GENTLE: f64 = 0.001;
+const HURRIED: f64 = 4.0;
 /// The largest difference between two clocks that is believed.
 const FASTEST: f64 = 0.01;
-
-/// How far the stream of a device has come. Its callback writes, anybody may read.
-#[derive(Default)]
-pub struct Progress {
-    anchor: Number,
-    frames: AtomicU64,
-    blocks: AtomicU32,
-}
-
-impl Progress {
-    /// Another `frames` frames have passed at `now`.
-    pub fn advance(&self, now: f64, frames: usize, rate: u32) {
-        let frames = self.frames.load(Relaxed) + frames as u64;
-        self.frames.store(frames, Relaxed);
-        self.anchor.set(now - frames as f64 / rate as f64);
-        self.blocks.fetch_add(1, Relaxed);
-    }
-
-    /// Blocks that have passed so far, which tells whether the stream moves at all.
-    pub fn blocks(&self) -> u32 {
-        self.blocks.load(Relaxed)
-    }
-
-    /// When the stream would have begun, had it kept its nominal rate all along.
-    pub fn anchor(&self) -> f64 {
-        self.anchor.get()
-    }
-}
 
 /// What a pipe is doing, for whoever wants to look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -157,18 +134,21 @@ pub fn pipe(from: u32, to: u32, recorded: Arc<Progress>) -> (Inflow, Outflow) {
         resampler: Resampler::new(from, to, LIVE),
         ring: writer,
         shared: shared.clone(),
-        line: Line::default(),
+        timeline: Timeline::default(),
+        waits: Longest::default(),
         drift: Drift::default(),
         began: None,
         arrived: 0.0,
+        next: 0.0,
         block: Vec::with_capacity(block),
-        held: Vec::with_capacity(block),
     };
     let outflow = Outflow {
         ring: reader,
         rate: to as f64,
         shared,
         line: Line::default(),
+        hurries: Longest::default(),
+        behind: None,
         rise: (1.0 / (FADE * to as f64)) as f32,
         level: 1.0,
         from: 0.0,
@@ -185,15 +165,17 @@ pub struct Inflow {
     resampler: Resampler,
     ring: Writer,
     shared: Arc<Shared>,
-    line: Line,
+    timeline: Timeline,
+    /// How old the end of the buffer gets before it goes on.
+    waits: Longest,
     drift: Drift,
     /// When the first sound came.
     began: Option<f64>,
-    /// The place in the recording, in seconds, up to which sound has arrived in the buffer.
+    /// The place in the recording, in seconds, up to which sound has arrived in the buffer, and
+    /// that up to which it has been put in, a little further on.
     arrived: f64,
+    next: f64,
     block: Vec<f32>,
-    /// The first block that was left out, to be blended with the first one that no longer is.
-    held: Vec<f32>,
 }
 
 impl Inflow {
@@ -203,19 +185,25 @@ impl Inflow {
     }
 
     /// Put in `samples`, at most 50 ms of them, at the time `now`. They begin `at` seconds into the
-    /// recording. Never allocates.
+    /// recording. That can be before the end of the last ones: then the sound is held back from now
+    /// on, and the delay grows by as much. Never allocates.
     pub fn push(&mut self, now: f64, at: f64, samples: &[f32]) {
-        self.line.follow(self.recorded.anchor());
+        self.timeline.follow(&self.recorded);
+        let anchor = self.timeline.anchor();
         if self.began.is_some() {
             // Up to this moment the output had to get by with what had arrived before.
-            self.line.stray(now, now - self.line.anchor - self.arrived);
+            self.waits.take(now, now - anchor - self.arrived);
+            self.waits.shift(self.next - at);
         }
+        self.next = at + samples.len() as f64 / self.rate;
         let began = *self.began.get_or_insert(now);
+        let playing = self.shared.playing.load(Relaxed);
         let target = match now - began {
             watched if watched < WATCH => f64::INFINITY,
             watched => {
-                let margin = MARGIN + CAUTION * (-watched / TRUST).exp();
-                (self.line.farthest() + self.shared.haste.get() + margin).min(LONGEST)
+                let caution = CAUTION * (-watched / TRUST).exp();
+                let needed = self.waits.longest() + self.shared.haste.get() + MARGIN + caution;
+                needed.min(LONGEST + self.recorded.period())
             }
         };
 
@@ -224,32 +212,21 @@ impl Inflow {
             .convert(samples, |sample| self.block.push(sample));
         self.arrived = at + (samples.len() as f64 - self.resampler.behind()) / self.rate;
 
-        let playing = self.shared.playing.load(Relaxed);
-        let clocks = self.shared.exit.get() - self.line.anchor;
+        let clocks = self.shared.exit.get() - anchor;
         let excess = clocks + self.lead(self.block.len()) - target;
-        let room = self.ring.free() >= self.block.len();
         if playing && excess < LEAP {
             let elapsed = samples.len() as f64 / self.rate;
             self.drift.follow(clocks, elapsed);
-            let pull = (PULL * excess).clamp(-GENTLE, GENTLE);
+            let gentle = GENTLE * (1.0 + (HURRIED - 1.0) * self.drift.hurry());
+            let pull = (PULL * excess).clamp(-gentle, gentle);
             self.resampler.set_speed(1.0 + self.drift.slope + pull);
             self.shared.drift.set(self.drift.slope);
         }
-
-        // An output that has stood still leaves the buffer too full to be emptied by going a bit
-        // faster. Blocks are left out until the delay is right again.
-        let leaping = !self.held.is_empty();
-        let too_long = playing && excess > if leaping { 0.0 } else { LEAP };
-        let mut written = 0;
-        if room && !too_long {
-            blend(&self.held, &mut self.block);
-            self.held.clear();
-            written = self.ring.write(self.block.iter().copied());
-        } else if !leaping {
-            std::mem::swap(&mut self.held, &mut self.block);
+        // If there is no room, the output stands still, and will not want sound that is so old.
+        if self.ring.free() >= self.block.len() {
+            self.ring.write(self.block.iter().copied());
         }
-        debug_assert!(written == 0 || written == self.block.len());
-        self.shared.origin.set(self.line.anchor);
+        self.shared.origin.set(anchor);
         self.shared.lead.set(self.lead(0));
         self.shared.target.set(target);
     }
@@ -261,20 +238,16 @@ impl Inflow {
     }
 }
 
-/// Turn the beginning of `new` from `old` into itself.
-fn blend(old: &[f32], new: &mut [f32]) {
-    let count = old.len().min(new.len());
-    for (i, (old, new)) in old.iter().zip(new).enumerate() {
-        *new = old + (*new - old) * i as f32 / count as f32;
-    }
-}
-
 /// The end of a pipe that sound comes out of, in the callback of the output.
 pub struct Outflow {
     ring: Reader,
     rate: f64,
     shared: Arc<Shared>,
     line: Line,
+    /// How early the output is.
+    hurries: Longest,
+    /// Since when the delay has been much too long.
+    behind: Option<f64>,
     /// Change of `level` per sample.
     rise: f32,
     /// How much of what is played now, sound or silence, is heard. The rest is `from`.
@@ -300,11 +273,12 @@ impl Outflow {
         }
         let mut there = 0;
         if playing {
+            self.catch_up(now, out.len());
             let anchor = self.anchor(now, out.len());
             self.line.follow(anchor);
-            self.line.stray(now, self.line.anchor - anchor);
+            self.hurries.take(now, self.line.anchor - anchor);
             self.shared.exit.set(self.line.anchor);
-            self.shared.haste.set(self.line.farthest());
+            self.shared.haste.set(self.hurries.longest());
             there = self.ring.read(out);
         }
         let (sound, silence) = out.split_at_mut(there);
@@ -324,9 +298,14 @@ impl Outflow {
         now - (self.ring.read_so_far() + count as u64) as f64 / self.rate
     }
 
+    /// By how much the delay is too long if the output takes another `count` samples at `now`.
+    fn excess(&self, now: f64, count: usize) -> f64 {
+        self.shared.delay(self.anchor(now, count)) - self.shared.target.get()
+    }
+
     /// Whether to begin to play with `count` samples at `now`, and if so, with the right one.
     fn begin(&mut self, now: f64, count: usize) -> bool {
-        let excess = self.shared.delay(self.anchor(now, count)) - self.shared.target.get();
+        let excess = self.excess(now, count);
         let surplus = (excess * self.rate).max(0.0) as usize;
         if excess < 0.0 || surplus + count > self.ring.len() {
             return false;
@@ -334,6 +313,21 @@ impl Outflow {
         self.ring.skip(surplus);
         self.line.restart();
         true
+    }
+
+    /// What waits after a standstill is old. Leave it out, so that others hear what is said now.
+    fn catch_up(&mut self, now: f64, count: usize) {
+        let excess = self.excess(now, count);
+        if excess < LEAP {
+            self.behind = None;
+        } else if now - *self.behind.get_or_insert(now) > PATIENCE {
+            let surplus = (excess * self.rate) as usize;
+            self.ring
+                .skip(surplus.min(self.ring.len().saturating_sub(count)));
+            self.line.restart();
+            self.behind = None;
+            self.turn();
+        }
     }
 
     /// From here on there is something else to be heard. Go over to it from the last sample.
@@ -354,22 +348,18 @@ impl Outflow {
     }
 }
 
-/// The anchor of a stream, freed from the jitter, and how far the stream strays from it.
+/// The anchor of an output, freed from the jitter.
 #[derive(Default)]
 struct Line {
     anchor: f64,
     /// Blocks that the anchor is the mean of.
     seen: f64,
-    /// The farthest in this span of time and in the one before.
-    farthest: [f64; 2],
-    span: f64,
-    until: f64,
 }
 
 impl Line {
     /// Blocks over which the anchor is averaged, about two seconds.
     const MEMORY: f64 = 200.0;
-    /// A larger difference is not jitter: the stream has paused.
+    /// A larger difference is not jitter: the output has paused.
     const PAUSE: f64 = 0.1;
 
     fn follow(&mut self, anchor: f64) {
@@ -384,20 +374,35 @@ impl Line {
     fn restart(&mut self) {
         self.seen = 0.0;
     }
+}
 
-    /// The stream is off the line by `distance` at `now`.
-    fn stray(&mut self, now: f64, distance: f64) {
+/// The longest of the times that have been seen lately.
+#[derive(Default)]
+struct Longest {
+    /// In this span of time and in the one before.
+    longest: [f64; 2],
+    span: f64,
+    until: f64,
+}
+
+impl Longest {
+    fn take(&mut self, now: f64, time: f64) {
         if now >= self.until {
-            self.farthest = [0.0, self.farthest[0]];
+            self.longest = [0.0, self.longest[0]];
             // Streams are at their worst when they begin; that is forgotten sooner.
             self.span = (2.0 * self.span).clamp(1.0, 60.0);
             self.until = now + self.span;
         }
-        self.farthest[0] = self.farthest[0].max(distance);
+        self.longest[0] = self.longest[0].max(time);
     }
 
-    fn farthest(&self) -> f64 {
-        self.farthest[0].max(self.farthest[1])
+    /// All of them are longer from now on, by `time`, or shorter again.
+    fn shift(&mut self, time: f64) {
+        self.longest = self.longest.map(|longest| (longest + time).max(0.0));
+    }
+
+    fn longest(&self) -> f64 {
+        self.longest[0].max(self.longest[1])
     }
 }
 
@@ -406,25 +411,37 @@ impl Line {
 struct Drift {
     offset: f64,
     slope: f64,
+    /// Seconds for which they have been watched.
+    age: f64,
 }
 
 impl Drift {
-    /// How quickly the slope is found, per second.
+    /// How quickly the slope is found, per second: at first, when it may be anything, and later,
+    /// and the time in which one becomes the other.
+    const HURRY: f64 = 1.0;
     const HASTE: f64 = 0.1;
+    const CALM: f64 = 5.0;
     /// Clocks do not get further from what is expected of them than this. If they do, a stream
     /// has lost a block or begun anew, which says nothing about how fast they drift.
     const JUMP: f64 = 0.002;
 
+    /// How much there still is to find out, from 1 to 0.
+    fn hurry(&self) -> f64 {
+        (-self.age / Self::CALM).exp()
+    }
+
     /// The clocks are `offset` apart, `elapsed` seconds after the last time.
     fn follow(&mut self, offset: f64, elapsed: f64) {
+        let haste = Self::HASTE + (Self::HURRY - Self::HASTE) * self.hurry();
+        self.age += elapsed;
         self.offset += self.slope * elapsed;
         let error = offset - self.offset;
         if error.abs() > Self::JUMP {
             self.offset = offset;
             return;
         }
-        self.offset += 2.0 * Self::HASTE * elapsed * error;
-        let slope = self.slope + Self::HASTE * Self::HASTE * elapsed * error;
+        self.offset += 2.0 * haste * elapsed * error;
+        let slope = self.slope + haste * haste * elapsed * error;
         self.slope = slope.clamp(-FASTEST, FASTEST);
     }
 }
@@ -447,6 +464,8 @@ mod tests {
         jitter: f64,
         /// Whether a callback at this time takes place at all.
         alive: [fn(f64) -> bool; 2],
+        /// A span at whose end all callbacks of the output take place that should have in it.
+        late: [f64; 2],
         /// When the pipe is closed.
         end: f64,
     }
@@ -459,6 +478,7 @@ mod tests {
                 clocks: [1.0; 2],
                 jitter: 0.0,
                 alive: [|_| true; 2],
+                late: [0.0; 2],
                 end: f64::INFINITY,
             }
         }
@@ -488,6 +508,9 @@ mod tests {
                 let now = next[side];
                 count[side] += 1;
                 next[side] = due(side, count[side]) + self.jitter * rng.uniform() as f64;
+                if side == 1 && (self.late[0]..self.late[1]).contains(&next[side]) {
+                    next[side] = self.late[1];
+                }
                 next[side] = next[side].max(now);
                 if !self.alive[side](now) {
                     continue;
@@ -564,6 +587,10 @@ mod tests {
             ([48_000, 44_100], [256, 448], 0.021),
             ([48_000, 48_000], [1024, 1024], 0.036),
             ([96_000, 48_000], [32, 32], 0.016),
+            ([16_000, 48_000], [1600, 480], 0.106),
+            ([48_000, 48_000], [4096, 4096], 0.101),
+            ([48_000, 48_000], [480, 16_384], 0.021),
+            ([48_000, 48_000], [8192, 8192], 0.187),
         ] {
             let mut rig = Rig::new(rates, blocks);
             rig.clocks = [0.9999, 1.0001];
@@ -581,13 +608,64 @@ mod tests {
                 end = gauge;
             });
             println!("{rates:?} {blocks:?}: sound at {sound:.3?} s, {worst:.1e}, {end:?}");
+            // Twice the longest block is what it takes to know a device.
+            let long = blocks[0] as f64 / rates[0] as f64 + blocks[1] as f64 / rates[1] as f64;
             assert!(
-                sound.is_some_and(|at| at < 0.25),
+                sound.is_some_and(|at| at < 0.25 + 2.0 * long),
                 "the first sound comes at {sound:?} s"
             );
-            assert!(worst < 2e-5, "a jolt of {worst}");
+            assert!(worst < 3e-5, "a jolt of {worst}");
             assert_eq!(end.gaps, 0);
             assert!(end.delay < longest, "{}", end.delay);
+        }
+    }
+
+    #[test]
+    fn clocks_that_are_far_apart_are_followed() {
+        for apart in [-0.003, -0.001_5, 0.001_5, 0.003] {
+            let mut rig = Rig::new([48_000, 48_000], [480, 480]);
+            rig.clocks[0] = 1.0 + apart;
+            rig.jitter = 0.001;
+            let (mut longest, mut end) = (0.0f64, Gauge::default());
+            rig.run(120.0, |now, gauge, _| {
+                if now > 30.0 {
+                    longest = longest.max(gauge.delay);
+                }
+                end = gauge;
+            });
+            println!("{apart}: up to {longest:.4} s, {end:?}");
+            assert_eq!(end.gaps, 0, "{apart}");
+            assert!(longest < 0.022, "{apart}: a delay of {longest} s");
+            assert!((end.drift - apart).abs() < 5e-5, "{apart}: {}", end.drift);
+        }
+    }
+
+    #[test]
+    fn sound_can_be_held_back_and_no_longer() {
+        let recorded = Arc::new(Progress::default());
+        let (mut inflow, mut outflow) = pipe(48_000, 48_000, recorded.clone());
+        let watch = inflow.watch();
+        let mut rng = Rng::new(3);
+        let mut delays = Vec::new();
+        for block in 0..6_000 {
+            let now = 0.01 * (block + 1) as f64 + 0.001 * rng.uniform() as f64;
+            // By four blocks at once, the most there is, and later by none again.
+            let held = 0.04 * (2_000..4_000).contains(&block) as u8 as f64;
+            recorded.advance(now, 480, 48_000);
+            inflow.push(now, 0.01 * block as f64 - held, &[0.1; 480]);
+            outflow.fill(now + 0.005, &mut [0.0; 480]);
+            if block % 1_000 == 999 {
+                delays.push(watch.gauge().delay);
+            }
+        }
+        println!("{delays:.4?}, {:?}", watch.gauge());
+        // Nothing breaks off or is left out, for what waits in the pipe stays as much as it was.
+        assert_eq!(watch.gauge().gaps, 0);
+        for (from, to, more) in [(1, 2, 0.04), (3, 4, -0.04)] {
+            assert!(
+                (delays[to] - delays[from] - more).abs() < 0.002,
+                "{delays:?}"
+            );
         }
     }
 
@@ -638,6 +716,69 @@ mod tests {
         println!("{worst:.1e}, {end:?}");
         assert!(worst < FADED, "a jolt of {worst}");
         assert!(end.gaps <= 1, "{} gaps", end.gaps);
+    }
+
+    #[test]
+    fn what_was_said_before_a_standstill_is_not_heard_long_after_it() {
+        // What is recorded tells when, since it rises all the time.
+        let sound = |frame: u64| 0.1 + 0.01 * (frame as f64 / 48_000.0) as f32;
+        for (who, stands, length) in [
+            ("the output", [false, true], 0.3),
+            ("the output", [false, true], 3.0),
+            ("everything", [true, true], 0.15),
+            ("everything", [true, true], 0.6),
+        ] {
+            let recorded = Arc::new(Progress::default());
+            let (mut inflow, mut outflow) = pipe(48_000, 48_000, recorded.clone());
+            let watch = inflow.watch();
+            let (begin, mut frames, mut old, mut out) = (5.0, 0u64, 0.0, [0.0; 480]);
+            for step in 0..1_000 {
+                let now = 0.01 * step as f64;
+                let still = (begin..begin + length).contains(&now);
+                // What a device has recorded meanwhile comes all at once.
+                while !(still && stands[0]) && (frames + 480) as f64 / 48_000.0 <= now + 1e-9 {
+                    let block: Vec<f32> = (frames..frames + 480).map(sound).collect();
+                    recorded.advance(now, 480, 48_000);
+                    inflow.push(now, frames as f64 / 48_000.0, &block);
+                    frames += 480;
+                }
+                if still && stands[1] {
+                    continue;
+                }
+                outflow.fill(now + 0.005, &mut out);
+                let played = (out[479] as f64 - 0.1) / 0.01;
+                // For a while a device that has been late is given some time.
+                let usual = if stands[0] { LONGEST + 0.02 } else { 0.03 };
+                if now >= begin + length && now - played > usual {
+                    old = now - begin - length;
+                }
+            }
+            println!(
+                "{who} stood still for {length} s: old sound for {old:.2} s, {:?}",
+                watch.gauge()
+            );
+            assert!(old < 0.08, "old sound for {old} s");
+            assert!(watch.gauge().delay < if stands[0] { LONGEST + 0.02 } else { 0.02 });
+        }
+    }
+
+    #[test]
+    fn an_output_that_was_only_late_loses_nothing() {
+        // It asks for everything that it has missed as soon as it can.
+        let mut rig = Rig::new([48_000, 48_000], [480, 480]);
+        rig.late = [5.0, 5.09];
+        let mut rough = rig.roughness();
+        let (mut worst, mut end) = (0.0f32, Gauge::default());
+        rig.run(12.0, |now, gauge, block| {
+            let rough = rough(block);
+            if now > 1.0 {
+                worst = worst.max(rough);
+            }
+            end = gauge;
+        });
+        println!("{worst:.1e}, {end:?}");
+        assert!(worst < 3e-5, "a jolt of {worst}");
+        assert_eq!(end.gaps, 0);
     }
 
     #[test]

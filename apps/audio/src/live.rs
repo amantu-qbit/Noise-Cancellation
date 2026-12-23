@@ -2,12 +2,13 @@
 
 use crate::clean::Cleaner;
 use crate::clock;
-use crate::pipe::{pipe, Gauge, Inflow, Progress, Watch};
+use crate::pipe::{pipe, Gauge, Inflow, Watch};
 use crate::ring::Reader;
 use crate::slot::Moving;
 use crate::sound::{capture, odd, Alarm, Begin, Lost, Sound, Source, Stream, Supply, Voice};
 use crate::state::{Model, Problem};
-use crate::work::{engine_rate, Outlet, Part, Speakers, Worker, HANDOVER};
+use crate::timeline::Progress;
+use crate::work::{engine_rate, Echo, Outlet, Part, Speakers, Worker, HANDOVER};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -26,8 +27,8 @@ pub struct Input {
     /// The rate at which the sound is cleaned.
     pub rate: u32,
     pub progress: Arc<Progress>,
-    /// The model that is in use.
-    pub model: Model,
+    /// The model that is in use, and whether it removes echoes.
+    pub method: (Model, bool),
     /// Samples by which the clean sound is behind.
     pub latency: usize,
     /// From when on a recording of the sound is worth keeping.
@@ -42,7 +43,7 @@ impl Input {
     pub fn open(
         sound: &dyn Sound,
         id: String,
-        model: Model,
+        method: (Model, bool),
         limit_db: f32,
         lost: Lost,
     ) -> Result<Self, Problem> {
@@ -56,12 +57,12 @@ impl Input {
         let stream = sound.record(&Source::Microphone(id), Box::new(begin), lost)?;
         let recorded = recorded.ok_or_else(odd)?;
         let (rate, progress) = (engine_rate(recorded.format.rate), recorded.progress.clone());
-        let cleaner = Cleaner::new(rate, model, limit_db).map_err(|_| odd())?;
+        let cleaner = Cleaner::new(rate, method.0, limit_db, method.1).map_err(|_| odd())?;
         Ok(Self {
             _stream: stream,
             rate,
             progress,
-            model,
+            method,
             latency: cleaner.latency(),
             settled: clock::now() + SETTLE,
             worker: Worker::start(recorded, alarm, cleaner, limit_db),
@@ -71,10 +72,10 @@ impl Input {
         })
     }
 
-    /// Go over to another model.
-    pub fn change_model(&mut self, model: Model, limit_db: f32) {
-        self.model = model;
-        if let Ok(cleaner) = Cleaner::new(self.rate, model, limit_db) {
+    /// Go over to another model, or to one that removes echoes, or does not.
+    pub fn change_method(&mut self, method: (Model, bool), limit_db: f32) {
+        self.method = method;
+        if let Ok(cleaner) = Cleaner::new(self.rate, method.0, limit_db, method.1) {
             self.latency = cleaner.latency();
             self.settled = clock::now() + HANDOVER;
             self.worker.give(Part::Cleaner(Some(Box::new(cleaner))));
@@ -131,7 +132,7 @@ impl Input {
 
 impl Moving for Input {
     fn blocks(&self) -> Option<u32> {
-        Some(self.progress.blocks())
+        Some(self.worker.frames())
     }
 }
 
@@ -190,28 +191,42 @@ pub struct Loopback {
     _stream: Stream,
     /// What the worker needs, until it has it.
     speakers: Option<Box<Speakers>>,
+    progress: Arc<Progress>,
+    pub echo: Arc<Echo>,
 }
 
 impl Loopback {
-    /// Record what the output `id` plays, for a microphone whose sound is cleaned at `rate`.
-    pub fn open(sound: &dyn Sound, id: String, rate: u32, lost: Lost) -> Result<Self, Problem> {
-        let mut speakers = None;
+    /// Record what the output `id` plays, for a microphone whose sound is cleaned at `rate` and had
+    /// to be held back by `held` frames the last time.
+    pub fn open(
+        sound: &dyn Sound,
+        id: String,
+        rate: u32,
+        held: u32,
+        lost: Lost,
+    ) -> Result<Self, Problem> {
+        let mut parts = None;
         let begin = |format| {
             let (capture, recorded) = capture(format, Alarm::default());
-            speakers = Some(Box::new(Speakers::new(recorded, rate)));
+            let progress = recorded.progress.clone();
+            parts = Some((Speakers::new(recorded, rate, held), progress));
             capture
         };
         let stream = sound.record(&Source::Speakers(id), Box::new(begin), lost)?;
+        let (speakers, progress) = parts.ok_or_else(odd)?;
         Ok(Self {
             _stream: stream,
-            speakers,
+            echo: speakers.echo(),
+            speakers: Some(Box::new(speakers)),
+            progress,
         })
     }
 }
 
 impl Moving for Loopback {
-    /// On some systems nothing arrives while nothing plays.
+    /// PulseAudio and PipeWire deliver silence while nothing plays. On other systems nothing
+    /// arrives then.
     fn blocks(&self) -> Option<u32> {
-        None
+        cfg!(target_os = "linux").then(|| self.progress.blocks())
     }
 }
