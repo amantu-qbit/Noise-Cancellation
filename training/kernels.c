@@ -205,9 +205,10 @@ static struct block one_block(const struct sizes *z, struct weights w, long inde
 }
 
 /* What the way back has to know of an example: the features, what comes out of
- * the last block and its scale, then every frame of every block. */
+ * the last block and its scale, the memory of every block at the start, then
+ * every frame of every block. */
 struct state {
-    float *features, *x, *scale, *frames;
+    float *features, *x, *scale, *before, *frames;
 };
 
 struct frame {
@@ -221,7 +222,7 @@ static long frame_size(const struct sizes *z) {
 /* How many numbers the state of one example takes. Without a way back two
  * frames are kept, the present one and the one before. */
 long network_state(const struct sizes *z, long keep) {
-    return z->frames * (3 * z->bins + z->bands * (z->dim + 1))
+    return z->frames * (3 * z->bins + z->bands * (z->dim + 1)) + z->blocks * z->bands * z->dim
            + (keep ? z->blocks * z->frames : 2) * frame_size(z);
 }
 
@@ -230,7 +231,8 @@ static struct state open_state(const struct sizes *z, float *all) {
     s.features = all;
     s.x = s.features + z->frames * 3 * z->bins;
     s.scale = s.x + z->frames * z->bands * z->dim;
-    s.frames = s.scale + z->frames * z->bands;
+    s.before = s.scale + z->frames * z->bands;
+    s.frames = s.before + z->blocks * z->bands * z->dim;
     return s;
 }
 
@@ -249,9 +251,11 @@ static struct frame one_frame(const struct sizes *z, struct state s, long index)
     return f;
 }
 
-static void features(const struct sizes *z, const float *RESTRICT spectrum, float *RESTRICT out) {
+/* `carry` holds the usual level and how many frames it is the mean of. */
+static void features(const struct sizes *z, const float *RESTRICT spectrum, float *RESTRICT out,
+                     float *RESTRICT carry) {
     const float hop = (float)(z->bins - 1);
-    float level = 0.0f;
+    float level = carry[0];
     for (long j = 0; j < z->frames; j++, spectrum += 2 * z->bins, out += 3 * z->bins) {
         float sum = 0.0f;
         for (long i = 0; i < z->bins; i++) {
@@ -259,7 +263,7 @@ static void features(const struct sizes *z, const float *RESTRICT spectrum, floa
             out[i] = sqrtf(sqrtf(sqrtf((re * re + im * im) / hop + z->silence)));
             sum += out[i];
         }
-        float step = 1.0f / (float)(j + 1);
+        float step = 1.0f / (carry[1] += 1.0f);
         level += (sum / (float)z->bins - level) * (step > z->level_rate ? step : z->level_rate);
         float all = 1.0f / level, turn = all * sqrtf(1.0f / hop);
 #pragma GCC ivdep
@@ -270,6 +274,7 @@ static void features(const struct sizes *z, const float *RESTRICT spectrum, floa
             out[2 * z->bins + i] = spectrum[2 * i + 1] * of;
         }
     }
+    carry[0] = level;
 }
 
 /* `x` is what goes into the block and becomes what comes out. */
@@ -376,9 +381,11 @@ static long seen(const struct sizes *z, long first, long width, long *low) {
 }
 
 /* `spectrum` is [examples][frames][bins][2]; `out` and `voice` are `ahead`
- * frames shorter. The state is needed again on the way back. */
+ * frames shorter. The states are needed again on the way back. `carry` is what
+ * the audio before left behind: per example the level, the number of frames
+ * so far and the memory of every block. It is brought up to date. */
 void network_forward(const struct sizes *z, const long *widths, float *all, const float *spectrum,
-                     float *out, float *voice, float *states, long keep) {
+                     float *out, float *voice, float *states, float *carry, long keep) {
     const struct weights w = lay_out(z, all);
     const long T = z->frames, B = z->bands, d = z->dim, one = B * d, late = T - z->ahead;
 #pragma omp parallel for schedule(static)
@@ -387,8 +394,10 @@ void network_forward(const struct sizes *z, const long *widths, float *all, cons
         const float *in = spectrum + n * T * z->bins * 2;
         float *to = out + n * late * z->bins * 2, *speaking = voice + n * late;
         float *work = malloc((4 * one + z->hidden * d) * sizeof(float));
-        float *zero = calloc(one, sizeof(float));
-        features(z, in, s.features);
+        float *now = carry + n * (2 + z->blocks * one);
+        features(z, in, s.features, now);
+        now += 2;
+        memcpy(s.before, now, z->blocks * one * sizeof(float));
         for (long j = 0; j < T; j++) memcpy(s.x + j * one, w.encode_bias, one * sizeof(float));
         for (long b = 0, first = 1, low; b < B; first += widths[b++]) {
             long count = seen(z, first, widths[b], &low);
@@ -397,19 +406,19 @@ void network_forward(const struct sizes *z, const long *widths, float *all, cons
                          w.encode + (3 * b + part) * z->reach * d, d, s.x + b * d, one);
         }
         for (long k = 0; k < z->blocks; k++) {
-            const float *last = zero;
+            const float *last = s.before + k * one;
             for (long j = 0; j < T; j++) {
                 struct frame f = one_frame(z, s, keep ? k * T + j : j & 1);
                 block_forward(z, one_block(z, w, k), f, last, s.x + j * one, work);
                 last = f.memory;
             }
+            memcpy(now + k * one, last, one * sizeof(float));
         }
         for (long j = 0; j < T; j++) {
             memcpy(work, s.x + j * one, one * sizeof(float));
             unit(B, d, work, s.x + j * one, s.scale + j * B);
         }
         free(work);
-        free(zero);
 
         const float *x = s.x + z->ahead * one;
         for (long j = 0; j < late; j++) {
@@ -496,7 +505,7 @@ static void example_backward(const struct sizes *z, const long *widths, struct w
     free(gtaps);
 
     float *work = malloc((5 * one + 3 * z->hidden * d) * sizeof(float));
-    float *zero = calloc(one, sizeof(float)), *back = malloc(one * sizeof(float));
+    float *back = malloc(one * sizeof(float));
     for (long j = 0; j < T; j++) {
         memcpy(work, gx + j * one, one * sizeof(float));
         memset(gx + j * one, 0, one * sizeof(float));
@@ -505,13 +514,12 @@ static void example_backward(const struct sizes *z, const long *widths, struct w
     for (long k = z->blocks - 1; k >= 0; k--) {
         memset(back, 0, one * sizeof(float));
         for (long j = T - 1; j >= 0; j--) {
-            const float *last = j ? one_frame(z, s, k * T + j - 1).memory : zero;
+            const float *last = j ? one_frame(z, s, k * T + j - 1).memory : s.before + k * one;
             block_backward(z, one_block(z, w, k), turned + k * z->zones * 3 * d * d, one_frame(z, s, k * T + j),
                            last, gx + j * one, back, one_block(z, grad, k), work);
         }
     }
     free(work);
-    free(zero);
     free(back);
 
     for (long j = 0; j < T; j++) add(one, gx + j * one, grad.encode_bias);

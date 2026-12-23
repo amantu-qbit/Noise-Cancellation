@@ -24,9 +24,9 @@ python train.py data/store runs/one --workers 4 --batch 2
 ```
 
 That takes 40,000 steps of eight examples, a bit under two hours on four cores
-of a 2.1 GHz Xeon. The weights in the crate had 38,000, of which the first
-6,000 went into finding the settings, so this is the same recipe but not the
-very same run.
+of a 2.1 GHz Xeon. The weights in the crate had 38,000, and during the first
+15,000 the settings still changed, so this is the same recipe but not the very
+same run.
 
 The part above 8 kHz is trained last, on a selection of the recordings at
 48 kHz:
@@ -61,14 +61,19 @@ python evaluate.py data/archives "../target/release/quell denoise -q --prime 0 {
 
 ## What it learns from
 
-Every example is mixed on the fly (`data.py`): four seconds of one voice,
+Every scene is mixed on the fly (`data.py`): eight seconds of one voice,
 nearly half of them in a room, under one to three kinds of noise that are
 mostly 3 dB louder to 15 dB quieter than the voice. Besides the recordings
 below there is computed noise: murmur made of many voices, hiss and hum of any
 colour, and strings of clicks, which taught the network more about typing than
 the few recordings of keyboards do. Level, colour, speed and pitch vary, and
-every fourth example is limited to a narrower band, most of those to what a
+every fourth scene is limited to a narrower band, most of those to what a
 telephone carries. A few have no noise, a few no speech.
+
+A step takes four seconds from each of eight streams, in which one scene
+follows the other. What the network remembers goes on from step to step, and
+only two scenes in five begin a new call. Without that, trained on four seconds
+at a time from an empty memory, it got worse the longer it ran.
 
 | Recordings | Used as | Terms |
 | ---------- | ------- | ----- |

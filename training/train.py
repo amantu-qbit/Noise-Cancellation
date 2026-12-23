@@ -31,10 +31,34 @@ import torch
 from torch import nn
 
 import model as network
-from data import Mixer
+from data import SECONDS, Mixer
 from kernels import distance
 
 VALIDATION = 96
+
+
+class Stream:
+    """Audio without end for one place in the batch. Two examples in a row are
+    of one scene, the next two of another one. The network remembers what it
+    heard in the examples before, as it does in a long call, except that some
+    scenes begin a new call."""
+
+    def __init__(self, mixer, seed, place):
+        self.mixer, self.seed, self.place, self.scene = mixer, seed, place, None
+
+    def example(self, step):
+        """The noisy signal, the speech, and whether a new call begins."""
+        number, second = divmod(step + self.place, 2)
+        begins = self.scene is None
+        if begins or not second:
+            # People keep about the same distance to the microphone for a while.
+            usual = np.random.default_rng([self.seed, number // 5, self.place, 1]).uniform(-45, -17)
+            random = np.random.default_rng([self.seed, number, self.place, 2])
+            loudness = float(np.clip(usual + 4 * random.normal(), -48, -14))
+            begins = begins or random.random() < 0.4
+            self.scene = self.mixer.example([self.seed, number, self.place], loudness)
+        part = slice(second * SECONDS * self.mixer.rate, (second + 1) * SECONDS * self.mixer.rate)
+        return self.scene[0][part], self.scene[1][part], begins
 
 
 def hearing(bins, strength, device=None, top=8000):
@@ -52,13 +76,13 @@ def long_spectrum(x, size):
                       normalized=False).transpose(1, 2) * math.sqrt(1 / window.square().sum())
 
 
-def objective(net, noisy, speech, ear=0.0):
+def objective(net, noisy, speech, ear=0.0, carry=None):
     """Loss per example, and the parts of it worth watching."""
     # Loudness is not part of the task: compare at a common level.
     power = speech.square().mean(1, keepdim=True)
     power = torch.where(power > 0, power, noisy.square().mean(1, keepdim=True)) + 1e-12
     spectrum = network.analyse(noisy)
-    estimate, voice = net(spectrum)
+    estimate, voice = net(spectrum, carry)
     frames = estimate.shape[1]
     scale = 1 / power.sqrt()
     target = network.analyse(speech)[:, :frames]
@@ -165,7 +189,9 @@ def run(rank, options):
         step = state["step"]
         smooth = [value.clone() for value in state["net"].values()]
     names = [name for name, _ in net.named_parameters()]
-    mixer = Mixer(options.store)
+    mixer = Mixer(options.store, seconds=2 * SECONDS)
+    streams = [Stream(mixer, options.seed, rank * options.batch + i) for i in range(options.batch)]
+    carry = net.nothing(options.batch)
 
     def save():
         if rank == 0:
@@ -204,12 +230,13 @@ def run(rank, options):
         for optimiser in optimisers:
             for group in optimiser.param_groups:
                 group["lr"] = lr
-        seeds = [[options.seed, step, rank * options.batch + i] for i in range(options.batch)]
-        noisy, speech = map(torch.from_numpy, mixer.batch(seeds))
+        noisy, speech, begins = zip(*(stream.example(step) for stream in streams))
+        noisy, speech = (torch.from_numpy(np.stack(part)) for part in (noisy, speech))
+        carry[torch.tensor(begins)] = 0
         net.zero_grad(set_to_none=False)
         # In pieces, which fit the cache of a processor better.
-        for part in zip(noisy.split(options.piece), speech.split(options.piece)):
-            loss, plain, _ = objective(net, *part, options.ear)
+        for part in zip(noisy.split(options.piece), speech.split(options.piece), carry.split(options.piece)):
+            loss, plain, _ = objective(net, *part[:2], options.ear, part[2])
             (loss.sum() / options.batch).backward()
             total += plain.sum() / options.batch
         average([p.grad for p in parameters], workers)

@@ -30,7 +30,7 @@ import torch
 from torch import nn
 
 import model as network
-from data import Mixer
+from data import SECONDS, Mixer
 from evaluate import load
 from kernels import distance
 from train import hearing
@@ -57,21 +57,26 @@ class Above(nn.Module):
         self.out = nn.Parameter(torch.randn(DIM, len(WIDTHS)) / math.sqrt(DIM))
         self.out_bias = nn.Parameter(torch.ones(len(WIDTHS)))
 
-    def forward(self, levels, known):
+    def forward(self, levels, known, memory=None):
         """[examples, frames, 8] and [examples, frames, READS * dim] -> gains
         for all frames but the last: like the large network, this one is a
-        frame ahead of its output."""
+        frame ahead of its output. `memory` is what the audio before has left
+        behind, and is brought up to date."""
+        memory = torch.zeros(len(levels), DIM) if memory is None else memory
         before = nn.functional.pad(levels[:, :-1], (0, 0, 1, 0))
         told = torch.cat([known, levels, before], -1) @ self.weight + self.bias
-        x = network.recurrence(told, torch.zeros(*told.shape[:2], DIM), self.forget, self.reset)
+        x, last = network.recurrence(told, torch.zeros(*told.shape[:2], DIM), memory.clone(),
+                                     self.forget, self.reset)
+        memory[:] = last.detach()
         return torch.sigmoid(x @ self.out + self.out_bias)[:, 1:]
 
 
-def read(net, mixed):
+def read(net, mixed, carry=None):
     """What the small network is told, from spectra at 48 kHz."""
     low, high = mixed[..., :network.BINS], mixed[..., network.BINS:]
-    known = net.understand(low)[:, -READS:].permute(0, 2, 1, 3).flatten(2)
-    _, level = network.loudness(low)
+    carry = net.nothing(len(mixed)) if carry is None else carry
+    _, level = network.loudness(low, carry[:, :2].clone())
+    known = net.understand(low, carry)[:, -READS:].permute(0, 2, 1, 3).flatten(2)
     power = (high.real.square() + high.imag.square()) / network.HOP
     levels = torch.stack([band.mean(-1) for band in power.split(WIDTHS, -1)], -1)
     return (levels + network.SILENCE) ** 0.125 / level, known
@@ -101,10 +106,10 @@ def rule(net, mixed):
 MIXER = None
 
 
-def start(folder, held_out):
+def start(folder, held_out, seconds):
     global MIXER
     torch.set_num_threads(1)
-    MIXER = Mixer(folder, held_out, RATE)
+    MIXER = Mixer(folder, held_out, RATE, seconds)
 
 
 def examples(seeds):
@@ -137,7 +142,7 @@ def main():
     small = Above(net.dim)
     spawn = multiprocessing.get_context("spawn")
 
-    with spawn.Pool(options.workers, start, (options.store, True)) as pool:
+    with spawn.Pool(options.workers, start, (options.store, True, SECONDS)) as pool:
         held_out = [tuple(map(torch.from_numpy, part)) for part in
                     pool.imap(examples, [[[8, i + k] for k in range(8)] for i in range(0, VALIDATION, 8)])]
 
@@ -152,14 +157,22 @@ def main():
 
     optimiser = torch.optim.AdamW(small.parameters(), lr=3e-3, weight_decay=0.01)
     plan = torch.optim.lr_scheduler.OneCycleLR(optimiser, 3e-3, options.steps, pct_start=0.1)
-    seeds = ([[3, step, i] for i in range(options.batch)] for step in range(options.steps))
+    # As in train.py, two steps in a row are of the same scenes, and what the
+    # networks remember goes on into the next ones, except where a call begins.
+    seeds = ([[3, scene, i] for i in range(options.batch)] for scene in range((options.steps + 1) // 2))
+    carry, memory = net.nothing(options.batch), torch.zeros(options.batch, DIM)
     began, total = time.time(), 0.0
-    with spawn.Pool(options.workers, start, (options.store, False)) as pool:
-        for step, part in enumerate(ahead(pool, seeds), 1):
+    with spawn.Pool(options.workers, start, (options.store, False, 2 * SECONDS)) as pool:
+        halves = ((part, half) for part in ahead(pool, seeds) for half in (0, 1))
+        for step, (part, half) in enumerate(itertools.islice(halves, options.steps), 1):
             mixed, speech, power = map(torch.from_numpy, part)
+            mixed, speech = (x.chunk(2, 1)[half] for x in (mixed, speech))
+            if half == 0:
+                begins = torch.rand(options.batch) < 0.4
+                carry[begins], memory[begins] = 0, 0
             with torch.no_grad():
-                told = read(net, mixed)
-            value = loss(mixed, speech, small(*told), power).mean()
+                told = read(net, mixed, carry)
+            value = loss(mixed, speech, small(*told, memory), power).mean()
             optimiser.zero_grad()
             value.backward()
             nn.utils.clip_grad_norm_(small.parameters(), 1.0)

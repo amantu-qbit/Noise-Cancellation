@@ -3,8 +3,8 @@
 //!
 //! Where the statistical suppressor can only remove noise that is steadier
 //! than speech, the network has learned what speech sounds like, so it also
-//! removes typing, music and other voices in the background. It works on the
-//! same frames. Per frame it
+//! removes typing, barking and music, and softens the murmur of a crowd. It
+//! works on the same frames. Per frame it
 //!
 //! 1. reads the spectrum up to 8 kHz, divided by its usual level, and turns
 //!    each of 32 bands into [`DIM`] numbers;

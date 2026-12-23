@@ -69,19 +69,38 @@ fn quieter_in_pauses(speech: &[f32], before: &[f32], after: &[f32]) -> f32 {
 }
 
 /// Real recordings: a sentence with typing over it. Typing changes as fast
-/// as speech, so only the network can tell them apart.
+/// as speech, so only the network can tell them apart. It has to do so at the
+/// start of a call and also after it has listened to something else.
 #[test]
 fn the_network_removes_typing_from_a_sentence() {
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
     let (spec, noisy) = wav::read_file(format!("{folder}/typing_noisy.wav")).unwrap();
     let (_, clean) = wav::read_file(format!("{folder}/typing_clean.wav")).unwrap();
     let rate = spec.sample_rate;
-    let out = denoise(rate, Config::new(rate), &noisy);
-    let (before, after) = (snr_db(&clean, &noisy), snr_db(&clean, &out));
-    let quieter = quieter_in_pauses(&clean, &noisy, &out);
-    println!("SNR {before:.1} -> {after:.1} dB, pauses {quieter:.1} dB quieter");
-    assert!(after > before + 6.0, "SNR {before:.1} -> {after:.1} dB");
-    assert!(quieter > 15.0, "pauses only {quieter:.1} dB quieter");
+    let mut rng = Rng::new(17);
+    let minute = rate as usize * 60;
+    let (speech, hiss) = (
+        speech_like(&mut rng, rate, minute),
+        pink_noise(&mut rng, minute, 0.1),
+    );
+    let mut call = noisy.clone();
+    call.extend(mix_at_snr(&speech, &hiss, 5.0));
+    let late = call.len();
+    call.extend(&noisy);
+    let out = denoise(rate, Config::new(rate), &call);
+    for (when, out) in [("at once", &out[..noisy.len()]), ("later", &out[late..])] {
+        let (before, after) = (snr_db(&clean, &noisy), snr_db(&clean, out));
+        let quieter = quieter_in_pauses(&clean, &noisy, out);
+        println!("{when}: SNR {before:.1} -> {after:.1} dB, pauses {quieter:.1} dB quieter");
+        assert!(
+            after > before + 6.0,
+            "{when}: SNR {before:.1} -> {after:.1} dB"
+        );
+        assert!(
+            quieter > 15.0,
+            "{when}: pauses only {quieter:.1} dB quieter"
+        );
+    }
 }
 
 #[test]

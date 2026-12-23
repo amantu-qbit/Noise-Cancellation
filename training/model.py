@@ -50,23 +50,26 @@ def synthesise(spectrum, hop=HOP):
     return out.flatten(-2)
 
 
-def loudness(spectrum):
+def loudness(spectrum, carry):
     """|X| ** 0.25 for every frequency, and the running mean of that. The mean
-    starts as the plain one of what there was so far."""
+    starts as the plain one of what there was so far. `carry` holds the mean
+    and the number of frames before these, and is brought up to date."""
     real, imag = spectrum.real, spectrum.imag
     power = (real * real + imag * imag) / HOP + SILENCE
     root = power.sqrt().sqrt().sqrt()
-    mean, means = 0, []
-    for frame, now in enumerate(root.mean(-1).unbind(1)):
-        mean = mean + (now - mean) * max(1 / (frame + 1), LEVEL_RATE)
+    (mean, frames), means = carry.clone().unbind(-1), []
+    for now in root.mean(-1).unbind(1):
+        frames = frames + 1
+        mean = mean + (now - mean) * (1 / frames).clamp(min=LEVEL_RATE)
         means.append(mean)
+    carry[:] = torch.stack([mean, frames], -1).detach()
     return root, torch.stack(means, 1).unsqueeze(-1)
 
 
-def features(spectrum):
+def features(spectrum, carry):
     """Magnitude, real and imaginary part, all with the range of |X| ** 0.25
     and divided by the running mean of that magnitude: loudness drops out."""
-    root, level = loudness(spectrum)
+    root, level = loudness(spectrum, carry)
     turn = math.sqrt(1 / HOP) / (root**3 * level)
     return torch.cat([root / level, spectrum.real * turn, spectrum.imag * turn], dim=-1)
 
@@ -76,18 +79,18 @@ def unit(x):
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
 
 
-def recurrence(u, x, forget, reset):
+def recurrence(u, x, memory, forget, reset):
     """A memory that takes in some of u in every frame and lets some of itself
     out in the place of x: x is [..., frames, channels], u has three times as
-    many channels."""
-    memory, out = torch.zeros_like(x[..., 0, :]), []
+    many channels. Returns the memory after the last frame as well."""
+    out = []
     for now, told in zip(x.unbind(-2), u.unbind(-2)):
         fresh, keep, show = told.chunk(3, -1)
         keep = torch.sigmoid(keep + forget * memory)
         show = torch.sigmoid(show + reset * memory)
         memory = keep * memory + (1 - keep) * fresh
         out.append(show * memory + (1 - show) * now)
-    return torch.stack(out, -2)
+    return torch.stack(out, -2), memory
 
 
 class Bands(nn.Module):
@@ -144,10 +147,10 @@ class Memory(nn.Module):
         self.forget = nn.Parameter(torch.zeros(dim))
         self.reset = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, x):
+    def forward(self, x, memory):
         n, b, t, d = x.shape
         told = unit(x).reshape(n, self.zones, -1, d) @ self.weight
-        return recurrence(told.view(n, b, t, 3 * d) + self.bias, x, self.forget, self.reset)
+        return recurrence(told.view(n, b, t, 3 * d) + self.bias, x, memory, self.forget, self.reset)
 
 
 class Suppressor(nn.Module):
@@ -188,38 +191,49 @@ class Suppressor(nn.Module):
             bands=BANDS, reach=reach, widest=max(WIDTHS), dim=dim, blocks=blocks, hidden=hidden,
             groups=groups, zones=zones, taps=taps, age=self.age, ahead=ahead, silence=SILENCE, level_rate=LEVEL_RATE)
 
-    def understand(self, spectrum):
+    def nothing(self, examples):
+        """What the audio before has left behind when there was none: the usual
+        level, the number of frames so far, and the memory of every block."""
+        return torch.zeros(examples, 2 + self.options["blocks"] * BANDS * self.dim, device=self.voice.device)
+
+    def understand(self, spectrum, carry=None):
         """What the network knows about every band after the last block:
         [examples, bands, frames, dim]."""
         n, t, _ = spectrum.shape
-        f = nn.functional.pad(features(spectrum), (0, 1))
+        carry = self.nothing(n) if carry is None else carry
+        f = nn.functional.pad(features(spectrum, carry[:, :2]), (0, 1))
         f = f.index_select(-1, self.gather.flatten()).view(n * t, BANDS, -1).transpose(0, 1)
         x = self.encode(f.contiguous()).view(BANDS, n, t, self.dim).transpose(0, 1).contiguous()
-        for block in self.blocks:
-            x = block(x)
+        memories = carry[:, 2:].view(n, -1, BANDS, self.dim).unbind(1)
+        for mix, remember, memory in zip(self.blocks[::2], self.blocks[1::2], memories):
+            x, last = remember(mix(x), memory.clone())
+            memory[:] = last.detach()
         return unit(x)
 
-    def coefficients(self, spectrum):
+    def coefficients(self, spectrum, carry=None):
         """Filter taps [examples, frames, bins 1.., taps] (complex) and the
         voice activity [examples, frames] as a logit."""
         n, t, _ = spectrum.shape
-        x = self.understand(spectrum)
+        x = self.understand(spectrum, carry)
         voice = torch.einsum("nbtd,bd->nt", x, self.voice) / BANDS + self.voice_bias
         y = self.decode(x.transpose(0, 1).reshape(BANDS, n * t, self.dim))
         y = y.view(BANDS, n * t, -1, 2 * self.taps).transpose(1, 2).flatten(0, 1)
         y = y.index_select(0, self.scatter).permute(1, 0, 2).reshape(n, t, BINS - 1, self.taps, 2)
         return torch.view_as_complex(y.contiguous()), voice
 
-    def forward(self, spectrum):
+    def forward(self, spectrum, carry=None):
         """Returns the speech and the voice activity (a logit), `ahead` frames
-        shorter than the input: frame i needs frame i + ahead of the input."""
+        shorter than the input: frame i needs frame i + ahead of the input.
+        `carry` is what the audio before has left behind, see `nothing`, and
+        is brought up to date."""
         whole = all(size % 16 == 0 for size in (BANDS, self.sizes["hidden"], self.dim // self.sizes["groups"]))
         if whole and spectrum.device.type == "cpu":
-            return kernels.network(self.sizes, WIDTHS, spectrum, self.parameters())
-        return self.plain(spectrum)
+            carry = self.nothing(len(spectrum)) if carry is None else carry
+            return kernels.network(self.sizes, WIDTHS, spectrum, carry, self.parameters())
+        return self.plain(spectrum, carry)
 
-    def plain(self, spectrum):
-        taps, voice = self.coefficients(spectrum)
+    def plain(self, spectrum, carry=None):
+        taps, voice = self.coefficients(spectrum, carry)
         out = 0
         for tap in range(self.taps):
             age = tap + self.age

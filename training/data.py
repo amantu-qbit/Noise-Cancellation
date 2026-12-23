@@ -1,7 +1,6 @@
 """Builds training examples on the fly: speech, rooms, noise, levels, bands.
 
-Nothing is stored. An example depends only on the seed it is asked for, so a
-run that stops can go on exactly where it was.
+Nothing is stored: an example depends only on the seed it is asked for.
 """
 
 import collections
@@ -60,13 +59,13 @@ def level(x):
 class Mixer:
     """Mixes the stores in a folder, all of which hold audio at `rate`."""
 
-    def __init__(self, folder, held_out=False, rate=16000):
+    def __init__(self, folder, held_out=False, rate=16000, seconds=SECONDS):
         folder = pathlib.Path(folder)
-        self.rate, self.length = rate, SECONDS * rate
+        self.rate, self.length = rate, seconds * rate
         # Sources are made a little longer than an example, because changing
         # the pitch shortens some of them, and long enough for the response of
         # a room to end.
-        self.work = scipy.fft.next_fast_len(self.length + rate, real=True)
+        self.work = scipy.fft.next_fast_len(self.length * 5 // 4, real=True)
         self.speech, weights = [], []
         for name, weight in SPEECH.items():
             if (folder / f"{name}.npz").exists():
@@ -226,8 +225,9 @@ class Mixer:
 
     # Examples --------------------------------------------------------------
 
-    def example(self, seed):
-        """Returns the noisy signal and the speech in it."""
+    def example(self, seed, loudness=None):
+        """Returns the noisy signal and the speech in it. `loudness` is that
+        of the speech, in dB below the largest value a recording can hold."""
         random = np.random.default_rng(seed)
         speech = np.zeros(self.length, np.float32)
         if random.random() > 0.06:
@@ -247,7 +247,9 @@ class Mixer:
         # Bring the whole to a level found in calls and recordings.
         reference = power if power > 0 else level(noisy)
         if reference > 0:
-            gain = 10 ** (random.uniform(-48, -14) / 20) / np.sqrt(reference)
+            if loudness is None:
+                loudness = random.uniform(-48, -14)
+            gain = 10 ** (loudness / 20) / np.sqrt(reference)
             gain = min(gain, 1 / (np.abs(speech).max() + 1e-9))
             # Whatever is louder than a recording can hold is cut off.
             speech, noisy = speech * gain, np.clip(noisy * gain, -1, 1)

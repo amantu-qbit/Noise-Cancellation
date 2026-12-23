@@ -56,7 +56,7 @@ def _run(function, *arguments):
 
 class _Network(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, sizes, widths, keep, spectrum, weights):
+    def forward(ctx, sizes, widths, keep, spectrum, carry, weights):
         n, frames, bins = spectrum.shape
         z = ctypes.byref(Sizes(examples=n, frames=frames, bins=bins, **sizes))
         widths = (ctypes.c_long * len(widths))(*widths)
@@ -64,7 +64,7 @@ class _Network(torch.autograd.Function):
         out = torch.empty(n, frames - sizes["ahead"], bins, 2)
         voice = torch.empty(n, frames - sizes["ahead"])
         states = torch.empty(n * _LIB.network_state(z, ctypes.c_long(keep)))
-        _run("network_forward", z, widths, weights, spectrum, out, voice, states, int(keep))
+        _run("network_forward", z, widths, weights, spectrum, out, voice, states, carry, int(keep))
         if keep:
             ctx.save_for_backward(weights, spectrum, states)
             ctx.shape = z, widths
@@ -76,14 +76,15 @@ class _Network(torch.autograd.Function):
         gradient = torch.empty_like(weights)
         _run("network_backward", *ctx.shape, weights, spectrum, states, of_out.contiguous(),
              of_voice.contiguous(), gradient)
-        return None, None, None, None, gradient
+        return None, None, None, None, None, gradient
 
 
-def network(sizes, widths, spectrum, parameters):
+def network(sizes, widths, spectrum, carry, parameters):
     """The same as `Suppressor.plain` in model.py."""
+    assert spectrum.dtype == torch.complex64 and carry.dtype == torch.float32
     weights = torch.cat([p.flatten() for p in parameters])
     keep = torch.is_grad_enabled() and weights.requires_grad
-    out, voice = _Network.apply(sizes, widths, keep, spectrum, weights)
+    out, voice = _Network.apply(sizes, widths, keep, spectrum, carry, weights)
     return torch.view_as_complex(out), voice
 
 

@@ -20,6 +20,12 @@ def compare(name, fast, slow, inputs):
     assert max(errors) < 1e-4, name
 
 
+def after(function, spectrum, carry):
+    """The results, and what is left behind, after audio that left `carry`."""
+    carry = carry.clone()
+    return *function(spectrum, carry), carry
+
+
 def main():
     torch.manual_seed(1)
     sound = torch.randn(3, 60 * model.HOP) * torch.logspace(-3, -1, 60 * model.HOP)
@@ -30,7 +36,10 @@ def main():
         with torch.no_grad():
             for weight in net.parameters():
                 weight += 0.02 * torch.randn_like(weight)
-        compare(f"network {options}", lambda: net(spectrum), lambda: net.plain(spectrum), list(net.parameters()))
+        carry = 0.5 * torch.randn_like(net.nothing(3))
+        carry[:, :2] = torch.tensor([[0.0, 0.0], [0.3, 50.0], [0.2, 9000.0]])
+        compare(f"network {options}", lambda: after(net, spectrum, carry),
+                lambda: after(net.plain, spectrum, carry), list(net.parameters()))
         with torch.no_grad():
             out, wanted = net(spectrum)[0], net.plain(spectrum)[0]
             assert (out - wanted).abs().max() < 1e-4 * wanted.abs().max(), "without gradients"
