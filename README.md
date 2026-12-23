@@ -31,11 +31,11 @@ Quell is meant as a self-hosted alternative to Krisp's noise cancellation.
 
 - **Noise goes, steady or not.** Fans, traffic and hiss, but also typing,
   clatter, barking and music behind somebody who speaks. In the tests below,
-  typing got 27 dB quieter between words, everyday sounds 23 dB and music 26
+  typing got 26 dB quieter between words, everyday sounds 22 dB and music 27
   dB.
 - **The murmur of a whole room goes too**: the café of the benchmark below,
   which the network had never heard, got 30 dB quieter between words. A handful
-  of people who can be told apart become quieter, but not by much, some 12 dB
+  of people who can be told apart become quieter, but not by much, some 11 dB
   in the pauses.
 - **One other person talking nearby stays.** To Quell that is speech like any
   other. Krisp sells the removal of such voices as background voice
@@ -377,9 +377,10 @@ speech closer to the original in every column. In PESQ it is ahead on the
 common benchmark, on everyday sounds and in murmur, and level on typing and
 music, for about an eighth of the CPU time. RNNoise's current model makes the
 pauses quieter still, by some 10 dB with typing, clatter and music. On the
-steady noise of the benchmark, Quell's statistical model scores as well as its
-network, at half the delay. With the same limit of 24 dB on how far noise is
-turned down, the network's speech scores highest there by all three measures.
+steady noise of the benchmark, Quell's statistical model scores nearly as well
+as its network, at half the delay. With the same limit of 24 dB on how far
+noise is turned down, the network's speech scores highest there by all three
+measures.
 
 Listening quality as PESQ predicts it, from 1 to 4.6:
 
@@ -387,10 +388,10 @@ Listening quality as PESQ predicts it, from 1 to 4.6:
 | -------------------------- | ---------------- | -------- | --------------- | -------- | -------- |
 | Noisy input                | 1.97             | 1.31     | 1.73            | 1.69     | 1.35     |
 | RNNoise, original model    | 2.31             | 1.57     | 1.91            | 1.77     | 1.41     |
-| RNNoise, 2024 model        | 2.14             | 2.25     | 2.32            | **2.17** | 1.42     |
+| RNNoise, 2024 model        | 2.14             | **2.25** | 2.32            | **2.17** | 1.42     |
 | Quell, statistical         | 2.35             | 1.28     | 1.69            | 1.72     | 1.37     |
-| Quell, neural              | 2.36             | **2.26** | **2.42**        | 2.15     | **1.52** |
-| Quell, neural, 24 dB limit | **2.56**         | 1.87     | 2.22            | 2.04     | **1.52** |
+| Quell, neural              | 2.40             | 2.23     | **2.39**        | 2.16     | 1.49     |
+| Quell, neural, 24 dB limit | **2.57**         | 1.86     | 2.21            | 2.02     | **1.52** |
 
 Speech against everything else that is left, SI-SDR in dB:
 
@@ -400,8 +401,8 @@ Speech against everything else that is left, SI-SDR in dB:
 | RNNoise, original model    | 13.1             | 11.5     | 10.9            | 7.8      | 4.2     |
 | RNNoise, 2024 model        | 12.3             | 12.5     | 12.5            | 10.5     | -0.3    |
 | Quell, statistical         | 16.0             | 9.8      | 10.4            | 8.1      | 4.4     |
-| Quell, neural              | 15.8             | 15.6     | 15.3            | 12.4     | 5.0     |
-| Quell, neural, 24 dB limit | **16.1**         | **15.7** | **15.4**        | **12.5** | **5.3** |
+| Quell, neural              | 16.1             | 16.0     | 15.7            | **12.5** | 4.9     |
+| Quell, neural, 24 dB limit | **16.3**         | **16.1** | **15.8**        | **12.5** | **5.3** |
 
 Intelligibility, STOI from 0 to 1:
 
@@ -411,8 +412,8 @@ Intelligibility, STOI from 0 to 1:
 | RNNoise, original model    | 0.919            | 0.817     | 0.855           | 0.827     | 0.723     |
 | RNNoise, 2024 model        | 0.891            | 0.854     | 0.854           | 0.843     | 0.620     |
 | Quell, statistical         | 0.905            | 0.777     | 0.837           | 0.847     | 0.718     |
-| Quell, neural              | 0.907            | **0.866** | **0.887**       | 0.860     | 0.732     |
-| Quell, neural, 24 dB limit | **0.921**        | 0.853     | 0.879           | **0.868** | **0.740** |
+| Quell, neural              | 0.910            | **0.867** | **0.887**       | 0.861     | 0.728     |
+| Quell, neural, 24 dB limit | **0.922**        | 0.853     | 0.880           | **0.868** | **0.737** |
 
 On the benchmark and in murmur the untouched input scores as high as anything:
 going by these measures, taking the noise away there makes speech more pleasant
@@ -425,19 +426,25 @@ By how many dB the pauses between words got quieter:
 | RNNoise, original model    | 28               | 19     | 14              | 8      | 1      |
 | RNNoise, 2024 model        | **32**           | **36** | **33**          | **36** | 8      |
 | Quell, statistical         | 17               | 3      | 3               | 2      | 3      |
-| Quell, neural              | **32**           | 27     | 23              | 26     | **12** |
-| Quell, neural, 24 dB limit | 26               | 20     | 18              | 19     | 10     |
+| Quell, neural              | 31               | 26     | 22              | 27     | **11** |
+| Quell, neural, 24 dB limit | 25               | 20     | 17              | 19     | 10     |
 
 Speech that is clean already should come out as it went in. That is not quite
 so for any of them: on 69 clean sentences of the common benchmark PESQ is 3.99
 for RNNoise's original model, 3.09 for its 2024 model, 4.04 for Quell's
-statistical model, and 3.56 for its network or 3.99 with the 24 dB limit.
+statistical model, and 3.86 for its network or 4.13 with the 24 dB limit.
 
 That limit (`--attenuation 24`, or `attenuation_db=24` in a request) is the one
 the statistical model has by default. It leaves the faintest sounds in place,
 which is kinder to speech where there is little noise, but typing and music
 stay audible in the background. The network's own default of 60 dB is meant for
 noisy callers; for quiet ones the lower limit is the better choice.
+
+Speech that sets in after a pause begins softly. After ten seconds in a quiet
+room (white or pink noise at -60 dBFS) the first tenth of a second comes out 6
+to 7 dB quieter with Quell's network, 6 to 9 dB with RNNoise's 2024 model, and
+1 to 3 dB with the other two. Over the first second as a whole hardly anything
+is missing with any.
 
 On the machine above, a 48 kHz frame takes RNNoise's original model 49 µs, its
 2024 model 197 µs, and Quell 23 µs with the network and 12 µs without.
@@ -484,7 +491,7 @@ target/release/quell eval --clean clean.wav --noisy noisy.wav
 
 - Removing other voices near the speaker, which needs a network that knows
   whose voice to keep.
-- More training: the shipped weights come from about three hours of a four-core
+- More training: the shipped weights come from about four hours of a four-core
   CPU.
 - Timing on ARM hardware.
 

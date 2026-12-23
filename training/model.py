@@ -27,10 +27,10 @@ BANDS = len(WIDTHS)
 # Power below this counts as silence (full scale is 1).
 SILENCE = 1e-9
 # The level is a mean over about two seconds, of all frames but those that are
-# on average quieter than this, noise at -78 dB: an idle line says nothing about
-# how loud somebody is who talks next.
+# on average quieter than this, white noise at -62 dB: an idle line or a quiet
+# room says nothing about how loud somebody is who talks next.
 LEVEL_RATE = 0.005
-QUIET = 0.1
+QUIET = 0.16
 
 
 def window(size=2 * HOP, device=None):

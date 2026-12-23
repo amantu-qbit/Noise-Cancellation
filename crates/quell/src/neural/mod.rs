@@ -62,10 +62,10 @@ const SILENCE: f32 = 1e-9;
 /// `1 / sqrt(160)` at 160 samples per hop.
 const INPUT_SCALE: f32 = 160.0;
 /// The level is a mean over about two seconds, of all frames but those that
-/// are on average quieter than this, noise at -78 dBFS: an idle line says
-/// nothing about how loud somebody is who talks next.
+/// are on average quieter than this, white noise at -62 dBFS: an idle line
+/// or a quiet room says nothing about how loud somebody is who talks next.
 const LEVEL_RATE: f32 = 0.005;
-const QUIET: f32 = 0.1;
+const QUIET: f32 = 0.16;
 
 /// The complex filters come as separate runs of real and imaginary parts,
 /// one of each per tap.

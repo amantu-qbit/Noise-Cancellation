@@ -24,8 +24,8 @@ python train.py data/store runs/one --workers 4 --batch 2
 ```
 
 That takes 40,000 steps of eight examples, a bit under two hours on four cores
-of a 2.1 GHz Xeon. The weights in the crate had 42,000, and during the first
-31,000 the recipe still changed, so this is the same recipe but not the very
+of a 2.1 GHz Xeon. The weights in the crate had 54,000, and during the first
+42,000 the recipe still changed, so this is the same recipe but not the very
 same run.
 
 The part above 8 kHz is trained last, on a selection of the recordings at
@@ -62,15 +62,17 @@ python evaluate.py data/archives "../target/release/quell denoise -q --prime 0 {
 
 ## What it learns from
 
-Every scene is mixed on the fly (`data.py`): eight seconds of one voice,
-nearly half of them in a room, under one to three kinds of noise that are
-mostly 3 dB louder to 15 dB quieter than the voice. Besides the recordings
-below there is computed noise: murmur made of many voices, hiss and hum of any
-colour, that of a voice included, and strings of clicks, because recordings of
-keyboards are few. Level, colour, speed and pitch vary, and every fourth scene
-is limited to a narrower band, most of those to what a telephone carries. In
-every tenth somebody blows into the microphone, or it is off for a while. A few
-have no noise, a few no speech.
+Every scene is mixed on the fly (`data.py`): eight seconds of one voice, nearly
+half of them in a room, under one to three kinds of noise that are mostly 3 dB
+louder to 15 dB quieter than the voice. In every fourth scene the room is quiet
+instead, with noise 20 to 45 dB below the voice, and in some the voice only
+begins after several seconds, like that of somebody who has been listening.
+Besides the recordings below there is computed noise: murmur made of many
+voices, hiss and hum of any colour, that of a voice included, and strings of
+clicks, because recordings of keyboards are few. Level, colour, speed and pitch
+vary, and every fourth scene is limited to a narrower band, most of those to
+what a telephone carries. In every tenth somebody blows into the microphone, or
+it is off for a while. A few have no noise, a few no speech.
 
 A step takes four seconds from each of eight streams, in which one scene
 follows the other. What the network remembers goes on from step to step, and

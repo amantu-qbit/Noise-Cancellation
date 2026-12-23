@@ -1,5 +1,7 @@
 """Compares kernels.c and its gradients with plain PyTorch: python kernels_test.py"""
 
+from unittest import mock
+
 import torch
 
 import kernels
@@ -26,18 +28,30 @@ def after(function, spectrum, carry):
     return *function(spectrum, carry), carry
 
 
+def distance_to_kinks(net, spectrum, carry):
+    """How close anything comes to -3 or 3, where the slope of hardswish jumps."""
+    bend = torch.nn.functional.hardswish
+    with mock.patch.object(torch.nn.functional, "hardswish", side_effect=bend) as calls:
+        with torch.no_grad():
+            net.plain(spectrum, carry.clone())
+    return min(float((call.args[0].abs() - 3).abs().min()) for call in calls.call_args_list)
+
+
 def main():
     torch.manual_seed(1)
     sound = torch.randn(3, 60 * model.HOP) * torch.logspace(-5, -1, 60 * model.HOP)
     spectrum = model.analyse(sound)
     for options in ({}, dict(dim=64, blocks=1, groups=1, taps=2, ahead=2),
                     dict(blocks=2, hidden=16, zones=1, taps=5, ahead=0)):
-        net = model.Suppressor(**options)
-        with torch.no_grad():
-            for weight in net.parameters():
-                weight += 0.02 * torch.randn_like(weight)
-        carry = 0.5 * torch.randn_like(net.nothing(3))
-        carry[:, :2] = torch.tensor([[0.0, 0.0], [0.3, 50.0], [0.2, 9000.0]])
+        near = 0.0
+        while near < 1e-5:  # there, rounding decides which slope each of the two takes
+            net = model.Suppressor(**options)
+            with torch.no_grad():
+                for weight in net.parameters():
+                    weight += 0.02 * torch.randn_like(weight)
+            carry = 0.5 * torch.randn_like(net.nothing(3))
+            carry[:, :2] = torch.tensor([[0.0, 0.0], [0.3, 50.0], [0.2, 9000.0]])
+            near = distance_to_kinks(net, spectrum, carry)
         compare(f"network {options}", lambda: after(net, spectrum, carry),
                 lambda: after(net.plain, spectrum, carry), list(net.parameters()))
         with torch.no_grad():

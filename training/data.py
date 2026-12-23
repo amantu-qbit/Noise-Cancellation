@@ -235,6 +235,9 @@ class Mixer:
         speech = np.zeros(self.length, np.float32)
         if random.random() > 0.06:
             speech = self.talk(random, self.work)
+            if random.random() < 0.15:  # after listening for a while
+                first = random.integers(1, self.length * 11 // 16)
+                speech = np.concatenate([np.zeros(first, np.float32), speech[:-first]])
             speech = self.shape(random, speech, self.room(random, 0.45),
                                 random.uniform(0.88, 1.14) if random.random() < 0.6 else 1.0, 6)
         power = level(speech)
@@ -244,7 +247,9 @@ class Mixer:
                 noise += self.noise(random)
         loud = level(noise)
         if power > 0 and loud > 0:
-            snr = np.clip(random.normal(6, 9), -10, 35)
+            # Every fourth voice is in a quiet room.
+            quiet = random.random() < 0.25
+            snr = random.uniform(20, 45) if quiet else np.clip(random.normal(6, 9), -10, 35)
             noise *= np.sqrt(power / loud) * 10 ** (-snr / 20)
         noisy = speech + noise
         # Bring the whole to a level found in calls and recordings.

@@ -104,8 +104,9 @@ fn the_network_removes_typing_from_a_sentence() {
 }
 
 /// On a telephone line on which nobody talks the last bit flickers, or stays
-/// at the smallest value that the code has. Whoever says something then is not
-/// to be taken for a sudden noise, because it is so much louder than before.
+/// at the smallest value that the code has, and a quiet room hisses a little.
+/// Whoever says something then is not to be taken for a sudden noise, because it
+/// is so much louder than before.
 #[test]
 fn an_idle_line_does_not_make_the_next_words_quiet() {
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/typing_clean.wav");
@@ -116,9 +117,11 @@ fn an_idle_line_does_not_make_the_next_words_quiet() {
     let flicker: Vec<f32> = (0..rate * 10)
         .map(|_| (rng.range(-1.5, 1.5)).round() * bit)
         .collect();
+    let hiss = white_noise(&mut rng, rate as usize * 10, 0.0005);
     for (what, idle) in [
         ("flicker", flicker),
         ("a constant", vec![8.0 * bit; rate as usize * 10]),
+        ("a quiet room", hiss),
     ] {
         let mut call = sentence.clone();
         call.extend(idle);
