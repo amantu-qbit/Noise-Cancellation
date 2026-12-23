@@ -4,7 +4,7 @@
 //!
 //! | Endpoint            | Purpose                                              |
 //! |---------------------|------------------------------------------------------|
-//! | `GET /v1/stream`    | WebSocket: raw PCM in, cleaned PCM out, 20 ms behind |
+//! | `GET /v1/stream`    | WebSocket: raw audio in, cleaned audio out           |
 //! | `POST /v1/denoise`  | Upload a WAV file or raw PCM, receive it cleaned     |
 //! | `GET /v1/info`      | Version, limits, models and formats as JSON          |
 //! | `GET /healthz`      | Liveness probe                                       |
@@ -40,7 +40,7 @@ use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 
-pub use config::ServerConfig;
+pub use config::{ServerConfig, STREAMS_PER_THREAD};
 pub use error::ApiError;
 pub use params::SampleFormat;
 

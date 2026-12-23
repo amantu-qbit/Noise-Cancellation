@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+/// Streams that one core carries with room to spare, whatever the model, if
+/// each is a single channel at up to 48 kHz.
+pub const STREAMS_PER_THREAD: usize = 200;
+
 /// Limits and behaviour of a server. Every field has a default suited to a
 /// small machine; see `quelld --help` for the matching flags.
 #[derive(Clone)]
@@ -12,7 +16,9 @@ pub struct ServerConfig {
     /// request at once; further ones wait to be accepted. A connection that
     /// has become a stream no longer counts.
     pub max_connections: usize,
-    /// Most WebSocket streams served at once; further ones get a 503.
+    /// Most WebSocket streams served at once; further ones get a 503. The
+    /// default is [`STREAMS_PER_THREAD`] for every core: more than a machine
+    /// can carry would all be late together.
     pub max_streams: usize,
     /// Most batch requests processed at once; further ones get a 503.
     pub max_batch: usize,
@@ -44,7 +50,8 @@ impl Default for ServerConfig {
         Self {
             model: quell::Model::default(),
             max_connections: 1024,
-            max_streams: 10_000,
+            max_streams: STREAMS_PER_THREAD
+                * std::thread::available_parallelism().map_or(1, |n| n.get()),
             max_batch: 8,
             max_channels: 8,
             max_message_bytes: 1 << 20,

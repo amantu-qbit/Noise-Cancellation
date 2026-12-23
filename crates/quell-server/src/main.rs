@@ -3,11 +3,12 @@
 #[macro_use]
 mod console;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use quell_server::ServerConfig;
+use quell_server::{ServerConfig, STREAMS_PER_THREAD};
 use tokio::net::TcpListener;
 
 const HELP: &str = "\
@@ -21,12 +22,13 @@ Every option can also be set through the environment variable shown.
 OPTIONS:
     -l, --listen <ADDR>             Address to listen on [QUELL_LISTEN, default 0.0.0.0:8080]
     -t, --threads <N>               Worker threads [QUELL_THREADS, default: one per CPU]
-    -m, --model <NAME>              Model for requests that do not name one: neural removes any
-                                    noise, statistical steady noise only, for much less work
-                                    [QUELL_MODEL, default neural]
+    -m, --model <NAME>              Model for requests that do not name one: neural removes most
+                                    noise but not other voices, statistical steady noise only,
+                                    for much less work [QUELL_MODEL, default neural]
         --max-connections <N>       Connections with an ordinary request at once; a stream
                                     is not counted [QUELL_MAX_CONNECTIONS, default 1024]
-        --max-streams <N>           Concurrent WebSocket streams [QUELL_MAX_STREAMS, default 10000]
+        --max-streams <N>           Concurrent WebSocket streams; further ones get a 503
+                                    [QUELL_MAX_STREAMS, default: 200 per worker thread]
         --max-batch <N>             Concurrent batch requests [QUELL_MAX_BATCH, default 8]
         --max-channels <N>          Channels per stream or file [QUELL_MAX_CHANNELS, default 8]
         --max-message-bytes <SIZE>  Largest WebSocket message [QUELL_MAX_MESSAGE_BYTES, default 1m]
@@ -207,10 +209,11 @@ fn options(
         }
     }
 
+    let threads = number("--threads", "QUELL_THREADS", cpus as u64, 1)?.min(1024) as usize;
     Ok(Some(Options {
         listen: lookup("--listen", "QUELL_LISTEN").map_or("0.0.0.0:8080".to_string(), |(_, v)| v),
         check,
-        threads: number("--threads", "QUELL_THREADS", cpus as u64, 1)?.min(1024) as usize,
+        threads,
         shutdown_grace: seconds("--shutdown-grace", "QUELL_SHUTDOWN_GRACE", 10.0)?,
         config: ServerConfig {
             model: match lookup("--model", "QUELL_MODEL") {
@@ -234,7 +237,7 @@ fn options(
             max_streams: number(
                 "--max-streams",
                 "QUELL_MAX_STREAMS",
-                defaults.max_streams as u64,
+                (threads * STREAMS_PER_THREAD) as u64,
                 1,
             )?
             .min(1 << 24) as usize,
@@ -287,20 +290,22 @@ fn options(
     }))
 }
 
-/// Resolves on SIGTERM or SIGINT.
-async fn stop_signal() {
+/// Takes SIGTERM and SIGINT over at once, and resolves when one arrives.
+fn stop_signal() -> impl Future<Output = ()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
         let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
+        async move {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    {
+    async {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
@@ -333,6 +338,9 @@ async fn run(options: Options) -> Result<(), String> {
     if options.check {
         return check(&options.listen).await;
     }
+    // Before anybody can know that the server runs: a signal that came
+    // earlier than this would end it on the spot.
+    let stop = stop_signal();
     let listener = TcpListener::bind(&options.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
@@ -351,7 +359,7 @@ async fn run(options: Options) -> Result<(), String> {
     );
     let grace = options.shutdown_grace;
     let shutdown = async move {
-        stop_signal().await;
+        stop.await;
         errln!("quelld: shutting down");
         // Do not wait for ever on a connection that will not close.
         tokio::spawn(async move {
@@ -428,7 +436,7 @@ mod tests {
     fn flags_override_the_environment_which_overrides_defaults() {
         let o = parse(&[], &[]).unwrap().unwrap();
         assert_eq!(o.listen, "0.0.0.0:8080");
-        assert_eq!(o.config.max_streams, 10_000);
+        assert_eq!(o.config.max_streams, 200 * o.threads);
         assert!(o.config.api_keys.is_empty());
 
         let o = parse(
