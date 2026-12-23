@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use quell::synth::{mix_at_snr, speech_like, white_noise, Rng};
 use quell::wav::{self, WavSpec};
-use quell::{Alignment, Config, MultiChannelDenoiser};
+use quell::{Alignment, Config, Model, MultiChannelDenoiser};
 use quell_server::client::{self, metric};
 use quell_server::{SampleFormat, ServerConfig};
 use serde_json::Value;
@@ -152,6 +152,15 @@ async fn health_info_metrics_and_unknown_paths() {
     assert_eq!(info["version"], quell::VERSION);
     assert_eq!(info["auth_required"], false);
     assert_eq!(info["limits"]["max_channels"], 8);
+    assert_eq!(info["model"], "neural");
+    assert_eq!(info["latency_ms"], 20);
+    assert_eq!(
+        info["models"],
+        serde_json::json!([
+            {"name": "neural", "latency_ms": 20},
+            {"name": "statistical", "latency_ms": 10},
+        ])
+    );
 
     let metrics = client::get(&server.addr, "/metrics").await.unwrap();
     assert_eq!(metrics.status, 200);
@@ -169,15 +178,22 @@ async fn health_info_metrics_and_unknown_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_returns_exactly_what_the_library_computes() {
+    a_stream_matches_the_library(Model::Neural, "sample_rate=16000", 2).await;
+    let query = "sample_rate=16000&model=statistical";
+    a_stream_matches_the_library(Model::Statistical, query, 1).await;
+}
+
+async fn a_stream_matches_the_library(model: Model, query: &str, frames_late: u64) {
     let server = TestServer::start(ServerConfig::default()).await;
-    let (mut socket, _) = connect_async(server.ws("sample_rate=16000")).await.unwrap();
+    let (mut socket, _) = connect_async(server.ws(query)).await.unwrap();
     let ready = next_json(&mut socket).await;
     assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["model"], model.name());
     assert_eq!(ready["sample_rate"], 16000);
     assert_eq!(ready["channels"], 1);
     assert_eq!(ready["format"], "s16le");
     assert_eq!(ready["frame_samples"], 160);
-    assert_eq!(ready["latency_ms"], 10);
+    assert_eq!(ready["latency_ms"], 10 * frames_late);
 
     // Messages of two whole frames: each is answered by one of equal size.
     let sent = encode(SampleFormat::S16le, &noisy(16000, 1));
@@ -194,14 +210,14 @@ async fn a_stream_returns_exactly_what_the_library_computes() {
     }
     let finished = finish(&mut socket, &mut received).await;
     assert_eq!(finished["frames_in"], 24000);
-    assert_eq!(finished["frames_out"], 24160);
+    assert_eq!(finished["frames_out"], 24000 + 160 * frames_late);
 
     let want = reference(
         SampleFormat::S16le,
         16000,
         1,
         Alignment::Streaming,
-        |c| c,
+        |c| c.model(model),
         &sent,
     );
     assert_eq!(received.len(), want.len());
@@ -280,6 +296,26 @@ async fn a_stream_accepts_any_chunking_channels_and_floats() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_decides_the_model_of_requests_that_do_not_name_one() {
+    let config = ServerConfig {
+        model: Model::Statistical,
+        ..ServerConfig::default()
+    };
+    let server = TestServer::start(config).await;
+    let info = client::get(&server.addr, "/v1/info").await.unwrap();
+    let info: Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(info["model"], "statistical");
+    assert_eq!(info["latency_ms"], 10);
+    for (query, model) in [
+        ("sample_rate=16000", "statistical"),
+        ("sample_rate=16000&model=neural", "neural"),
+    ] {
+        let (mut socket, _) = connect_async(server.ws(query)).await.unwrap();
+        assert_eq!(next_json(&mut socket).await["model"], model, "{query}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_messages_configure_reset_and_report_errors() {
     let server = TestServer::start(ServerConfig::default()).await;
     let mut socket = connect(&server.ws("sample_rate=8000&high_pass=false")).await;
@@ -292,7 +328,7 @@ async fn control_messages_configure_reset_and_report_errors() {
     assert_eq!(reply["type"], "configured");
     assert_eq!(reply["attenuation_db"], 0.0);
 
-    // With no attenuation allowed the stream is a pure 10 ms delay.
+    // With no attenuation allowed the stream is a pure 20 ms delay.
     let samples = noisy(8000, 4);
     let sent = encode(SampleFormat::S16le, &samples);
     let mut received = Vec::new();
@@ -306,9 +342,9 @@ async fn control_messages_configure_reset_and_report_errors() {
     SampleFormat::S16le.decode(&sent, &mut input);
     SampleFormat::S16le.decode(&received, &mut output);
     assert_eq!(output.len(), input.len());
-    let worst = input[..input.len() - 80]
+    let worst = input[..input.len() - 160]
         .iter()
-        .zip(&output[80..])
+        .zip(&output[160..])
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(worst < 3.0 / 32768.0, "worst deviation {worst}");
@@ -344,14 +380,41 @@ async fn control_messages_configure_reset_and_report_errors() {
         second == received,
         "the stream after a reset differs from a fresh one"
     );
-    let finished = finish(&mut socket, &mut second).await;
+
+    // The same with noise suppression on: by now the stream knows this audio
+    // well, and all of that has to be forgotten.
+    for message in [
+        r#"{"type":"configure","attenuation_db":24}"#,
+        r#"{"type":"reset"}"#,
+    ] {
+        socket.send(Message::text(message)).await.unwrap();
+        next_json(&mut socket).await;
+    }
+    let mut third = Vec::new();
+    for chunk in sent.chunks(1600) {
+        socket.send(Message::binary(chunk.to_vec())).await.unwrap();
+        if let Message::Binary(data) = next(&mut socket).await {
+            third.extend_from_slice(&data);
+        }
+    }
+    let finished = finish(&mut socket, &mut third).await;
     assert_eq!(finished["frames_in"], 12000);
+    let want = reference(
+        SampleFormat::S16le,
+        8000,
+        1,
+        Alignment::Streaming,
+        |c| c.attenuation_limit_db(24.0).high_pass(false),
+        &sent,
+    );
+    assert!(third == want, "something was left over after the reset");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn speech_probability_events_arrive_at_the_requested_interval() {
     let server = TestServer::start(ServerConfig::default()).await;
-    let mut socket = connect(&server.ws("sample_rate=16000&vad=100")).await;
+    let query = "sample_rate=16000&vad=100&model=statistical";
+    let mut socket = connect(&server.ws(query)).await;
 
     // Half a second of faint noise, then a second of loud speech-like sound.
     let mut rng = Rng::new(9);
@@ -411,6 +474,10 @@ async fn bad_stream_requests_are_refused_before_the_upgrade() {
         400
     );
     assert_eq!(refused(&server.ws("sample_rate=16000&typo=1")).await, 400);
+    assert_eq!(
+        refused(&server.ws("sample_rate=16000&model=magic")).await,
+        400
+    );
 
     // The reason is given as JSON.
     let reply = client::get(&server.addr, "/v1/stream?sample_rate=11025")
@@ -429,7 +496,7 @@ async fn bad_stream_requests_are_refused_before_the_upgrade() {
         server
             .metric("quell_rejected_total{reason=\"bad_request\"}")
             .await,
-        6.0
+        7.0
     );
     assert_eq!(
         server
@@ -582,8 +649,11 @@ async fn shutdown_closes_streams_and_ends_the_server() {
 
 /// What the library produces for a whole recording whose noise is first
 /// learned from its opening `prime` seconds.
-fn clean_file(spec: WavSpec, samples: &[f32], attenuation_db: f32, prime: f32) -> Vec<u8> {
-    let config = Config::new(spec.sample_rate).attenuation_limit_db(attenuation_db);
+fn clean_file(spec: WavSpec, samples: &[f32], limit: Option<f32>, prime: f32) -> Vec<u8> {
+    let config = Config {
+        attenuation_limit_db: limit,
+        ..Config::new(spec.sample_rate)
+    };
     let channels = spec.channels as usize;
     let mut denoiser = MultiChannelDenoiser::new(config, channels, Alignment::Aligned).unwrap();
     let opening = (prime * 100.0) as usize * denoiser.frame_size() * channels;
@@ -610,12 +680,12 @@ async fn an_uploaded_wav_file_comes_back_cleaned() {
     // from by default, so all of it is used.
     let (_, decoded) = wav::decode(&file).unwrap();
     assert!(
-        reply.body == clean_file(spec, &decoded, 24.0, 3.0),
+        reply.body == clean_file(spec, &decoded, None, 3.0),
         "reply differs from the library"
     );
     assert_eq!(reply.body.len(), file.len());
     assert!(
-        reply.body != clean_file(spec, &decoded, 24.0, 0.0),
+        reply.body != clean_file(spec, &decoded, None, 0.0),
         "the opening made no difference"
     );
 
@@ -640,7 +710,7 @@ async fn an_uploaded_wav_file_comes_back_cleaned() {
     .unwrap();
     assert_eq!(reply.status, 200);
     assert!(
-        reply.body == clean_file(spec, &interleaved, 12.0, 0.5),
+        reply.body == clean_file(spec, &interleaved, Some(12.0), 0.5),
         "reply differs from the library"
     );
 
@@ -732,7 +802,7 @@ async fn a_long_upload_is_processed_as_it_arrives() {
     assert_eq!(reply.status, 200);
     let (_, decoded) = wav::decode(&file).unwrap();
     assert!(
-        reply.body == clean_file(spec, &decoded, 24.0, 3.0),
+        reply.body == clean_file(spec, &decoded, None, 3.0),
         "reply differs from the library"
     );
 }

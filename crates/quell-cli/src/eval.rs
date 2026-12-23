@@ -19,7 +19,9 @@ Options:
       --noisy <file>        The same speech with noise added
       --enhanced <file>     A processed result to score instead of ours
       --json                Print one line of JSON instead of a table
-  -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
+  -m, --model <name>        neural or statistical [default: neural]
+  -a, --attenuation <dB>    Most that noise is attenuated [default: 60 with
+                            the neural model, 24 with the statistical one]
       --no-high-pass        Keep rumble below 50 Hz and constant offsets
       --prime <seconds>     Learn the noise from this much of the opening
                             first, as 'quell denoise' does for a file

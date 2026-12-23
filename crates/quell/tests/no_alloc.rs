@@ -1,7 +1,7 @@
 //! The audio path must not touch the heap once a suppressor is built.
 
 use quell::synth::{white_noise, Rng};
-use quell::{Config, Denoiser};
+use quell::{Config, Denoiser, Model};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,27 +28,37 @@ static GLOBAL: Counting = Counting;
 
 #[test]
 fn processing_frames_never_allocates() {
-    for rate in [8_000u32, 16_000, 44_100, 48_000] {
-        let mut rng = Rng::new(rate as u64);
-        let mut denoiser = Denoiser::new(Config::new(rate)).unwrap();
-        let hop = denoiser.frame_size();
-        let audio = white_noise(&mut rng, hop * 300, 0.1);
-        let pcm: Vec<i16> = audio.iter().map(|&s| (s * 32767.0) as i16).collect();
-        let mut out = vec![0.0f32; hop];
-        let mut out_pcm = vec![0i16; hop];
-        let mut in_place = vec![0.0f32; hop];
-
-        // Warm up, then count.
-        denoiser.process_frame(&audio[..hop], &mut out);
-        let before = ALLOCATIONS.load(Ordering::Relaxed);
-        for (frame, pcm_frame) in audio.chunks_exact(hop).zip(pcm.chunks_exact(hop)) {
-            denoiser.process_frame(frame, &mut out);
-            denoiser.process_frame_i16(pcm_frame, &mut out_pcm);
-            in_place.copy_from_slice(frame);
-            denoiser.process_frame_in_place(&mut in_place);
+    for model in Model::ALL {
+        for rate in [8_000u32, 16_000, 44_100, 48_000] {
+            run_and_count(Config::new(rate).model(model));
         }
-        denoiser.reset();
-        let after = ALLOCATIONS.load(Ordering::Relaxed);
-        assert_eq!(after, before, "{rate} Hz: the audio path allocated");
     }
+}
+
+fn run_and_count(config: Config) {
+    let (model, rate) = (config.model, config.sample_rate);
+    let mut rng = Rng::new(rate as u64);
+    let mut denoiser = Denoiser::new(config).unwrap();
+    let hop = denoiser.frame_size();
+    let audio = white_noise(&mut rng, hop * 300, 0.1);
+    let pcm: Vec<i16> = audio.iter().map(|&s| (s * 32767.0) as i16).collect();
+    let mut out = vec![0.0f32; hop];
+    let mut out_pcm = vec![0i16; hop];
+    let mut in_place = vec![0.0f32; hop];
+
+    // Warm up, then count.
+    denoiser.process_frame(&audio[..hop], &mut out);
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for (frame, pcm_frame) in audio.chunks_exact(hop).zip(pcm.chunks_exact(hop)) {
+        denoiser.process_frame(frame, &mut out);
+        denoiser.process_frame_i16(pcm_frame, &mut out_pcm);
+        in_place.copy_from_slice(frame);
+        denoiser.process_frame_in_place(&mut in_place);
+    }
+    denoiser.reset();
+    let after = ALLOCATIONS.load(Ordering::Relaxed);
+    assert_eq!(
+        after, before,
+        "{model}, {rate} Hz: the audio path allocated"
+    );
 }

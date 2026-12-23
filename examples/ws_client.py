@@ -3,7 +3,7 @@
     pip install websockets
     python ws_client.py noisy.wav clean.wav [ws://127.0.0.1:8080/v1/stream]
 
-The output trails the input by 10 ms, the delay of the engine.
+The output trails the input by 20 ms, the delay of the engine.
 """
 import asyncio, json, sys, wave
 import websockets
@@ -14,7 +14,7 @@ async def main(src, dst, url="ws://127.0.0.1:8080/v1/stream"):
     rate = wav.getframerate()
     out = wave.open(dst, "wb")
     out.setparams(wav.getparams())
-    async with websockets.connect(f"{url}?sample_rate={rate}&vad=1000") as ws:
+    async with websockets.connect(f"{url}{'&' if '?' in url else '?'}sample_rate={rate}&vad=1000") as ws:
         print(await ws.recv())                       # {"type":"ready",...}
 
         async def receive():

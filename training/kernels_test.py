@@ -1,0 +1,47 @@
+"""Compares kernels.c and its gradients with plain PyTorch: python kernels_test.py"""
+
+import torch
+
+import kernels
+import model
+
+
+def compare(name, fast, slow, inputs):
+    """`fast` and `slow` return tuples of tensors that depend on `inputs`."""
+    found = []
+    for function in (fast, slow):
+        outputs = [torch.view_as_real(x) if x.is_complex() else x for x in function()]
+        torch.manual_seed(5)
+        total = sum((x * torch.randn(x.shape)).sum() for x in outputs)
+        found.append([x.detach() for x in outputs] + list(torch.autograd.grad(total, inputs)))
+    errors = [float((a - b).abs().max() / b.abs().max()) for a, b in zip(*found)]
+    values = len(errors) - len(inputs)
+    print(f"{name}: values within {max(errors[:values]):.1e}, gradients within {max(errors[values:]):.1e}")
+    assert max(errors) < 1e-4, name
+
+
+def main():
+    torch.manual_seed(1)
+    sound = torch.randn(3, 60 * model.HOP) * torch.logspace(-3, -1, 60 * model.HOP)
+    spectrum = model.analyse(sound)
+    for options in ({}, dict(dim=64, blocks=1, groups=1, taps=2, ahead=2),
+                    dict(blocks=2, hidden=16, zones=1, taps=5, ahead=0)):
+        net = model.Suppressor(**options)
+        with torch.no_grad():
+            for weight in net.parameters():
+                weight += 0.02 * torch.randn_like(weight)
+        compare(f"network {options}", lambda: net(spectrum), lambda: net.plain(spectrum), list(net.parameters()))
+        with torch.no_grad():
+            out, wanted = net(spectrum)[0], net.plain(spectrum)[0]
+            assert (out - wanted).abs().max() < 1e-4 * wanted.abs().max(), "without gradients"
+    a, b = (torch.randn(4, 9, 33, dtype=torch.complex64) for _ in range(2))
+    b *= 10 ** (torch.rand(4, 9, 33) * 4 - 3)
+    weight = torch.rand(33) + 0.5
+    a.requires_grad_()
+    compare("distance", lambda: (kernels.distance(a, b, weight),),
+            lambda: (kernels.distance_reference(a, b, weight),), [a])
+    print("the kernels agree with PyTorch")
+
+
+if __name__ == "__main__":
+    main()

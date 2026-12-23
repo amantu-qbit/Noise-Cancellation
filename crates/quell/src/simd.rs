@@ -56,6 +56,50 @@ mod imp {
             V4(unsafe { _mm_mul_ps(self.0, o.0) })
         }
 
+        #[inline(always)]
+        pub(crate) fn div(self, o: Self) -> Self {
+            V4(unsafe { _mm_div_ps(self.0, o.0) })
+        }
+
+        /// `self * b + c`, rounded twice.
+        #[inline(always)]
+        pub(crate) fn mul_add(self, b: Self, c: Self) -> Self {
+            self.mul(b).add(c)
+        }
+
+        #[inline(always)]
+        pub(crate) fn max(self, o: Self) -> Self {
+            V4(unsafe { _mm_max_ps(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub(crate) fn min(self, o: Self) -> Self {
+            V4(unsafe { _mm_min_ps(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub(crate) fn sqrt(self) -> Self {
+            V4(unsafe { _mm_sqrt_ps(self.0) })
+        }
+
+        /// `2^self` for whole numbers from -126 to 127.
+        #[inline(always)]
+        pub(crate) fn power_of_two(self) -> Self {
+            unsafe {
+                let exponent = _mm_add_epi32(_mm_cvtps_epi32(self.0), _mm_set1_epi32(127));
+                V4(_mm_castsi128_ps(_mm_slli_epi32::<23>(exponent)))
+            }
+        }
+
+        /// `(x0 + x2) + (x1 + x3)`.
+        #[inline(always)]
+        pub(crate) fn sum(self) -> f32 {
+            unsafe {
+                let two = _mm_add_ps(self.0, _mm_movehl_ps(self.0, self.0));
+                _mm_cvtss_f32(_mm_add_ss(two, _mm_shuffle_ps::<1>(two, two)))
+            }
+        }
+
         /// `(x3, x2, x1, x0)`.
         #[inline(always)]
         pub(crate) fn reversed(self) -> Self {
@@ -143,6 +187,50 @@ mod imp {
             V4(unsafe { vmulq_f32(self.0, o.0) })
         }
 
+        #[inline(always)]
+        pub(crate) fn div(self, o: Self) -> Self {
+            V4(unsafe { vdivq_f32(self.0, o.0) })
+        }
+
+        /// `self * b + c`, rounded once.
+        #[inline(always)]
+        pub(crate) fn mul_add(self, b: Self, c: Self) -> Self {
+            V4(unsafe { vfmaq_f32(c.0, self.0, b.0) })
+        }
+
+        #[inline(always)]
+        pub(crate) fn max(self, o: Self) -> Self {
+            V4(unsafe { vmaxq_f32(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub(crate) fn min(self, o: Self) -> Self {
+            V4(unsafe { vminq_f32(self.0, o.0) })
+        }
+
+        #[inline(always)]
+        pub(crate) fn sqrt(self) -> Self {
+            V4(unsafe { vsqrtq_f32(self.0) })
+        }
+
+        /// `2^self` for whole numbers from -126 to 127.
+        #[inline(always)]
+        pub(crate) fn power_of_two(self) -> Self {
+            unsafe {
+                let exponent = vaddq_s32(vcvtnq_s32_f32(self.0), vdupq_n_s32(127));
+                V4(vreinterpretq_f32_s32(vshlq_n_s32::<23>(exponent)))
+            }
+        }
+
+        /// `(x0 + x2) + (x1 + x3)`.
+        #[inline(always)]
+        pub(crate) fn sum(self) -> f32 {
+            unsafe {
+                let two = vadd_f32(vget_low_f32(self.0), vget_high_f32(self.0));
+                vget_lane_f32::<0>(vpadd_f32(two, two))
+            }
+        }
+
         /// `(x3, x2, x1, x0)`.
         #[inline(always)]
         pub(crate) fn reversed(self) -> Self {
@@ -223,6 +311,47 @@ mod imp {
         #[inline(always)]
         pub(crate) fn mul(self, o: Self) -> Self {
             V4(std::array::from_fn(|l| self.0[l] * o.0[l]))
+        }
+
+        #[inline(always)]
+        pub(crate) fn div(self, o: Self) -> Self {
+            V4(std::array::from_fn(|l| self.0[l] / o.0[l]))
+        }
+
+        /// `self * b + c`, rounded twice.
+        #[inline(always)]
+        pub(crate) fn mul_add(self, b: Self, c: Self) -> Self {
+            self.mul(b).add(c)
+        }
+
+        #[inline(always)]
+        pub(crate) fn max(self, o: Self) -> Self {
+            V4(std::array::from_fn(|l| self.0[l].max(o.0[l])))
+        }
+
+        #[inline(always)]
+        pub(crate) fn min(self, o: Self) -> Self {
+            V4(std::array::from_fn(|l| self.0[l].min(o.0[l])))
+        }
+
+        #[inline(always)]
+        pub(crate) fn sqrt(self) -> Self {
+            V4(std::array::from_fn(|l| self.0[l].sqrt()))
+        }
+
+        /// `2^self` for whole numbers from -126 to 127.
+        #[inline(always)]
+        pub(crate) fn power_of_two(self) -> Self {
+            V4(std::array::from_fn(|l| {
+                f32::from_bits(((self.0[l] as i32 + 127) << 23) as u32)
+            }))
+        }
+
+        /// `(x0 + x2) + (x1 + x3)`.
+        #[inline(always)]
+        pub(crate) fn sum(self) -> f32 {
+            let [x0, x1, x2, x3] = self.0;
+            (x0 + x2) + (x1 + x3)
         }
 
         /// `(x3, x2, x1, x0)`.

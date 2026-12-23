@@ -37,7 +37,9 @@ Run 'quell <command> --help' for the options of a command.
 fn info() {
     outln!("quell {}", quell::VERSION);
     outln!("instruction set : {}", quell::simd_backend());
-    outln!("frame           : 10 ms, latency 10 ms");
+    let delays = quell::Model::ALL.map(|m| format!("{m} (latency {} ms)", 10 * m.latency_frames()));
+    outln!("models          : {}", delays.join(", "));
+    outln!("frame           : 10 ms");
     let rates: Vec<String> = [8000u32, 16000, 24000, 32000, 44100, 48000]
         .iter()
         .filter(|&&r| quell::is_supported_sample_rate(r))

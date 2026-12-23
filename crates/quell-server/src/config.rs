@@ -6,6 +6,8 @@ use std::time::Duration;
 /// small machine; see `quelld --help` for the matching flags.
 #[derive(Clone)]
 pub struct ServerConfig {
+    /// The model that requests get which do not ask for one.
+    pub model: quell::Model,
     /// Most connections that are sending or being answered an ordinary
     /// request at once; further ones wait to be accepted. A connection that
     /// has become a stream no longer counts.
@@ -40,6 +42,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            model: quell::Model::default(),
             max_connections: 1024,
             max_streams: 10_000,
             max_batch: 8,
@@ -59,6 +62,7 @@ impl std::fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Keys are secrets: show how many there are, never what they are.
         f.debug_struct("ServerConfig")
+            .field("model", &self.model)
             .field("max_connections", &self.max_connections)
             .field("max_streams", &self.max_streams)
             .field("max_batch", &self.max_batch)

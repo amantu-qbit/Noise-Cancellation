@@ -32,6 +32,12 @@ int main(void) {
 
     QuellDenoiser *denoiser = quell_create(16000);
     CHECK(denoiser != NULL);
+    CHECK(quell_latency(denoiser) == 320);
+    quell_destroy(denoiser);
+    CHECK(quell_create_with_model(16000, 7) == NULL);
+
+    denoiser = quell_create_with_model(16000, QUELL_MODEL_STATISTICAL);
+    CHECK(denoiser != NULL);
     size_t n = quell_frame_size(denoiser);
     CHECK(n == 160);
     CHECK(quell_sample_rate(denoiser) == 16000);

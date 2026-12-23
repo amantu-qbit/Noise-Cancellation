@@ -146,6 +146,14 @@ impl Source {
         }
     }
 
+    /// Check that a body which has ended told the layout of its audio.
+    fn finish(&self) -> Result<(), ApiError> {
+        match self {
+            Source::Wav(decoder) => decoder.finish().map_err(wav_error),
+            Source::Raw(..) => Ok(()),
+        }
+    }
+
     /// Sample rate and channel count, once known.
     fn layout(&self) -> Option<(u32, usize)> {
         match self {
@@ -268,14 +276,7 @@ async fn job(
                     source.push(&bytes, &mut samples)
                 }
             }
-            Chunk::End => Err(match &source {
-                Source::Wav(decoder) => decoder
-                    .finish()
-                    .map_err(wav_error)
-                    .err()
-                    .unwrap_or_else(|| ApiError::bad_request("bad_wav", "the body is empty")),
-                Source::Raw(..) => ApiError::bad_request("bad_body", "the body is empty"),
-            }),
+            Chunk::End => source.finish(),
             Chunk::Failed(why) => Err(ApiError::bad_request("bad_body", why)),
         };
         if let Err(error) = outcome {

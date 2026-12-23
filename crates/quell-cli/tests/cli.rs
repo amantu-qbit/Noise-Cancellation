@@ -151,7 +151,7 @@ fn a_noisy_file_is_cleaned_and_scores_better_than_before() {
         "--enhanced",
         &noisy,
     ]);
-    ok(&["denoise", "--quiet", &noisy, &out]);
+    ok(&["denoise", "--quiet", "--model", "statistical", &noisy, &out]);
     assert_eq!(layout(&out), layout(&noisy), "the length or layout changed");
     let after = ok(&[
         "eval",
@@ -186,6 +186,34 @@ fn a_noisy_file_is_cleaned_and_scores_better_than_before() {
         reduction(&after) > 10.0,
         "too little noise was removed:\n{after}"
     );
+}
+
+#[test]
+fn the_model_can_be_chosen_by_name() {
+    let dir = Workspace::new("model");
+    let noisy = dir.path("noisy.wav");
+    ok(&["synth", "--seconds", "2", "-o", &noisy]);
+    let clean = |name: &str, model: &[&str]| {
+        let out = dir.path(name);
+        ok(&[&["denoise", "-q", &noisy, &out], model].concat());
+        assert_eq!(layout(&out), layout(&noisy));
+        samples(&out)
+    };
+    let neural = clean("a.wav", &["--model", "neural"]);
+    assert!(clean("b.wav", &[]) == neural, "neural is the default");
+    let statistical = clean("c.wav", &["-m", "statistical"]);
+    assert!(statistical != neural, "the models must differ");
+
+    let info = ok(&["info"]);
+    assert!(info.contains("neural (latency 20 ms)"), "{info}");
+    assert!(info.contains("statistical (latency 10 ms)"), "{info}");
+    let bench = ok(&["bench", "-m", "statistical", "--seconds", "0.1"]);
+    assert!(bench.contains("statistical model"), "{bench}");
+
+    let wrong = quell(&["denoise", "--model", "magic", &noisy]);
+    assert_eq!(wrong.status.code(), Some(1));
+    let message = text(&wrong.stderr);
+    assert!(message.contains("invalid value 'magic'"), "{message}");
 }
 
 #[test]

@@ -2,47 +2,46 @@
 
 Real-time noise cancellation in Rust, built to be cheap to run on a server.
 
-- **Engine** (`crates/quell`): a library with no dependencies that removes
-  background noise from speech 10 ms at a time, with 10 ms of delay.
+- **Engine** (`crates/quell`): a library without dependencies that takes noise
+  out of speech, 10 ms at a time. A small neural network inside tells speech
+  from everything else.
 - **Server** (`quelld`): cleans live audio over WebSocket and whole recordings
-  over HTTP. One 1.5 MB binary that idles at about 4 MiB of memory.
+  over HTTP. One binary of 1.9 MB with the network built in, no GPU, no model
+  files.
 - **Command line** (`quell`): cleans files and pipes, benchmarks the machine it
   runs on, and scores results.
-- **C library** (`crates/quell-ffi`): the engine behind fourteen C functions.
+- **C library** (`crates/quell-ffi`): the engine behind fifteen C functions.
 
-What a stream costs, measured on a 4-core 2.3 GHz cloud VM:
+What a stream costs, measured on a 4-core cloud VM (Xeon, 2.1 GHz):
 
-|                                            | 8 kHz   | 16 kHz  | 48 kHz   |
-| ------------------------------------------ | ------- | ------- | -------- |
-| CPU time per 10 ms frame                   | 1.9 µs  | 3.4 µs  | 9.5 µs   |
-| Live streams per core at full load, engine | ~4,400  | ~2,400  | ~850     |
-| Memory per stream                          | 3.2 KiB | 6.3 KiB | 18.8 KiB |
+|                                            | 8 kHz    | 16 kHz    | 48 kHz    |
+| ------------------------------------------ | -------- | --------- | --------- |
+| CPU time per 10 ms frame                   | 19 µs     | 20 µs     | 23 µs     |
+| Live streams per core at full load, engine | 450     | 440     | 370     |
+| Memory per stream                          | 19 KiB     | 20 KiB     | 25 KiB     |
 
-Through the server, WebSocket and TCP included, 1,000 live 16 kHz streams took
-1.2 cores and 23 MiB, and audio came back within 3.5 ms 99 % of the time. See
+Through the server, WebSocket and TCP included, 500 live 16 kHz streams took
+1.7 cores and 21 MiB, and audio came back within 2.50 ms 99 % of the time. See
 [Performance](#performance) for how these were measured.
 
 ## What it removes, and what it does not
 
-Quell is meant as a self-hosted alternative to Krisp. It is not yet a match for
-it, and the difference is specific.
+Quell is meant as a self-hosted alternative to Krisp's noise cancellation.
 
-Quell estimates the noise in each frequency band and turns down what is not
-speech. That is why it is this cheap, and it decides what it is good at:
+- **Noise goes, steady or not.** Fans, traffic and hiss, but also typing,
+  clatter, barking and music behind somebody who speaks. In the tests below, typing
+  got 30 dB quieter between words, everyday sounds 23 dB and music 27 dB.
+- **Several people murmuring in the background** become quieter, but not by much, some
+  15 dB in the pauses.
+- **One other person talking nearby stays.** To Quell that is speech like any
+  other. Krisp sells the removal of such voices as background voice
+  cancellation; Quell has no counterpart to it. It does not cancel echo
+  either.
 
-- **Steady noise goes.** Fans, air conditioning, road and engine noise, hiss
-  and hum came out 17 to 33 dB quieter in the pauses between words, and the
-  speech 5 to 16 dB cleaner (SI-SDR), in the tests under [Quality](#quality).
-- **Noise that changes as fast as speech stays.** Keyboard clicks, music and
-  other people talking pass through almost untouched.
-
-Removing that second kind is what Krisp is known for, and it does it with
-neural networks. Quell has none yet; adding one is the next step
-([Roadmap](#roadmap)). Krisp itself is proprietary and was not run here, so
-nothing below is a measured comparison with it.
-
-What Quell offers today: a thousandth of a core or less per 16 kHz stream in
-the engine, about twice that through the server, 10 ms of delay, no model files, no GPU, and code you can read and run yourself.
+Krisp is proprietary and was not run here, so nothing below is a measured
+comparison with it. What was measured, on recordings that the network never
+saw, is Quell against RNNoise, a widely used open-source suppressor:
+[Quality](#quality).
 
 ## Quick start
 
@@ -84,6 +83,23 @@ target/release/quell bench --rate 16000 --streams 1000 --threads 4
 
 `quell <command> --help` and `quelld --help` list every option.
 
+## Two models
+
+Everything here takes a choice of model: `--model` on the command line (or
+`QUELL_MODEL` for the server), `model=` in a request to the server,
+`Config::model` in Rust, `quell_create_with_model` in C.
+
+| Model              | Removes                                        | Delay | Work per 16 kHz frame |
+| ------------------ | ---------------------------------------------- | ----- | --------------------- |
+| `neural` (default) | Steady noise, typing, clatter, music, murmur   | 20 ms | 20 µs                 |
+| `statistical`      | Steady noise only: fans, engines, hiss, hum    | 10 ms | 4.1 µs                 |
+
+The neural model is a small recurrent network written for this project, with
+its own inference code and its weights compiled into the binary: there is no
+model file to deploy and no runtime to install. It listens to and filters
+everything up to 8 kHz at any sample rate, and turns what lies above down in
+wide bands.
+
 ## Server
 
 `quelld` takes its settings from flags or `QUELL_*` environment variables.
@@ -100,18 +116,20 @@ ws://host:8080/v1/stream?sample_rate=16000
 | `sample_rate`    | required | Any multiple of 100 Hz from 8000 to 192000               |
 | `channels`       | `1`      | Interleaved channels, each cleaned on its own            |
 | `format`         | `s16le`  | `s16le` or `f32le`                                       |
-| `attenuation_db` | `24`     | Most that noise is turned down, 0 to 100                 |
+| `model`          | `neural` | `neural` or `statistical`                                |
+| `attenuation_db` | `60`     | Most that noise is turned down, 0 to 100; with the statistical model the default is 24 |
 | `high_pass`      | `true`   | Cut rumble below 50 Hz                                   |
 | `vad`            | `0`      | Send a speech-probability event per this many ms of audio |
 | `api_key`        |          | For clients that cannot set headers                      |
 
 Send raw PCM in binary messages of any size. Cleaned PCM comes back in binary
-messages, 10 ms behind: a message of whole 10 ms frames is answered at once
-with a message of the same size. Text messages are JSON.
+messages, 20 ms behind (10 ms with the statistical model): a message of whole
+10 ms frames is answered at once with a message of the same size. Text
+messages are JSON.
 
 | From the server                                               | When                        |
 | ------------------------------------------------------------- | --------------------------- |
-| `{"type":"ready","sample_rate":16000,"frame_samples":160,…}`  | The stream is open          |
+| `{"type":"ready","sample_rate":16000,"model":"neural",…}`     | The stream is open          |
 | `{"type":"vad","time":1.0,"speech_probability":0.98}`         | Per `vad` ms of audio       |
 | `{"type":"configured"}`, `{"type":"reset"}`                   | A request below was applied |
 | `{"type":"finished","frames_in":…,"frames_out":…}`            | After `finish`, then closes |
@@ -121,7 +139,7 @@ with a message of the same size. Text messages are JSON.
 | ----------------------------------------- | ------------------------------------------ |
 | `{"type":"configure","attenuation_db":12}` | Change the limit while running            |
 | `{"type":"reset"}`                        | Forget the stream so far                   |
-| `{"type":"finish"}`                       | Flush the last 10 ms and close             |
+| `{"type":"finish"}`                       | Flush what is still inside and close       |
 
 [`examples/ws_client.py`](examples/ws_client.py) is a complete client in
 Python.
@@ -133,7 +151,7 @@ in the query. The reply has the same sample rate, channels and duration, in
 the same sample format where that can be written (8-bit, A-law and mu-law
 come back as 16-bit PCM, 64-bit float as 32-bit float). It is produced while
 the upload is still arriving, so memory does not grow with the length of the
-recording. `attenuation_db` and `high_pass` work as above.
+recording. `model`, `attenuation_db` and `high_pass` work as above.
 
 A reply that the server could not finish (the upload broke off, ended before
 its header said it would, or took longer than `--batch-timeout`) is cut off
@@ -148,7 +166,7 @@ first second survives. The reply only begins once that much has arrived; use
 
 | Endpoint       | Purpose                                                        |
 | -------------- | -------------------------------------------------------------- |
-| `GET /v1/info` | Version, instruction set and limits                            |
+| `GET /v1/info` | Version, models and their delays, instruction set, limits      |
 | `GET /healthz` | Liveness                                                       |
 | `GET /metrics` | Prometheus: streams, audio seconds, CPU seconds, bytes, errors |
 
@@ -205,6 +223,7 @@ let info = denoiser.process_frame(&input, &mut output);
 println!("speech probability {:.2}", info.speech_probability);
 ```
 
+`Config::new(16_000).model(Model::Statistical)` picks the other model.
 `Denoiser` takes exact 10 ms frames and never allocates, locks or makes a
 system call while processing, so it can run on a real-time audio thread.
 `StreamDenoiser` takes chunks of any size, and `MultiChannelDenoiser` takes
@@ -217,7 +236,7 @@ git.
 cargo build --release -p quell-ffi
 ```
 
-That builds `libquell_ffi.so` (470 KB) and `libquell_ffi.a` in
+That builds `libquell_ffi.so` (0.9 MB) and `libquell_ffi.a` in
 `target/release`. The header is
 [`crates/quell-ffi/include/quell.h`](crates/quell-ffi/include/quell.h).
 
@@ -240,115 +259,146 @@ cc app.c -I crates/quell-ffi/include target/release/libquell_ffi.a -lpthread -ld
 ## Performance
 
 Everything below was measured on one machine: a KVM guest with 4 cores of an
-Intel Xeon at 2.3 GHz (AVX2 in use), Linux 6.18, Rust 1.97. It is a
+Intel Xeon at 2.1 GHz (AVX-512 in use), Linux 6.18, Rust 1.97. It is a
 shared cloud VM, and repeated runs of the same build differed by up to 40 %
-when the host was busy; the figures are from quiet runs.
+when the host was busy. Each figure is the median of several runs.
 
 ### Engine
 
-`quell bench --rate <Hz> --seconds 60`, one stream on one core:
+`quell bench --model <model> --rate <Hz> --seconds 30`, one stream on one core:
 
-| Rate     | Per frame, median | 99th percentile | Speed over real time | Memory per stream |
-| -------- | ----------------- | --------------- | -------------------- | ----------------- |
-| 8 kHz    | 1.9 µs            | 2.9 µs          | 4,800×               | 3.2 KiB           |
-| 16 kHz   | 3.4 µs            | 4.8 µs          | 2,750×               | 6.3 KiB           |
-| 44.1 kHz | 8.9 µs            | 24 µs           | 1,000×               | 17.5 KiB          |
-| 48 kHz   | 9.5 µs            | 24 µs           | 1,000×               | 18.8 KiB          |
+| Model | Rate | Per frame, median | 99th percentile | Speed over real time | Memory per stream |
+| ----- | ---- | ----------------- | --------------- | -------------------- | ----------------- |
+| neural | 8 kHz | 19 µs | 44 µs | 500× | 19.4 KiB |
+| neural | 16 kHz | 20 µs | 42 µs | 470× | 20.0 KiB |
+| neural | 44.1 kHz | 22 µs | 49 µs | 410× | 24.4 KiB |
+| neural | 48 kHz | 23 µs | 44 µs | 400× | 25.0 KiB |
+| statistical | 8 kHz | 2.3 µs | 3.6 µs | 3,900× | 3.2 KiB |
+| statistical | 16 kHz | 4.1 µs | 9.3 µs | 2,200× | 6.3 KiB |
+| statistical | 44.1 kHz | 11 µs | 23 µs | 890× | 17.5 KiB |
+| statistical | 48 kHz | 12 µs | 25 µs | 820× | 18.8 KiB |
 
 The work per frame hardly depends on the audio (input too faint to be
 represented normally, below -300 dB, is treated as silence so that it cannot
-slow the arithmetic down). The tail is about 15 µs
-above the median at every rate, which points at the machine interrupting a
-frame rather than at the engine; a longer frame is simply hit more often.
+slow the arithmetic down), and in digital silence the network rests.
 
 With 1,000 streams on a thread taking turns, as in a media server, each frame
-finds its state out of the cache and costs a little more: 2.2 µs at 8 kHz,
-4.0 µs at 16 kHz and 11.5 µs at 48 kHz, which is where the streams per core
-at the top come from. Four threads carried 7,750 seconds of 16 kHz audio per
-second.
+finds its state out of the cache and costs a little more: 22 µs at 8 kHz, 22 µs at 16 kHz and 27 µs at 48 kHz. That is where the
+streams per core at the top come from. Four threads carried 1,700 seconds of
+16 kHz audio per second with the neural model and 7,800 with the
+statistical one.
 
-On a CPU without AVX2 the engine falls back to SSE2 code, measured at 5.1 µs
-per 16 kHz frame. On ARM it uses NEON; that path passes the test suite under
-emulation but has not been timed on hardware.
+The network gains from wide registers: a 16 kHz frame takes 20 µs with
+AVX-512, 24 µs with AVX2 and 64 µs with SSE2. On ARM it uses NEON; that path
+passes the test suite under emulation but has not been timed on hardware.
 
 ### Server
 
 `quell-loadtest` against `quelld` on the same VM, so the load generator
 competes with the server for the four cores. Mono 16-bit streams, one 20 ms
 message at a time, 20 seconds each. Round trip is the time from sending a
-message to having its audio back; the 10 ms delay of the engine comes on top.
+message to having its audio back; the delay of the engine comes on top.
 
-| Streams         | Server CPU | Round trip: median | 99 %    | 99.9 %  | Server memory |
-| --------------- | ---------- | ------------------ | ------- | ------- | ------------- |
-| 100 at 16 kHz   | 0.19 cores | 0.14 ms            | 0.53 ms | 1.98 ms | 5.9 MiB       |
-| 500 at 16 kHz   | 0.67 cores | 0.37 ms            | 1.05 ms | 1.73 ms | 13.3 MiB      |
-| 1,000 at 16 kHz | 1.19 cores | 0.75 ms            | 3.46 ms | 5.12 ms | 22.6 MiB      |
-| 1,000 at 8 kHz  | 0.92 cores | 0.61 ms            | 2.50 ms | 3.97 ms |               |
-| 300 at 48 kHz   | 0.76 cores | 0.38 ms            | 1.25 ms | 2.24 ms |               |
+| Model | Streams | Server CPU | Round trip: median | 99 % | 99.9 % | Server memory |
+| ----- | ------- | ---------- | ------------------ | ---- | ------ | ------------- |
+| neural | 100 at 16 kHz | 0.54 cores | 0.38 ms | 0.96 ms | 1.66 ms | 8 MiB |
+| neural | 500 at 16 kHz | 1.68 cores | 0.81 ms | 2.50 ms | 4.03 ms | 21 MiB |
+| neural | 1,000 at 16 kHz | 2.86 cores | 9.73 ms | 76 ms | 119 ms | 46 MiB |
+| neural | 1,000 at 8 kHz | 2.75 cores | 8.45 ms | 66 ms | 109 ms | 36 MiB |
+| neural | 300 at 48 kHz | 1.31 cores | 0.69 ms | 1.60 ms | 2.50 ms | 19 MiB |
+| statistical | 1,000 at 16 kHz | 1.28 cores | 0.86 ms | 3.77 ms | 7.04 ms | 24 MiB |
+| statistical | 300 at 48 kHz | 0.83 cores | 0.46 ms | 1.18 ms | 1.76 ms | 16 MiB |
 
-At 16 kHz a stream costs the server about 22 KiB and 0.12 to 0.19 % of a core
-(0.25 % at 48 kHz), more than
-half of it WebSocket and TCP work rather than noise suppression. At 2,000
-streams the server used 1.9 cores, but the load generator could no longer keep
-time on the cores that were left (a hundredth of its own sends went out 39 ms
-late or worse), so that run says nothing about latency.
+At 1,000 neural streams all four cores are busy, one of them with the load
+generator, and messages begin to queue. Up to there the round trip is a few
+milliseconds.
 
 ### How it gets there
 
+- The network was shaped by what it costs: 710,000 multiplications per frame,
+  nearly all in small matrix products whose rows fill whole vector registers.
+  On this machine that comes to 36 billion multiplications per second and
+  core, with everything else that a frame needs included in the time.
+- The frame pipeline is compiled for SSE2 or NEON and for AVX2, the network
+  also for AVX-512, and the best variant that the CPU supports is picked at
+  start.
 - The 20 ms window gives transforms of 160 to 960 points, none a power of two.
   The FFT is written for exactly these: four interleaved sub-transforms run
   side by side in the four lanes of a vector register, with dedicated passes
   for the radices 2, 3, 4, 5 and 7.
-- The frame pipeline is compiled twice, once for SSE2 or NEON and once for
-  AVX2, and the faster one the CPU supports is picked at start.
-- Up to 48 kHz a stream owns two small allocations, its 20 ms of history and
-  its noise statistics. Everything else a frame needs is scratch memory on
-  the stack, shared by every stream on a thread and always in the cache.
-- Logarithms and exponentials are polynomial approximations that vectorise.
+- All streams share one copy of the weights and tables. A stream owns only its
+  history and what the model remembers of it. Everything else a frame needs is
+  scratch memory on the stack, which stays in the cache.
+- Logarithms, exponentials and sigmoids are polynomial approximations that
+  vectorise.
 - No allocation, lock or system call happens while a frame is processed.
 
 ## Quality
 
-The test set is synthetic, because the usual speech and noise corpora could
-not be downloaded where this was built: eight text-to-speech voices and nine
-generated noises at 16 kHz, mixed at 0, 5, 10 and 20 dB, 288 recordings in
-all. Treat the numbers as a guide to what kind of noise is removed, not as
-what real recordings will score.
+Every recording here is one that the network was not trained on. The first
+column is a common benchmark, the 824 noisy sentences of the
+[VoiceBank-DEMAND test set](https://doi.org/10.7488/ds/2117). The other four are
+mixtures made for this comparison: 40 each, 48 kHz, at 0, 5, 10 and 15 dB, from
+two speakers and from sounds that were kept apart. The everyday sounds are
+barking, dishes, doors, phones and so on, the music is one instrument at a time,
+and murmur is four to nine people talking at once.
 
-Quell ran as a live stream would, with nothing known in advance. PESQ
-(wide-band) and SI-SDR are averages; "pauses" is how much quieter the noise
-is between words.
+Each program read the files the way a live stream arrives, without learning the
+noise in advance. Delays were taken out, and the scores computed at 16 kHz.
+The short version: against RNNoise's current model, Quell's network keeps the
+speech closer to the original and does better on the common benchmark and in
+murmur, for about an eighth of the CPU time. RNNoise's current model removes
+typing, clatter and music more thoroughly, and scores a higher PESQ there.
 
-| Noise           | SI-SDR in → out   | PESQ in → out | Quieter in pauses |
-| --------------- | ----------------- | ------------- | ----------------- |
-| White           | 7.3 → 13.5 dB     | 1.11 → 1.56   | 17.1 dB           |
-| Pink            | 7.3 → 12.4 dB     | 1.25 → 1.75   | 20.4 dB           |
-| Brown           | 5.8 → 22.3 dB     | 4.02 → 3.87   | 31.4 dB           |
-| Fan with hum    | 7.7 → 13.4 dB     | 1.20 → 1.75   | 19.7 dB           |
-| Car             | 5.9 → 22.0 dB     | 3.00 → 3.42   | 33.3 dB           |
-| Street          | 7.7 → 9.7 dB      | 1.28 → 1.67   | 17.6 dB           |
-| Babble          | 7.5 → 7.2 dB      | 1.34 → 1.42   | 6.3 dB            |
-| Keyboard        | 7.3 → 7.4 dB      | 1.18 → 1.17   | 0.4 dB            |
-| Music           | 7.4 → 7.4 dB      | 1.40 → 1.42   | 0.8 dB            |
-| **All**         | **7.1 → 12.8 dB** | **1.75 → 2.00** | **16.3 dB**     |
+Listening quality as PESQ predicts it, from 1 to 4.6:
 
-Two things the averages hide. Intelligibility as STOI measures it did not
-improve: 0.901 before, 0.889 after. That is usual for this kind of
-suppressor, which makes speech more pleasant to listen to rather than easier
-to understand. And clean speech is left nearly alone: with no noise at all,
-the output matched the input to 23 to 32 dB SI-SDR.
+|  | VoiceBank-DEMAND | Typing | Everyday sounds | Music | Murmur |
+| --- | --- | --- | --- | --- | --- |
+| Noisy input | 1.97 | 1.31 | 1.73 | 1.69 | 1.35 |
+| RNNoise, original model | 2.31 | 1.56 | 1.90 | 1.76 | 1.41 |
+| RNNoise, 2024 model | 2.14 | **2.27** | **2.35** | **2.13** | 1.33 |
+| Quell, statistical | 2.35 | 1.28 | 1.68 | 1.76 | 1.36 |
+| Quell, neural | **2.40** | 1.93 | 2.10 | 2.00 | **1.54** |
 
-For a sense of what a neural suppressor adds, RNNoise, a small open-source
-recurrent network, was run on the same files (as shipped in the `pyrnnoise`
-0.4.6 package, at 48 kHz with resampling). It made keyboard noise 31 dB
-quieter with PESQ 1.94 and music 20 dB quieter, where Quell did nothing. On
-steady noise it removed more, 26 to 39 dB, but scored lower than Quell on
-SI-SDR because it distorted the synthetic voices: on a clean recording of one
-of them it reached only 15 dB. This test set is probably unfair to a model
-trained on human speech, so read it as a picture of what Quell lacks, not as
-a ranking. That build took about 0.5 ms per 10 ms frame on this machine,
-against 0.01 ms for Quell at the same rate. Whether the package holds an
-optimised build is not known, so take the ratio as an order of magnitude.
+Speech against everything else that is left, SI-SDR in dB:
+
+|  | VoiceBank-DEMAND | Typing | Everyday sounds | Music | Murmur |
+| --- | --- | --- | --- | --- | --- |
+| Noisy input | 8.4 | 9.8 | 10.2 | 7.8 | 4.8 |
+| RNNoise, original model | 13.1 | 11.5 | 10.7 | 7.4 | 4.3 |
+| RNNoise, 2024 model | 12.3 | 12.6 | 12.5 | 9.6 | -2.8 |
+| Quell, statistical | **16.0** | 9.5 | 10.2 | 9.0 | 4.4 |
+| Quell, neural | 15.7 | **13.4** | **13.1** | **11.1** | **5.3** |
+
+Intelligibility, STOI from 0 to 1:
+
+|  | VoiceBank-DEMAND | Typing | Everyday sounds | Music | Murmur |
+| --- | --- | --- | --- | --- | --- |
+| Noisy input | 0.921 | 0.785 | 0.850 | 0.855 | 0.739 |
+| RNNoise, original model | **0.919** | 0.817 | 0.855 | 0.828 | 0.722 |
+| RNNoise, 2024 model | 0.891 | **0.858** | 0.855 | 0.832 | 0.551 |
+| Quell, statistical | 0.905 | 0.775 | 0.837 | 0.852 | 0.713 |
+| Quell, neural | 0.917 | 0.838 | **0.861** | **0.856** | **0.732** |
+
+By how many dB the pauses between words got quieter:
+
+|  | VoiceBank-DEMAND | Typing | Everyday sounds | Music | Murmur |
+| --- | --- | --- | --- | --- | --- |
+| RNNoise, original model | 28 | 19 | 16 | 8 | 1 |
+| RNNoise, 2024 model | **32** | **39** | **34** | **30** | 6 |
+| Quell, statistical | 17 | 3 | 4 | 4 | 4 |
+| Quell, neural | 30 | 30 | 23 | 27 | **15** |
+
+On the machine above, a 48 kHz frame takes RNNoise's original model 49 µs, its
+2024 model 197 µs, and Quell 23 µs with the network and 12 µs without.
+
+The original RNNoise was run as
+[nnnoiseless](https://crates.io/crates/nnnoiseless) 0.5.2, the 2024 model as
+packaged in [pyrnnoise](https://pypi.org/project/pyrnnoise/) 0.4.6, and timed
+in a build of its C sources with AVX2 and 8-bit weights, as its authors advise.
+The list of speech that RNNoise was trained on does not contain these speakers;
+which noise it was trained on is not known in detail. PESQ and STOI only stand
+in for listeners, and no listening test has been done.
 
 To score a recording of your own against its clean original:
 
@@ -358,31 +408,37 @@ target/release/quell eval --clean clean.wav --noisy noisy.wav
 
 ## Limitations
 
-- Keyboard, music, voices and other fast-changing noise are not removed.
-- A sound that holds steady for two or three seconds is taken for noise and
-  faded out, a held note or a dial tone included.
-- A live stream assumes it opens with noise alone. If someone is already
-  talking, their first syllable or two can come out too quiet. Files and
-  uploads avoid this by learning the noise from their opening seconds first.
+- A single other voice in the background is not removed, and neither is echo.
+- The network looks at 8 kHz of bandwidth. Above that, noise is only turned
+  down in eight wide bands, which is coarser.
+- It was trained on English, Spanish, Mandarin and German. Other languages
+  should work, since it does not know words, but have not been measured.
+- A sound that is close to a voice, singing for example, may be kept or
+  chopped up.
+- The statistical model takes any sound that holds steady for two or three
+  seconds for noise, a held note or a dial tone included. In a live stream it
+  assumes that noise comes first: if someone is already talking, their first
+  syllable or two can come out too quiet.
 - The sample rate must be a multiple of 100 Hz from 8 to 192 kHz. 11.025 and
   22.05 kHz are not; resample those first.
-- The high-pass cuts rumble but takes only about 16 dB off a constant offset.
 - Output is not guaranteed to be identical bit for bit across CPU
   architectures.
-- Processing a frame needs up to 32 KiB of stack in an optimised build. Built
-  without optimisation it needs about 300 KiB, so a crate that depends on
+- Processing a frame needs up to 64 KiB of stack in an optimised build. Built
+  without optimisation it needs about 700 KiB, so a crate that depends on
   `quell` should set `[profile.dev.package.quell] opt-level = 3`.
 
 ## Roadmap
 
-The step that would close the gap to Krisp is a small neural suppressor
-running after the statistical stage, with its own inference code so that the
-server keeps its size and has no runtime dependency. It needs real speech and
-noise recordings to train on, which were not reachable where this was built;
-no model has been trained, and none is shipped.
+- Removing other voices near the speaker, which needs a network that knows
+  whose voice to keep.
+- More training: the shipped weights come from about two hours of a four-core CPU.
+- Timing on ARM hardware.
 
-Smaller items: an AVX-512 variant of the frame pipeline, timing on ARM
-hardware, and a proper DC remover.
+## The weights
+
+The network was trained for this project on recordings that anybody can
+download, all under CC0, CC BY or CC BY-SA. [`training/`](training/README.md)
+lists them, thanks their authors, and has everything needed to train it again.
 
 ## Development
 
@@ -395,9 +451,10 @@ cargo clippy --workspace --all-targets
 ```
 
 The tests include the server end to end over real sockets, a check that
-processing never allocates, a C program built against the header, and the
-Rust example above. Two more configurations are worth running after touching
-the SIMD code: the fallback without intrinsics, and ARM under emulation.
+processing never allocates, a C program built against the header, the Rust
+example above, and a comparison of the network with what PyTorch computes.
+Two more configurations are worth running after touching the SIMD code: the
+fallback without intrinsics, and ARM under emulation.
 
 ```bash
 RUSTFLAGS="--cfg quell_scalar" cargo test -p quell
@@ -409,10 +466,11 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CARGO_TARGET
 
 | Path                  | What it is                                              |
 | --------------------- | ------------------------------------------------------- |
-| `crates/quell`        | The engine: FFT, STFT, noise tracking, gains, WAV, PCM  |
+| `crates/quell`        | The engine: FFT, both models, streams, WAV, PCM         |
 | `crates/quell-cli`    | The `quell` command                                     |
 | `crates/quell-server` | `quelld` and `quell-loadtest`                           |
 | `crates/quell-ffi`    | The C interface                                         |
+| `training`            | How the network was trained, in Python and C            |
 | `examples`            | A WebSocket client                                      |
 
 ## License

@@ -3,7 +3,7 @@
 use crate::args::{is_option, Args, Result};
 use crate::denoise::EngineOptions;
 use quell::synth::{mix_at_snr, pink_noise, speech_like, Rng};
-use quell::{Config, Denoiser};
+use quell::{Config, Denoiser, Model};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,9 @@ Options:
                             lockstep like a media server would [default: 1]
   -t, --threads <n>         Threads, each running its own set of streams
                             [default: 1]
-  -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
+  -m, --model <name>        neural or statistical [default: neural]
+  -a, --attenuation <dB>    Most that noise is attenuated [default: 60 with
+                            the neural model, 24 with the statistical one]
       --no-high-pass        Keep rumble below 50 Hz and constant offsets
       --portable            Do not use SIMD variants picked at run time
   -h, --help                Show this help
@@ -157,14 +159,16 @@ pub fn run(mut args: Args) -> Result<()> {
     let audio_seconds = (frames * streams * threads) as f64 / 100.0;
     let realtime = audio_seconds / busy;
 
-    let backend = if portable {
-        "portable (forced)"
-    } else {
-        quell::simd_backend()
+    let backend = match (quell::simd_backend(), options.model) {
+        _ if portable => "portable (forced)",
+        // Only the network has a variant for AVX-512.
+        ("avx512", Model::Statistical) => "avx2",
+        (name, _) => name,
     };
     outln!(
-        "quell {} - {backend} - {rate} Hz, {hop} samples per 10 ms frame",
-        quell::VERSION
+        "quell {} - {backend} - {} model - {rate} Hz, {hop} samples per 10 ms frame",
+        quell::VERSION,
+        options.model,
     );
     outln!(
         "workload        : {threads} thread{} x {streams} stream{} x {} s of audio",

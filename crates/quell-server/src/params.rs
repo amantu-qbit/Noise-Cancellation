@@ -159,6 +159,8 @@ impl Query {
 /// Settings of the suppressor that a request may choose.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineParams {
+    /// How speech is told from noise.
+    pub model: quell::Model,
     /// Largest attenuation applied to noise, in dB.
     pub attenuation_db: f32,
     /// Cut rumble below 50 Hz and most of a constant offset.
@@ -166,13 +168,23 @@ pub struct EngineParams {
 }
 
 impl EngineParams {
-    fn take(query: &mut Query) -> Result<Self, ApiError> {
+    fn take(query: &mut Query, limits: &ServerConfig) -> Result<Self, ApiError> {
+        let model = match query.take(&["model"]) {
+            None => limits.model,
+            Some(name) => name.parse().map_err(|_| {
+                ApiError::bad_request(
+                    "bad_parameter",
+                    format!("'{name}' is not a valid value for model: use neural or statistical"),
+                )
+            })?,
+        };
         let attenuation_db = query
             .number::<f32>(&["attenuation_db", "attenuation"])?
-            .unwrap_or(quell::Config::DEFAULT_ATTENUATION_LIMIT_DB);
+            .unwrap_or(model.default_attenuation_limit_db());
         check_attenuation(attenuation_db)?;
         let high_pass = query.flag(&["high_pass"])?.unwrap_or(true);
         Ok(Self {
+            model,
             attenuation_db,
             high_pass,
         })
@@ -181,6 +193,7 @@ impl EngineParams {
     /// Engine configuration for a stream at `sample_rate`.
     pub fn config(&self, sample_rate: u32) -> quell::Config {
         quell::Config::new(sample_rate)
+            .model(self.model)
             .attenuation_limit_db(self.attenuation_db)
             .high_pass(self.high_pass)
     }
@@ -332,7 +345,7 @@ impl StreamParams {
                 "sample_rate is required, for example /v1/stream?sample_rate=16000",
             )
         })?;
-        let engine = EngineParams::take(&mut query)?;
+        let engine = EngineParams::take(&mut query, limits)?;
         let vad_ms = query.number::<u32>(&["vad"])?.unwrap_or(0);
         if vad_ms != 0 && !(10..=60_000).contains(&vad_ms) {
             return Err(ApiError::bad_request(
@@ -372,7 +385,7 @@ impl BatchParams {
         let mut query = Query::parse(raw);
         query.take(&["api_key"]);
         let layout = take_layout(&mut query, limits)?;
-        let engine = EngineParams::take(&mut query)?;
+        let engine = EngineParams::take(&mut query, limits)?;
         let prime_seconds = query
             .number::<f32>(&["prime"])?
             .unwrap_or(DEFAULT_PRIME_SECONDS);
@@ -414,9 +427,13 @@ mod tests {
         assert_eq!(p.layout.channels, 1);
         assert_eq!(p.layout.format, SampleFormat::S16le);
         assert_eq!(p.layout.block(), 2);
-        assert_eq!(p.engine.attenuation_db, 24.0);
+        assert_eq!(p.engine.attenuation_db, 60.0);
         assert!(p.engine.high_pass);
         assert_eq!(p.vad_frames, 0);
+
+        let query = "sample_rate=16000&model=statistical";
+        let p = StreamParams::parse(Some(query), &limits()).unwrap();
+        assert_eq!(p.engine.attenuation_db, 24.0);
     }
 
     #[test]

@@ -2,7 +2,11 @@
 //!
 //! A real-time noise cancellation engine.
 //!
-//! * **Low latency** – 10 ms frames, 10 ms algorithmic delay.
+//! * **Two models** – a neural one that removes any kind of noise, and a
+//!   statistical one that removes steady noise for a fraction of the work;
+//!   see [`Model`].
+//! * **Low latency** – 10 ms frames, 20 ms of delay, or 10 ms with the
+//!   statistical model.
 //! * **Cheap** – a frame takes microseconds on one core, with no heap
 //!   allocation, locking or system calls on the audio path.
 //! * **Self-contained** – pure Rust with no dependencies; SIMD variants are
@@ -35,6 +39,7 @@
 mod denoiser;
 pub mod fastmath;
 pub mod fft;
+mod neural;
 pub mod pcm;
 mod simd;
 mod spectral;
@@ -43,7 +48,7 @@ mod stream;
 pub mod synth;
 pub mod wav;
 
-pub use denoiser::{simd_backend, Config, Denoiser, FrameInfo};
+pub use denoiser::{simd_backend, Config, Denoiser, FrameInfo, Model};
 pub use stft::is_supported_sample_rate;
 pub use stream::{Alignment, MultiChannelDenoiser, StreamDenoiser};
 

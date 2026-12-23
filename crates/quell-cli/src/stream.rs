@@ -15,12 +15,17 @@ Options:
                             multiple of 100 from 8000 to 192000
   -c, --channels <n>        Interleaved channels [default: 1]
   -f, --format <fmt>        s16le or f32le [default: s16le]
-  -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
+  -m, --model <name>        neural: removes any noise, typing and music
+                            included; statistical: removes steady noise only,
+                            for much less work [default: neural]
+  -a, --attenuation <dB>    Most that noise is attenuated [default: 60 with
+                            the neural model, 24 with the statistical one]
       --no-high-pass        Keep rumble below 50 Hz and constant offsets
   -h, --help                Show this help
 
 Output is written as soon as each 10 ms frame is ready and trails the input
-by 10 ms. Example with ffmpeg on both ends:
+by 20 ms, or by 10 ms with the statistical model. Example with ffmpeg on both
+ends:
 
   ffmpeg -i in.mp3 -f s16le -ar 48000 -ac 1 - | quell stream -r 48000 \\
     | ffmpeg -f s16le -ar 48000 -ac 1 -i - out.wav

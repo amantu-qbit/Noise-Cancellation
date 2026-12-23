@@ -2,8 +2,9 @@
  * Quell: real-time noise cancellation.
  *
  * One QuellDenoiser cleans one mono stream. Audio goes through it in frames
- * of exactly 10 ms (quell_frame_size() samples), and comes out 10 ms late.
- * For several channels, use one denoiser per channel.
+ * of exactly 10 ms (quell_frame_size() samples), and comes out 20 ms late,
+ * or 10 ms with the statistical model. For several channels, use one denoiser
+ * per channel.
  *
  *     QuellDenoiser *denoiser = quell_create(48000);
  *     size_t n = quell_frame_size(denoiser);           // 480
@@ -13,10 +14,10 @@
  *     }
  *     quell_destroy(denoiser);
  *
- * Processing a frame takes a few microseconds and never allocates memory,
+ * Processing a frame takes some microseconds and never allocates memory,
  * takes a lock or calls into the operating system, so it may be done on a
- * real-time audio thread. It uses up to 32 KiB of stack in an
- * optimised build of the library.
+ * real-time audio thread. In an optimised build of the library it uses up
+ * to 64 KiB of stack, with the statistical model up to 32 KiB.
  *
  * A denoiser must not be used from two threads at the same time; different
  * denoisers are independent. Link with libquell_ffi.
@@ -36,25 +37,35 @@ extern "C" {
 #define QUELL_ERROR_NULL (-1)  /* A pointer argument was NULL. */
 #define QUELL_ERROR_RANGE (-2) /* A value was out of range. */
 
+/* How speech is told from noise, for quell_create_with_model(). */
+#define QUELL_MODEL_NEURAL 0      /* Removes any noise, 20 ms of delay. */
+#define QUELL_MODEL_STATISTICAL 1 /* Removes steady noise only, for a fraction
+                                     of the work, 10 ms of delay. */
+
 typedef struct QuellDenoiser QuellDenoiser;
 
 /* The version of the library, such as "0.1.0". The string is static. */
 const char *quell_version(void);
 
 /* The instruction set the library selected on this machine, such as
- * "avx2", "sse2" or "neon". The string is static. */
+ * "avx512", "avx2", "sse2" or "neon". The string is static. */
 const char *quell_simd_backend(void);
 
 /* 1 if audio at this sample rate can be processed, 0 if not. 8000, 16000,
  * 24000, 32000, 44100 and 48000 Hz are supported, among others. */
 int quell_sample_rate_supported(uint32_t sample_rate);
 
-/* Create a denoiser for one mono stream, with noise attenuated by up to
- * 24 dB and rumble below 50 Hz cut. Returns NULL if the sample rate is not
- * supported, and only then: if the few kilobytes it needs cannot be
- * allocated, the library ends the process, as it does on an internal
- * error. */
+/* Create a denoiser for one mono stream, with the neural model, noise
+ * attenuated by up to 60 dB and rumble below 50 Hz cut. Returns NULL if the
+ * sample rate is not supported, and only then: if the few kilobytes it needs
+ * cannot be allocated, the library ends the process, as it does on an
+ * internal error. */
 QuellDenoiser *quell_create(uint32_t sample_rate);
+
+/* The same with one of the QUELL_MODEL values; the statistical model
+ * attenuates noise by up to 24 dB. Returns NULL if the sample rate is not
+ * supported or the model is not known. */
+QuellDenoiser *quell_create_with_model(uint32_t sample_rate, int model);
 
 /* Free a denoiser. NULL is ignored. */
 void quell_destroy(QuellDenoiser *denoiser);
@@ -65,11 +76,12 @@ uint32_t quell_sample_rate(const QuellDenoiser *denoiser);
 /* Samples in one frame, which is 10 ms of audio; 0 for NULL. */
 size_t quell_frame_size(const QuellDenoiser *denoiser);
 
-/* Samples by which the output lags the input (10 ms); 0 for NULL. */
+/* Samples by which the output lags the input: 20 ms with the neural model,
+ * 10 ms with the statistical one; 0 for NULL. */
 size_t quell_latency(const QuellDenoiser *denoiser);
 
 /* Set the most that noise is attenuated, from 0 to 100 dB. Less leaves more
- * of the background and sounds more natural. May be changed at any time. */
+ * of the background in place. May be changed at any time. */
 int quell_set_attenuation_limit_db(QuellDenoiser *denoiser, float db);
 
 /* Turn the cut of rumble below 50 Hz on (non-zero) or off (0). */

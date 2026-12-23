@@ -1,6 +1,7 @@
 //! The frame-level noise suppressor.
 
 use crate::fastmath::db_to_amplitude;
+use crate::neural::{self, NeuralSuppressor};
 use crate::pcm;
 use crate::spectral::{self, sum, StatSuppressor};
 use crate::stft::{self, Plan, Stft};
@@ -49,36 +50,104 @@ const STACK_LARGE: usize = scratch_len(480, 960);
 #[repr(align(64))]
 struct OnStack<const LEN: usize>([f32; LEN]);
 
+/// How speech is told from noise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Model {
+    /// A small neural network that has learned what speech sounds like. It
+    /// removes any kind of noise, sudden and changing ones such as typing,
+    /// music or a dog included. Output is delayed by 20 ms.
+    #[default]
+    Neural,
+    /// Signal statistics: whatever is steadier than speech is noise. This
+    /// removes hum, hiss, fans, engines and wind, not typing or music, at a
+    /// fraction of the cost. Output is delayed by 10 ms.
+    Statistical,
+}
+
+impl Model {
+    /// Every model, the default one first.
+    pub const ALL: [Model; 2] = [Model::Neural, Model::Statistical];
+
+    /// The name used on command lines and in requests, which
+    /// [`from_str`](std::str::FromStr) reads back.
+    pub fn name(self) -> &'static str {
+        match self {
+            Model::Neural => "neural",
+            Model::Statistical => "statistical",
+        }
+    }
+
+    /// Frames of 10 ms by which output is behind input.
+    pub const fn latency_frames(self) -> usize {
+        match self {
+            Model::Neural => 1 + neural::AHEAD,
+            Model::Statistical => 1,
+        }
+    }
+
+    /// The most that noise is attenuated, in dB, unless a [`Config`] says
+    /// otherwise. The neural model may remove practically all of it. The
+    /// statistical one makes mistakes that would stand out against silence,
+    /// so it leaves enough to cover them.
+    pub const fn default_attenuation_limit_db(self) -> f32 {
+        match self {
+            Model::Neural => 60.0,
+            Model::Statistical => 24.0,
+        }
+    }
+}
+
+impl std::fmt::Display for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.name())
+    }
+}
+
+impl std::str::FromStr for Model {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        let known = Model::ALL.into_iter().find(|m| m.name() == name);
+        known.ok_or(Error::InvalidConfig("model must be neural or statistical"))
+    }
+}
+
 /// Settings for a [`Denoiser`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// Sample rate in Hz. 8, 16, 24, 32, 44.1 and 48 kHz are the common
     /// choices; any multiple of 100 Hz from 8 kHz to 192 kHz works.
     pub sample_rate: u32,
-    /// The most that noise is attenuated, in dB. Lower values leave more of
-    /// the background in place and sound more natural; higher values are more
-    /// aggressive.
-    pub attenuation_limit_db: f32,
+    /// How speech is told from noise.
+    pub model: Model,
+    /// The most that noise is attenuated, in dB, from 0 to 100. Lower values
+    /// leave more of the background in place. `None` stands for what suits
+    /// the model, [`Model::default_attenuation_limit_db`].
+    pub attenuation_limit_db: Option<f32>,
     /// Cut rumble below roughly 50 Hz, and most of a constant offset.
     pub high_pass: bool,
 }
 
 impl Config {
-    /// Default attenuation limit in dB.
-    pub const DEFAULT_ATTENUATION_LIMIT_DB: f32 = 24.0;
-
     /// Default settings for `sample_rate`.
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate,
-            attenuation_limit_db: Self::DEFAULT_ATTENUATION_LIMIT_DB,
+            model: Model::default(),
+            attenuation_limit_db: None,
             high_pass: true,
         }
     }
 
+    /// Set how speech is told from noise.
+    pub fn model(mut self, model: Model) -> Self {
+        self.model = model;
+        self
+    }
+
     /// Set the attenuation limit in dB.
     pub fn attenuation_limit_db(mut self, db: f32) -> Self {
-        self.attenuation_limit_db = db;
+        self.attenuation_limit_db = Some(db);
         self
     }
 
@@ -88,13 +157,16 @@ impl Config {
         self
     }
 
-    fn validate(&self) -> Result<(), Error> {
-        if !(0.0..=100.0).contains(&self.attenuation_limit_db) {
+    /// The part of the input that is always let through.
+    fn floor_gain(&self) -> Result<f32, Error> {
+        let default = self.model.default_attenuation_limit_db();
+        let limit = self.attenuation_limit_db.unwrap_or(default);
+        if !(0.0..=100.0).contains(&limit) {
             return Err(Error::InvalidConfig(
                 "attenuation_limit_db must be between 0 and 100",
             ));
         }
-        Ok(())
+        Ok(db_to_amplitude(-limit))
     }
 }
 
@@ -113,28 +185,39 @@ pub(crate) enum Kernel {
     Avx2,
 }
 
-pub(crate) fn kernel() -> Kernel {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    *KERNEL.get_or_init(|| {
-        let forced_off = std::env::var_os("QUELL_SIMD")
-            .is_some_and(|v| v == "off" || v == "portable" || v == "0");
-        if forced_off {
-            return Kernel::Portable;
+/// The variants for the frame and for the network that this processor runs
+/// best. The environment variable `QUELL_SIMD` can rule some out: `avx2`
+/// stops there, `off` leaves what every processor of the kind has.
+pub(crate) fn kernels() -> (Kernel, neural::Kernel) {
+    static KERNELS: OnceLock<(Kernel, neural::Kernel)> = OnceLock::new();
+    *KERNELS.get_or_init(|| {
+        let limit = std::env::var_os("QUELL_SIMD").unwrap_or_default();
+        if limit == "off" || limit == "portable" || limit == "0" {
+            return (Kernel::Portable, neural::Kernel::Base);
         }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            return Kernel::Avx2;
+            let network = if std::arch::is_x86_feature_detected!("avx512f") && limit != "avx2" {
+                neural::Kernel::Avx512
+            } else if std::arch::is_x86_feature_detected!("fma") {
+                neural::Kernel::Avx2
+            } else {
+                neural::Kernel::Base
+            };
+            return (Kernel::Avx2, network);
         }
-        Kernel::Portable
+        (Kernel::Portable, neural::Kernel::Base)
     })
 }
 
-/// Name of the instruction set the engine selected at run time.
+/// Name of the widest instruction set the engine uses on this processor.
 pub fn simd_backend() -> &'static str {
-    match kernel() {
+    match kernels() {
         #[cfg(target_arch = "x86_64")]
-        Kernel::Avx2 => "avx2",
-        Kernel::Portable => {
+        (_, neural::Kernel::Avx512) => "avx512",
+        #[cfg(target_arch = "x86_64")]
+        (Kernel::Avx2, _) => "avx2",
+        _ => {
             if cfg!(target_arch = "aarch64") {
                 "neon"
             } else if cfg!(target_arch = "x86_64") {
@@ -146,12 +229,19 @@ pub fn simd_backend() -> &'static str {
     }
 }
 
+#[derive(Debug)]
+enum Suppressor {
+    Neural(NeuralSuppressor),
+    Statistical(StatSuppressor),
+}
+
 /// Real-time noise suppressor for one mono stream.
 ///
 /// Audio is processed in frames of exactly 10 ms ([`Denoiser::frame_size`]
-/// samples). Output is delayed by one frame. After construction the
-/// processing calls never allocate, lock or make system calls, so a
-/// `Denoiser` can be driven from a real-time audio thread.
+/// samples). Output is delayed by one or two frames, depending on the
+/// [`Model`]. After construction the processing calls never allocate, lock
+/// or make system calls, so a `Denoiser` can be driven from a real-time
+/// audio thread.
 ///
 /// ```
 /// use quell::{Config, Denoiser};
@@ -166,7 +256,7 @@ pub fn simd_backend() -> &'static str {
 pub struct Denoiser {
     config: Config,
     stft: Stft,
-    stat: StatSuppressor,
+    suppressor: Suppressor,
     /// Scratch memory of a stream whose frames are too large for the stack;
     /// empty otherwise.
     scratch: Box<[f32]>,
@@ -178,20 +268,24 @@ pub struct Denoiser {
 impl Denoiser {
     /// Create a suppressor.
     pub fn new(config: Config) -> Result<Self, Error> {
-        config.validate()?;
+        let floor = config.floor_gain()?;
         let plan = Plan::get(config.sample_rate)?;
         let bins = plan.bins();
         let need = scratch_len(plan.hop(), plan.transform_size());
-        let floor = db_to_amplitude(-config.attenuation_limit_db);
         Ok(Self {
             stft: Stft::new(plan),
-            stat: StatSuppressor::new(bins, floor),
+            suppressor: match config.model {
+                Model::Neural => {
+                    Suppressor::Neural(NeuralSuppressor::new(bins, floor, kernels().1))
+                }
+                Model::Statistical => Suppressor::Statistical(StatSuppressor::new(bins, floor)),
+            },
             scratch: if need > STACK_LARGE {
                 vec![0.0; need].into_boxed_slice()
             } else {
                 Box::default()
             },
-            kernel: kernel(),
+            kernel: kernels().0,
             priming: false,
             config,
         })
@@ -213,18 +307,21 @@ impl Denoiser {
         self.stft.plan().hop()
     }
 
-    /// Delay between input and output, in samples (10 ms).
+    /// Delay between input and output, in samples: 20 ms with the neural
+    /// model, 10 ms with the statistical one.
     #[inline]
     pub fn latency_samples(&self) -> usize {
-        self.stft.plan().hop()
+        self.config.model.latency_frames() * self.frame_size()
     }
 
     /// Change the attenuation limit while running.
     pub fn set_attenuation_limit_db(&mut self, db: f32) -> Result<(), Error> {
-        let mut config = self.config.clone();
-        config.attenuation_limit_db = db;
-        config.validate()?;
-        self.stat.set_floor_gain(db_to_amplitude(-db));
+        let config = self.config.clone().attenuation_limit_db(db);
+        let floor = config.floor_gain()?;
+        match &mut self.suppressor {
+            Suppressor::Neural(net) => net.set_floor_gain(floor),
+            Suppressor::Statistical(stat) => stat.set_floor_gain(floor),
+        }
         self.config = config;
         Ok(())
     }
@@ -239,12 +336,19 @@ impl Denoiser {
     #[doc(hidden)]
     pub fn force_portable(&mut self) {
         self.kernel = Kernel::Portable;
+        if let Suppressor::Neural(net) = &mut self.suppressor {
+            net.set_kernel(neural::Kernel::Base);
+        }
     }
 
-    /// Forget everything about the stream: buffered audio and noise profile.
+    /// Forget everything about the stream: buffered audio and what was
+    /// learned from it.
     pub fn reset(&mut self) {
         self.stft.reset();
-        self.stat.reset();
+        match &mut self.suppressor {
+            Suppressor::Neural(net) => net.reset(),
+            Suppressor::Statistical(stat) => stat.reset(),
+        }
         self.priming = false;
     }
 
@@ -265,7 +369,7 @@ impl Denoiser {
     pub fn prime(&mut self, audio: &[f32]) {
         let hop = self.frame_size();
         if !self.priming {
-            self.stft.reset();
+            self.forget_audio();
             self.priming = true;
         }
         for frame in audio.chunks_exact(hop) {
@@ -273,13 +377,22 @@ impl Denoiser {
         }
     }
 
-    /// Forget the audio seen while priming, but not what was learned from
-    /// it, before the first frame is processed.
+    /// Forget the audio seen while priming before the first frame is
+    /// processed.
     #[inline(always)]
     fn end_priming(&mut self) {
         if self.priming {
-            self.stft.reset();
+            self.forget_audio();
             self.priming = false;
+        }
+    }
+
+    /// Forget the audio that is still to come out, but not what was learned
+    /// about the stream.
+    fn forget_audio(&mut self) {
+        self.stft.reset();
+        if let Suppressor::Neural(net) = &mut self.suppressor {
+            net.forget_audio();
         }
     }
 
@@ -416,33 +529,40 @@ impl Denoiser {
         for k in 0..bins {
             power[k] = re[k] * re[k] + im[k] * im[k];
         }
-
-        // Digital silence is passed through and teaches nothing.
+        // Digital silence teaches nothing and is passed through.
         let silent = sum(power) <= SILENCE_POWER * bins as f32;
-        if !silent {
-            self.stat.observe(power);
-        }
+        let observing = matches!(io, Io::Observe(_));
+
+        let speech_probability = match &mut self.suppressor {
+            Suppressor::Neural(net) => net.process(re, im, silent),
+            Suppressor::Statistical(stat) => {
+                if !silent {
+                    stat.observe(power);
+                }
+                if silent || observing {
+                    gain.fill(1.0);
+                    0.0
+                } else {
+                    let speech = stat.gains(power, gain, suppressor);
+                    for k in 0..bins {
+                        re[k] *= gain[k];
+                        im[k] *= gain[k];
+                    }
+                    speech
+                }
+            }
+        };
         let (output, pcm_output): (&mut [f32], Option<&mut [i16]>) = match io {
             Io::Separate(_, output) => (output, None),
             Io::InPlace(frame) => (frame, None),
             Io::Pcm16(_, output) | Io::Pcm16InPlace(output) => (pcm, Some(output)),
             Io::Observe(_) => return FrameInfo::default(),
         };
-
-        let speech_probability = if silent {
-            gain.fill(1.0);
-            0.0
-        } else {
-            self.stat.gains(power, gain, suppressor)
-        };
         if self.config.high_pass {
-            for (g, &h) in gain.iter_mut().zip(HIGH_PASS.iter()) {
-                *g *= h;
+            for (k, &h) in HIGH_PASS.iter().enumerate() {
+                re[k] *= h;
+                im[k] *= h;
             }
-        }
-        for k in 0..bins {
-            re[k] *= gain[k];
-            im[k] *= gain[k];
         }
 
         self.stft.synthesize(re, im, output, transform);

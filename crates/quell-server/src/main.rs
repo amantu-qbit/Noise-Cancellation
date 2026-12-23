@@ -21,6 +21,9 @@ Every option can also be set through the environment variable shown.
 OPTIONS:
     -l, --listen <ADDR>             Address to listen on [QUELL_LISTEN, default 0.0.0.0:8080]
     -t, --threads <N>               Worker threads [QUELL_THREADS, default: one per CPU]
+    -m, --model <NAME>              Model for requests that do not name one: neural removes any
+                                    noise, statistical steady noise only, for much less work
+                                    [QUELL_MODEL, default neural]
         --max-connections <N>       Connections with an ordinary request at once; a stream
                                     is not counted [QUELL_MAX_CONNECTIONS, default 1024]
         --max-streams <N>           Concurrent WebSocket streams [QUELL_MAX_STREAMS, default 10000]
@@ -51,10 +54,12 @@ QUELL_API_KEYS, separated by commas; without any key the server is open.
 
 ENDPOINTS:
     GET  /v1/stream?sample_rate=16000[&channels=1][&format=s16le|f32le]
-                   [&attenuation_db=24][&high_pass=true][&vad=100]
+                   [&model=neural|statistical][&attenuation_db=60]
+                   [&high_pass=true][&vad=100]
          WebSocket. Send raw PCM in binary messages; cleaned PCM comes back
-         10 ms later.
-    POST /v1/denoise[?attenuation_db=24][&high_pass=true][&prime=3]
+         20 ms later, or 10 ms with the statistical model.
+    POST /v1/denoise[?model=neural|statistical][&attenuation_db=60]
+                    [&high_pass=true][&prime=3]
          Upload a WAV file (or raw PCM with sample_rate, channels and format
          in the query); the cleaned audio is the response. The noise is first
          learned from the opening 'prime' seconds, so the response starts
@@ -109,11 +114,13 @@ fn options(
             }
             "-l" => "--listen",
             "-t" => "--threads",
+            "-m" => "--model",
             other => other,
         };
-        const KNOWN: [&str; 14] = [
+        const KNOWN: [&str; 15] = [
             "--listen",
             "--threads",
+            "--model",
             "--max-connections",
             "--header-timeout",
             "--max-streams",
@@ -205,6 +212,12 @@ fn options(
         threads: number("--threads", "QUELL_THREADS", cpus as u64, 1)?.min(1024) as usize,
         shutdown_grace: seconds("--shutdown-grace", "QUELL_SHUTDOWN_GRACE", 10.0)?,
         config: ServerConfig {
+            model: match lookup("--model", "QUELL_MODEL") {
+                None => defaults.model,
+                Some((source, name)) => name.trim().parse().map_err(|_| {
+                    format!("{source}: '{name}' is not a model: use neural or statistical")
+                })?,
+            },
             max_connections: number(
                 "--max-connections",
                 "QUELL_MAX_CONNECTIONS",

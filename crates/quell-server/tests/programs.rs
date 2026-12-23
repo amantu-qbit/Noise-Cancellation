@@ -200,7 +200,7 @@ fn the_load_tester_drives_a_server_that_then_stops_cleanly() {
     assert_eq!(report["connections"], 4);
     assert_eq!(report["completed"], 4);
     assert_eq!(report["failed"], 0);
-    // One second on each stream, and the 10 ms that the engine holds back.
+    // One second on each stream, and the 20 ms that the engine holds back.
     let audio = report["audio_seconds"].as_f64().unwrap();
     assert!((3.9..=4.1).contains(&audio), "{audio} s of audio came back");
     assert!(report["round_trip_ms"]["p50"].as_f64().unwrap() > 0.0);

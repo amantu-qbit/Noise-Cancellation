@@ -1,10 +1,11 @@
 //! `GET /v1/stream`: real-time suppression over a WebSocket.
 //!
 //! The client sends binary messages of raw interleaved PCM and receives
-//! binary messages of the same layout, delayed by 10 ms. A message of whole
-//! 10 ms frames is answered by one message of the same size. Text messages
-//! carry JSON: the server announces `ready`, may send `vad` and `error`
-//! events, and understands `configure`, `reset` and `finish`.
+//! binary messages of the same layout, delayed by 20 ms, or by 10 ms with the
+//! statistical model. A message of whole 10 ms frames is answered by one
+//! message of the same size. Text messages carry JSON: the server announces
+//! `ready`, may send `vad` and `error` events, and understands `configure`,
+//! `reset` and `finish`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -150,7 +151,8 @@ async fn serve(
         "channels": layout.channels,
         "format": layout.format.name(),
         "frame_samples": frame_samples,
-        "latency_ms": 10,
+        "model": params.engine.model.name(),
+        "latency_ms": 10 * params.engine.model.latency_frames(),
         "attenuation_db": params.engine.attenuation_db,
     });
     if !send(&mut socket, Message::Text(ready.to_string().into()), idle).await {
@@ -364,7 +366,7 @@ async fn send(socket: &mut WebSocket, message: Message, limit: Duration) -> bool
 /// A control message from the client.
 #[derive(Debug, PartialEq)]
 enum Control {
-    /// Flush the last 10 ms and close.
+    /// Flush what is still inside the engine and close.
     Finish,
     /// Forget everything heard so far, as if newly connected.
     Reset,

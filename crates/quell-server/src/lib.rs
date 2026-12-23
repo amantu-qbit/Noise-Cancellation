@@ -4,9 +4,9 @@
 //!
 //! | Endpoint            | Purpose                                              |
 //! |---------------------|------------------------------------------------------|
-//! | `GET /v1/stream`    | WebSocket: raw PCM in, cleaned PCM out, 10 ms behind |
+//! | `GET /v1/stream`    | WebSocket: raw PCM in, cleaned PCM out, 20 ms behind |
 //! | `POST /v1/denoise`  | Upload a WAV file or raw PCM, receive it cleaned     |
-//! | `GET /v1/info`      | Version, limits and supported formats as JSON        |
+//! | `GET /v1/info`      | Version, limits, models and formats as JSON          |
 //! | `GET /healthz`      | Liveness probe                                       |
 //! | `GET /metrics`      | Prometheus metrics                                   |
 //!
@@ -104,7 +104,12 @@ async fn info(
             "version": quell::VERSION,
             "simd": quell::simd_backend(),
             "frame_ms": 10,
-            "latency_ms": 10,
+            "latency_ms": 10 * config.model.latency_frames(),
+            "model": config.model.name(),
+            "models": quell::Model::ALL.map(|m| serde_json::json!({
+                "name": m.name(),
+                "latency_ms": 10 * m.latency_frames(),
+            })),
             // The usual ones; any multiple of the step within the range works.
             "sample_rates": [8000, 12000, 16000, 24000, 32000, 44100, 48000, 88200, 96000],
             "sample_rate_min": quell::stft::MIN_SAMPLE_RATE,

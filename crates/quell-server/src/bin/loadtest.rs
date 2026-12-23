@@ -31,6 +31,8 @@ time and memory of the server as shown by its /metrics page.
 OPTIONS:
     -c, --connections <N>   Concurrent streams [default 100]
     -d, --duration <SEC>    Seconds of audio sent on each stream [default 10]
+    -m, --model <NAME>      neural or statistical [default: whatever the server
+                            uses unless asked]
     -r, --rate <HZ>         Sample rate [default 16000]
         --channels <N>      Channels [default 1]
         --format <FORMAT>   s16le or f32le [default s16le]
@@ -50,6 +52,7 @@ struct Options {
     addr: String,
     connections: usize,
     seconds: f64,
+    model: Option<quell::Model>,
     sample_rate: u32,
     channels: usize,
     format: SampleFormat,
@@ -66,6 +69,7 @@ impl Default for Options {
             addr: "127.0.0.1:8080".into(),
             connections: 100,
             seconds: 10.0,
+            model: None,
             sample_rate: 16_000,
             channels: 1,
             format: SampleFormat::S16le,
@@ -93,6 +97,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>,
         match arg.as_str() {
             "-c" | "--connections" => options.connections = number(&arg, args.next())?,
             "-d" | "--duration" => options.seconds = number(&arg, args.next())?,
+            "-m" | "--model" => options.model = Some(number(&arg, args.next())?),
             "-r" | "--rate" => options.sample_rate = number(&arg, args.next())?,
             "--channels" => options.channels = number(&arg, args.next())?,
             "--format" => {
@@ -427,6 +432,9 @@ async fn run(options: Options) -> Result<bool, String> {
         options.channels,
         options.format.name()
     );
+    if let Some(model) = options.model {
+        url.push_str(&format!("&model={model}"));
+    }
     if let Some(key) = &options.api_key {
         // The key may hold characters that mean something in a URL.
         url.push_str("&api_key=");
@@ -530,10 +538,13 @@ async fn run(options: Options) -> Result<bool, String> {
             _ => "null".to_string(),
         };
         let mut out = format!(
-            "{{\"connections\":{},\"completed\":{completed},\"failed\":{failed},\
+            "{{\"connections\":{},\"completed\":{completed},\"failed\":{failed},\"model\":{},\
              \"sample_rate\":{},\"channels\":{},\"format\":\"{}\",\"chunk_ms\":{},\
              \"flood\":{},\"elapsed_seconds\":{:.3},\"audio_seconds\":{audio_seconds:.3}",
             options.connections,
+            options
+                .model
+                .map_or("null".to_string(), |m| format!("\"{m}\"")),
             options.sample_rate,
             options.channels,
             options.format.name(),
@@ -570,11 +581,14 @@ async fn run(options: Options) -> Result<bool, String> {
         outln!("{out}");
     } else {
         outln!(
-            "{} stream{} to {}, {} s each: {} Hz, {} channel{}, {}, {} ms per message, {}",
+            "{} stream{} to {}, {} s each: {}{} Hz, {} channel{}, {}, {} ms per message, {}",
             options.connections,
             if options.connections == 1 { "" } else { "s" },
             options.addr,
             options.seconds,
+            options
+                .model
+                .map_or(String::new(), |m| format!("{m} model, ")),
             options.sample_rate,
             options.channels,
             if options.channels == 1 { "" } else { "s" },
@@ -612,7 +626,7 @@ async fn run(options: Options) -> Result<bool, String> {
                 trip.max_ms(),
             );
             outln!("                from sending a message to having its audio back; the engine's");
-            outln!("                own delay of 10 ms comes on top");
+            outln!("                own delay of 20 ms (statistical model: 10 ms) comes on top");
             outln!(
                 "send lag        p99 {:.2} ms   max {:.2} ms   (how late this tool itself was)",
                 lag.quantile_ms(0.99),
@@ -740,12 +754,16 @@ mod tests {
         assert_eq!((o.seconds, o.chunk_ms, o.flood), (2.5, 10, true));
         assert_eq!(o.format, SampleFormat::F32le);
         assert_eq!(o.addr, "example:9000");
+        assert_eq!(o.model, None);
+        let o = parse("--model statistical").unwrap().unwrap();
+        assert_eq!(o.model, Some(quell::Model::Statistical));
         assert_eq!(parse("").unwrap().unwrap().addr, "127.0.0.1:8080");
         for bad in [
             "-c 0",
             "-d 0",
             "--chunk-ms 0",
             "--format mp3",
+            "--model magic",
             "--speed 2",
             "-c",
             "a b",

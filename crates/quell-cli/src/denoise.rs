@@ -2,7 +2,7 @@
 
 use crate::args::{is_option, Args, Result};
 use quell::wav::{WavReader, WavSpec, WavWriter};
-use quell::{Alignment, Config, MultiChannelDenoiser};
+use quell::{Alignment, Config, Model, MultiChannelDenoiser};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, StdoutLock, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,11 @@ Without an output name, 'name.wav' is written to 'name.denoised.wav'.
 
 Options:
   -o, --output <file>       Output file
-  -a, --attenuation <dB>    Most that noise is attenuated [default: 24]
+  -m, --model <name>        neural: removes any noise, typing and music
+                            included; statistical: removes steady noise only,
+                            for much less work [default: neural]
+  -a, --attenuation <dB>    Most that noise is attenuated [default: 60 with
+                            the neural model, 24 with the statistical one]
       --no-high-pass        Keep rumble below 50 Hz and constant offsets
       --prime <seconds>     Learn the noise from this much of the opening
                             before cleaning it [default: 3 for a file, 0 for
@@ -44,14 +48,17 @@ const MAX_PRIME_SECONDS: f32 = 60.0;
 
 /// Shared options that shape the suppressor.
 pub struct EngineOptions {
-    pub attenuation_db: f32,
+    pub model: Model,
+    /// `None` for what suits the model.
+    pub attenuation_db: Option<f32>,
     pub high_pass: bool,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
-            attenuation_db: Config::DEFAULT_ATTENUATION_LIMIT_DB,
+            model: Model::default(),
+            attenuation_db: None,
             high_pass: true,
         }
     }
@@ -61,7 +68,8 @@ impl EngineOptions {
     /// Consume `arg` if it is an engine option.
     pub fn accept(&mut self, arg: &str, args: &mut Args) -> Result<bool> {
         match arg {
-            "-a" | "--attenuation" => self.attenuation_db = args.parse(arg)?,
+            "-m" | "--model" => self.model = args.parse(arg)?,
+            "-a" | "--attenuation" => self.attenuation_db = Some(args.parse(arg)?),
             "--no-high-pass" => self.high_pass = false,
             _ => return Ok(false),
         }
@@ -69,9 +77,12 @@ impl EngineOptions {
     }
 
     pub fn config(&self, sample_rate: u32) -> Config {
-        Config::new(sample_rate)
-            .attenuation_limit_db(self.attenuation_db)
-            .high_pass(self.high_pass)
+        Config {
+            sample_rate,
+            model: self.model,
+            attenuation_limit_db: self.attenuation_db,
+            high_pass: self.high_pass,
+        }
     }
 }
 

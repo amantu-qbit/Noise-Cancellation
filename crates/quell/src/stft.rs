@@ -285,6 +285,16 @@ mod tests {
     }
 
     #[test]
+    fn plans_are_shared_and_go_with_their_last_user() {
+        let rate = 8_300; // used by no other test
+        let plan = Plan::get(rate).unwrap();
+        assert!(Arc::ptr_eq(&plan, &Plan::get(rate).unwrap()));
+        let gone = Arc::downgrade(&plan);
+        drop(plan);
+        assert!(gone.upgrade().is_none());
+    }
+
+    #[test]
     fn the_transform_is_the_window_or_slightly_longer() {
         // These rates need no padding.
         for rate in [8000u32, 12000, 16000, 24000, 32000, 48000, 96000, 192000] {

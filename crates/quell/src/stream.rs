@@ -7,8 +7,9 @@ use crate::Error;
 /// How output is aligned with input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Alignment {
-    /// Live streaming: the output is the input delayed by the engine latency
-    /// (10 ms). [`StreamDenoiser::finish`] emits the remaining tail.
+    /// Live streaming: the output lags the input by
+    /// [`Denoiser::latency_samples`]. [`StreamDenoiser::finish`] emits the
+    /// remaining tail.
     #[default]
     Streaming,
     /// Offline processing: the latency is removed, so output sample `n`
@@ -43,11 +44,11 @@ impl StreamDenoiser {
         let denoiser = Denoiser::new(config)?;
         let hop = denoiser.frame_size();
         Ok(Self {
-            denoiser,
             alignment,
             hop,
             pending: Vec::with_capacity(hop),
-            skip: Self::initial_skip(alignment, hop),
+            skip: Self::initial_skip(alignment, &denoiser),
+            denoiser,
             fed: 0,
             emitted: 0,
             speech: 0.0,
@@ -56,10 +57,10 @@ impl StreamDenoiser {
         })
     }
 
-    fn initial_skip(alignment: Alignment, hop: usize) -> usize {
+    fn initial_skip(alignment: Alignment, denoiser: &Denoiser) -> usize {
         match alignment {
             Alignment::Streaming => 0,
-            Alignment::Aligned => hop,
+            Alignment::Aligned => denoiser.latency_samples(),
         }
     }
 
@@ -165,13 +166,13 @@ impl StreamDenoiser {
     /// End the stream: flush buffered audio into `out` and reset for reuse.
     ///
     /// In [`Alignment::Aligned`] mode the total output then equals the total
-    /// input; in [`Alignment::Streaming`] mode it is one frame longer, the
+    /// input; in [`Alignment::Streaming`] mode it is longer by the delay, the
     /// extra samples being the tail that was still inside the engine.
     /// Returns the number of samples appended.
     pub fn finish(&mut self, out: &mut Vec<f32>) -> usize {
         let before = out.len();
         let target = match self.alignment {
-            Alignment::Streaming => self.fed + self.hop as u64,
+            Alignment::Streaming => self.fed + self.denoiser.latency_samples() as u64,
             Alignment::Aligned => self.fed,
         };
         if self.fed > 0 {
@@ -180,10 +181,12 @@ impl StreamDenoiser {
                 self.run_frame(None, out);
                 self.pending.clear();
             }
-            // One frame of silence pushes the overlap tail out.
-            self.pending.resize(self.hop, 0.0);
-            self.run_frame(None, out);
-            self.pending.clear();
+            // Silence pushes out what is still inside.
+            while self.emitted < target {
+                self.pending.resize(self.hop, 0.0);
+                self.run_frame(None, out);
+                self.pending.clear();
+            }
             let excess = self.emitted.saturating_sub(target) as usize;
             out.truncate(out.len() - excess.min(out.len() - before));
         }
@@ -205,7 +208,7 @@ impl StreamDenoiser {
     pub fn reset(&mut self) {
         self.denoiser.reset();
         self.pending.clear();
-        self.skip = Self::initial_skip(self.alignment, self.hop);
+        self.skip = Self::initial_skip(self.alignment, &self.denoiser);
         self.fed = 0;
         self.emitted = 0;
         self.speech = 0.0;

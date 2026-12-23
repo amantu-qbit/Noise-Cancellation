@@ -4,7 +4,7 @@
 //! which is what a C program includes; this file must agree with it. The
 //! crate builds a shared library and a static one, both named `quell_ffi`.
 
-use quell::{Config, Denoiser};
+use quell::{Config, Denoiser, Model};
 use std::ffi::{c_char, c_int, CStr};
 use std::slice;
 
@@ -12,6 +12,10 @@ use std::slice;
 pub const QUELL_OK: c_int = 0;
 pub const QUELL_ERROR_NULL: c_int = -1;
 pub const QUELL_ERROR_RANGE: c_int = -2;
+
+/// The models that [`quell_create_with_model`] knows.
+pub const QUELL_MODEL_NEURAL: c_int = 0;
+pub const QUELL_MODEL_STATISTICAL: c_int = 1;
 
 /// What a process function returns when it was handed a null pointer.
 const NO_RESULT: f32 = -1.0;
@@ -34,6 +38,7 @@ pub extern "C" fn quell_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn quell_simd_backend() -> *const c_char {
     let name: &CStr = match quell::simd_backend() {
+        "avx512" => c"avx512",
         "avx2" => c"avx2",
         "sse2" => c"sse2",
         "neon" => c"neon",
@@ -49,7 +54,17 @@ pub extern "C" fn quell_sample_rate_supported(sample_rate: u32) -> c_int {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn quell_create(sample_rate: u32) -> *mut QuellDenoiser {
-    match Denoiser::new(Config::new(sample_rate)) {
+    quell_create_with_model(sample_rate, QUELL_MODEL_NEURAL)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn quell_create_with_model(sample_rate: u32, model: c_int) -> *mut QuellDenoiser {
+    let model = match model {
+        QUELL_MODEL_NEURAL => Model::Neural,
+        QUELL_MODEL_STATISTICAL => Model::Statistical,
+        _ => return std::ptr::null_mut(),
+    };
+    match Denoiser::new(Config::new(sample_rate).model(model)) {
         Ok(denoiser) => Box::into_raw(Box::new(QuellDenoiser(denoiser))),
         Err(_) => std::ptr::null_mut(),
     }
@@ -301,7 +316,7 @@ mod tests {
             let separate = quell_create(rate);
             let in_place = quell_create(rate);
             assert_eq!(quell_frame_size(separate), hop);
-            assert_eq!(quell_latency(separate), hop);
+            assert_eq!(quell_latency(separate), reference.latency_samples());
             assert_eq!(quell_sample_rate(separate), rate);
             let mut want = vec![0.0f32; hop];
             let mut got = vec![0.0f32; hop];
@@ -318,6 +333,32 @@ mod tests {
             quell_destroy(separate);
             quell_destroy(in_place);
         }
+    }
+
+    #[test]
+    fn a_model_can_be_chosen() {
+        let audio = noise(1600, &mut 7);
+        for (number, model) in [
+            (QUELL_MODEL_NEURAL, Model::Neural),
+            (QUELL_MODEL_STATISTICAL, Model::Statistical),
+        ] {
+            let config = Config::new(16_000).model(model);
+            let mut reference = Denoiser::new(config).unwrap();
+            let d = quell_create_with_model(16_000, number);
+            let (mut want, mut got) = ([0.0f32; 160], [0.0f32; 160]);
+            unsafe {
+                assert_eq!(quell_latency(d), reference.latency_samples());
+                for frame in audio.chunks_exact(160) {
+                    reference.process_frame(frame, &mut want);
+                    assert!(quell_process(d, frame.as_ptr(), got.as_mut_ptr()) >= 0.0);
+                    assert_eq!(got, want);
+                }
+                quell_destroy(d);
+            }
+        }
+        assert!(quell_create_with_model(16_000, 2).is_null());
+        assert!(quell_create_with_model(16_000, -1).is_null());
+        assert!(quell_create_with_model(11_025, QUELL_MODEL_NEURAL).is_null());
     }
 
     #[test]
