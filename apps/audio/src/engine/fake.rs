@@ -29,6 +29,8 @@ pub struct Room {
     pub used: bool,
     /// How the devices behave that do not behave well.
     pub quirks: HashMap<String, Quirks>,
+    /// The devices that somebody has tried to open, one for each attempt.
+    pub tried: Vec<String>,
     /// The devices of the streams that are open.
     pub open: Vec<String>,
     /// The number of all that ever were.
@@ -45,6 +47,8 @@ pub struct Quirks {
     pub refuses: Option<Problem>,
     /// Opening it takes for ever.
     pub hangs: bool,
+    /// Whoever opens it runs into a mistake of its driver.
+    pub breaks: bool,
     /// Its streams stand still.
     pub stands: bool,
 }
@@ -56,6 +60,7 @@ impl Default for Quirks {
             channels: 1,
             refuses: None,
             hangs: false,
+            breaks: false,
             stands: false,
         }
     }
@@ -86,6 +91,7 @@ impl Default for Room {
             microphone: MicrophoneState::Ready,
             used: false,
             quirks: HashMap::new(),
+            tried: Vec::new(),
             open: Vec::new(),
             opened: 0,
             played: HashMap::new(),
@@ -136,12 +142,14 @@ impl Computer {
 
     /// Wait until a stream to `id` can run, and tell how.
     fn admit(&self, id: &str) -> Result<Quirks, Problem> {
+        self.room().tried.push(id.into());
         loop {
             let mut room = self.room();
             if !room.there(id) {
                 return Err(Problem::new(Code::Other, "The device is not there."));
             }
             let quirks = room.quirks(id).clone();
+            assert!(!quirks.breaks, "a mistake of the driver");
             if let Some(problem) = quirks.refuses {
                 return Err(problem);
             }

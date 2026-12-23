@@ -14,7 +14,7 @@ use crate::microphone::VirtualMicrophone;
 use crate::player::Player;
 use crate::scout::{settle, Scout, Then, View};
 use crate::slot::{Key, Moving, Slot};
-use crate::sound::{mute, Lost, Sound};
+use crate::sound::{mute, odd, Lost, Sound};
 use crate::state::{
     Choices, Code, Device, Devices, Event, MicrophoneState, Model, Problem, State, Status, LIMITS,
 };
@@ -433,12 +433,13 @@ impl Controller {
         ticket: u64,
         open: impl FnOnce() -> Result<T, Problem> + Send + 'static,
     ) {
-        let mail = self.mail.clone();
-        let run = move || {
-            let result = open();
-            mail.send(move |controller| slot(controller).opened(ticket, result, clock::now()));
+        let errand = Errand {
+            mail: self.mail.clone(),
+            slot,
+            ticket,
+            result: None,
         };
-        // Without a thread the opening hangs, and is tried again later.
+        let run = move || errand.end(open());
         let _ = thread::Builder::new().name("quell open".into()).spawn(run);
     }
 
@@ -697,6 +698,30 @@ impl Controller {
     /// Look now whether the Quell microphone is there.
     pub fn check(&mut self, then: Then) {
         self.scout.look(Some(then));
+    }
+}
+
+/// The opening of a stream. Whatever happens to it, its slot hears of the end: also when the
+/// system has no thread for it, or when it breaks off in the middle.
+struct Errand<T: Moving> {
+    mail: Mail,
+    slot: fn(&mut Controller) -> &mut Slot<T>,
+    ticket: u64,
+    result: Option<Result<T, Problem>>,
+}
+
+impl<T: Moving> Errand<T> {
+    fn end(mut self, result: Result<T, Problem>) {
+        self.result = Some(result);
+    }
+}
+
+impl<T: Moving> Drop for Errand<T> {
+    fn drop(&mut self) {
+        let (slot, ticket) = (self.slot, self.ticket);
+        let result = self.result.take().unwrap_or_else(|| Err(odd()));
+        self.mail
+            .send(move |controller| slot(controller).opened(ticket, result, clock::now()));
     }
 }
 

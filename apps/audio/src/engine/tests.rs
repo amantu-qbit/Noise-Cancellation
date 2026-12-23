@@ -1,6 +1,6 @@
 //! The engine on a computer whose devices do whatever is bad.
 
-use super::fake::{Computer, Room, NOISE, OURS};
+use super::fake::{Computer, Quirks, Room, NOISE, OURS};
 use super::*;
 use crate::clock;
 use crate::state::*;
@@ -928,13 +928,41 @@ fn a_device_that_hangs_holds_up_nobody() {
     bench.choose_input(Some("usb".into()));
     bench.until_running();
     bench.until_open(&["usb", OURS[0]]);
+    // Where one attempt hangs, the next would hang as well. It is made when the first is over.
+    let tried = |bench: &Bench| {
+        let room = bench.computer.room();
+        room.tried.iter().filter(|id| *id == "mic").count()
+    };
     bench.choose_input(None);
+    bench.until("it waits", |state| state.live.status == Status::Starting);
+    sleep(Duration::from_millis(100));
+    assert_eq!(tried(&bench), 1);
+    bench.computer.room().quirks("mic").hangs = false;
+    bench.until_running();
+    assert_eq!(tried(&bench), 2);
+    // Nor does it hold up the end of the app.
+    let hangs = Quirks {
+        hangs: true,
+        rate: 44_100,
+        ..Default::default()
+    };
+    *bench.computer.room().quirks("mic") = hangs;
     bench.until("it hangs again", |state| {
         state.live.status == Status::Starting
     });
     bench.quit();
-    // Let the threads go that are still waiting.
+    // Let the thread go that is still waiting.
     bench.computer.room().quirks("mic").hangs = false;
+}
+
+#[test]
+fn an_opening_that_breaks_off_is_not_waited_for() {
+    let bench = Bench::with(quiet(), |room| room.quirks("mic").breaks = true);
+    bench.set_live(true);
+    let problem = bench.until_error(Code::Other);
+    assert_eq!(problem.message, "The device could not be used.");
+    bench.computer.room().quirks("mic").breaks = false;
+    bench.until_running();
 }
 
 /// What the window hears is what the contract says.
