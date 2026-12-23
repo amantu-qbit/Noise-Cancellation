@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" color="#12333b" fill="currentColor">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" color="#12333b" fill="currentColor">
   <title>Quell</title>
-  <!-- A Q made of water: a disc with a tail, from which the sky above the waves is cut out. On whole pixels at 16 px. -->
-  <path fill-rule="evenodd" d="M32 20H27.42A14 14 0 1 0 25.49 24H32zM4.83 20C6.8 19.6 8.2 15.6 9 9.2C9.8 15.4 11 18.7 12.8 18.7C14.4 18.7 14.9 17.2 16.3 17.2C17.9 17.2 18.3 20 21 20H23.17A10 10 0 1 0 4.83 20z"/>
+  <!-- A Q in two strokes of a broad pen. The first one ends as a level line, the second one lands on it.
+       The line lies on whole pixels at 16, 24 and 32 px. -->
+  <path d="M27.4 5.6C13.7 5.6 2.4 16.8 2.4 31.6C2.4 46.2 12.5 56 26.8 56H54.4L63.3 48H40.6C46.4 43.4 49.8 36.6 49.8 28.6C49.8 15 40.6 5.6 27.4 5.6ZM33 48C21 48 12.6 40 12.6 28.2C12.6 19.9 16.4 12.9 22.6 9.6C32.6 10 39.4 20 39.4 32C39.4 38.6 37.2 43.8 33 48Z"/>
 </svg>
