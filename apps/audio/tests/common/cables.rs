@@ -115,22 +115,50 @@ fn complain(error: cpal::Error) {
     println!("a device says: {error}");
 }
 
-/// How long a cable takes by itself, from the program that plays to the one that records.
+/// How long a cable takes by itself, from the program that plays to the one that records, and
+/// whether it matters which of them comes first.
 fn measure(cable: &str) {
     let clock = Instant::now();
     let sound = voice_in_noise();
-    let player = Player::start(cable, sound.clone());
-    let listener = Listener::start(cable, clock);
-    until("six seconds are heard", || {
-        listener.heard().samples.len() > 6 * RATE
-    });
-    let begun = player.begun.lock().unwrap().duration_since(clock);
-    let played = Heard {
-        samples: sound,
-        begun: begun.as_secs_f64(),
+    let listen = || Listener::start(cable, clock);
+    let a_moment = || thread::sleep(Duration::from_secs(1));
+    let print = |what: &str, player: &Player, listener: &Listener| {
+        let enough = listener.heard().samples.len() + 6 * RATE;
+        until("six seconds are heard", || {
+            listener.heard().samples.len() > enough
+        });
+        let begun = player.begun.lock().unwrap().duration_since(clock);
+        let played = Heard {
+            samples: sound.repeat(3),
+            begun: begun.as_secs_f64(),
+        };
+        let time = 1e3 * delay(&played, &listener.heard());
+        println!("{cable} alone takes {time:.0} ms, {what}");
     };
-    let time = 1e3 * delay(&played, &listener.heard());
-    println!("{cable} alone takes {time:.0} ms");
+
+    let player = Player::start(cable, sound.clone());
+    a_moment();
+    let listener = listen();
+    print("if the player comes first", &player, &listener);
+    drop(player);
+    a_moment();
+    let player = Player::start(cable, sound.clone());
+    print("with a new player", &player, &listener);
+    drop(listener);
+    a_moment();
+    let listener = listen();
+    print("with a new listener", &player, &listener);
+    drop((player, listener));
+    a_moment();
+    let listener = listen();
+    a_moment();
+    let player = Player::start(cable, sound.clone());
+    print("if the listener comes first", &player, &listener);
+
+    // A cable keeps what nobody has heard for whoever listens next.
+    drop(player);
+    let _silence = Player::start(cable, vec![0.0; RATE]);
+    a_moment();
 }
 
 /// Try everything with the microphone whose name contains that in `QUELL_ROOM`.
