@@ -7,7 +7,7 @@ use crate::state::{Code, File, FileState, Problem};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
@@ -291,10 +291,11 @@ impl Job {
 
 /// Copy a file. What was at `to` before stays as it is until everything is there.
 fn save(from: &Path, to: &Path) -> io::Result<()> {
-    let mut name = OsString::from(".");
-    name.push(to.file_name().unwrap_or_default());
-    name.push(".unfinished");
-    let part = to.with_file_name(name);
+    static SAVED: AtomicU32 = AtomicU32::new(0);
+    // The name of the file may already be as long as the disk allows, so it is not a part of
+    // this one.
+    let (process, number) = (std::process::id(), SAVED.fetch_add(1, Relaxed));
+    let part = to.with_file_name(format!(".quell-{process}-{number}.unfinished"));
     let result = fs::copy(from, &part).and_then(|_| fs::rename(&part, to));
     if result.is_err() {
         let _ = fs::remove_file(&part);
@@ -324,5 +325,31 @@ fn unwritten(error: &io::Error) -> &'static str {
             "Quell is not allowed to write there."
         }
         _ => "The clean file could not be written.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_file_can_have_a_name_as_long_as_the_disk_allows() {
+        let folder = format!("quell-test-save-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        let from = folder.join("clean.wav");
+        fs::write(&from, "sound").unwrap();
+        // Eighty characters in Chinese take 240 bytes, and most disks allow 255.
+        let to = folder.join(format!("{}.wav", "\u{58F0}".repeat(80)));
+        for _ in 0..2 {
+            save(&from, &to).unwrap();
+            assert_eq!(fs::read(&to).unwrap(), b"sound");
+        }
+        // Something in the way is no reason to leave a part of the file behind.
+        let taken = folder.join("taken.wav");
+        fs::create_dir(&taken).unwrap();
+        assert!(save(&from, &taken).is_err());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+        fs::remove_dir_all(folder).unwrap();
     }
 }
