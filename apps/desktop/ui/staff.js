@@ -1,14 +1,15 @@
 // The staff that stands in the water at the threshold. The higher its mark, the
 // more of the noise is held back.
 
-import { call } from "./bridge.js";
-import { whenLaidOut } from "./look.js";
+import { ask } from "./ask.js";
 import { mark, write } from "./parts.js";
-import { amountInWords } from "./words.js";
+import { keepRoom } from "./room.js";
+import { amount } from "./words.js";
 
 const LEAST = 6;
 const MOST = 60; // stands for all of it
-const LETTERS = 0.7; // of the height of a line of text that its letters take up
+const SPARE = 0.2; // of the size of letters: room above and below them that lines may enter
+const EXPLAINED = 4000; // milliseconds for which it says what a change has done
 const STEPS = { ArrowUp: 3, ArrowRight: 3, ArrowDown: -3, ArrowLeft: -3, PageUp: 12, PageDown: -12, Home: -MOST, End: MOST };
 
 export class Staff {
@@ -17,15 +18,18 @@ export class Staff {
   #slider;
   #text;
   #value = MOST;
+  #model;
   #dragging = false;
-  #sending = 0;
+  #sending = 0; // the value that the engine will be told of with the next frame
+  #explaining = 0;
+  #keepRoom;
 
   constructor(element, water) {
     this.#element = element;
     this.#water = water;
     this.#slider = element.querySelector("[role=slider]");
     this.#text = element.querySelector("p");
-    whenLaidOut(element, () => this.#makeRoom());
+    this.#keepRoom = keepRoom(this.#text, water, SPARE);
     element.addEventListener("pointerdown", (event) => this.#grab(event));
     this.#slider.addEventListener("keydown", (event) => {
       if (!STEPS[event.key]) return;
@@ -35,8 +39,9 @@ export class Staff {
   }
 
   /** What the engine works with; not while the mark is being moved. */
-  show(db) {
-    if (!this.#dragging) this.#move(db);
+  show({ limit_db, model }) {
+    this.#model = model;
+    if (!this.#dragging && !this.#sending) this.#move(limit_db);
   }
 
   #grab(event) {
@@ -62,27 +67,30 @@ export class Staff {
     const value = Math.round(Math.min(MOST, Math.max(LEAST, db)));
     if (value === this.#value) return;
     this.#move(value);
+    this.#explain();
     cancelAnimationFrame(this.#sending);
-    this.#sending = requestAnimationFrame(() => call("set_limit", { db: value }));
+    this.#sending = requestAnimationFrame(() => {
+      this.#sending = 0;
+      ask("set_limit", { db: value });
+    });
   }
 
   #move(db) {
     this.#value = db;
+    const { does, leaves } = amount(db, this.#model);
     this.#element.style.setProperty("--height", (db - LEAST) / (MOST - LEAST));
     mark(this.#slider, "aria-valuenow", db);
-    mark(this.#slider, "aria-valuetext", amountInWords(db));
-    write(this.#text, amountInWords(db));
+    mark(this.#slider, "aria-valuetext", `${does}. ${leaves}`);
+    write(this.#text.children[0], does);
+    write(this.#text.children[1], leaves);
     this.#water.rest = ((MOST - db) / (MOST - LEAST)) ** 1.2;
-    this.#makeRoom();
+    this.#keepRoom();
   }
 
-  /** The lettering next to the mark interrupts whole lines, as it does on a chart. */
-  #makeRoom() {
-    const { offsetTop, offsetHeight } = this.#slider.parentElement;
-    const middle = offsetTop + (offsetHeight * (MOST - this.#value)) / (MOST - LEAST);
-    const half = (this.#text.offsetHeight * LETTERS) / 2;
-    const [from, to] = this.#water.linesThrough(middle - half, middle + half);
-    this.#text.style.setProperty("--above", `${middle - from}px`);
-    this.#text.style.setProperty("--below", `${to - middle}px`);
+  #explain() {
+    const effect = this.#text.children[1];
+    effect.hidden = false;
+    clearTimeout(this.#explaining);
+    this.#explaining = setTimeout(() => (effect.hidden = true), EXPLAINED);
   }
 }

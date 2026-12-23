@@ -18,117 +18,116 @@
 </svg>
 
 <nav id="pages" aria-label="Pages">
-  <button type="button" data-open="live">Live</button>
-  <button type="button" data-open="files">Files</button>
-  <button type="button" data-open="settings">Settings</button>
+  <button type="button" data-open="live" id="sign"><span class="name">Live</span></button>
+  <button type="button" data-open="files"><span class="name">Files</span></button>
+  <button type="button" data-open="settings"><span class="name">Settings</span></button>
 </nav>
 
 <main>
 
+  <!-- What the engine has refused, or else what is wrong and not to be seen on the page that is open. It goes along to every page. -->
+  <div id="news">
+    <p id="refusal" role="alert"></p>
+    <p id="trouble" hidden><span></span> <button class="link" type="button" data-open="live">See what to do</button></p>
+  </div>
+
   <section class="page" id="live" aria-labelledby="live-title" hidden>
-    <header class="sky">
+    <header>
       <h1 id="live-title" tabindex="-1"></h1>
-      <p id="live-note"></p>
-      <button class="words" id="power" type="button" role="switch" aria-label="Take the noise out of my microphone">
+      <button class="words" id="power" type="button" role="switch" aria-label="Off or On: take the noise out of my microphone">
         <span>Off</span><span>On</span>
       </button>
+      <p class="caption" id="live-heard"><small></small> <span></span></p>
+      <p class="caption" id="live-sent"><small></small> <span></span></p>
+      <button class="button" id="open-trial" type="button" data-open="trial">Hear the difference</button>
     </header>
 
-    <div class="horizon">
-      <p>What your microphone hears</p>
-      <p id="live-heard"></p>
-    </div>
-
     <div class="lake">
-      <div class="water faint" id="live-water" role="img" aria-label="Water that is rough on the left, where the sound comes in, and calm on the right"></div>
+      <div class="water faint" id="live-water" role="img" aria-label="The sound, rough on the left, where it comes in, and calm on the right"></div>
       <div class="staff" id="staff">
         <div>
           <span role="slider" tabindex="0" aria-orientation="vertical" aria-label="How much noise to take out" aria-valuemin="6" aria-valuemax="60"></span>
-          <p aria-hidden="true"></p>
+          <p aria-hidden="true"><span></span><small hidden></small></p>
         </div>
       </div>
-      <p class="lettering" id="live-lettering">not listening</p>
-      <div class="notice" id="live-notice" role="group" aria-labelledby="live-notice-title" hidden>
-        <h2 id="live-notice-title"></h2>
-        <p></p>
-        <div class="actions"></div>
-      </div>
+      <p class="lettering" id="live-lettering"></p>
+      <div class="notice" id="live-notice" role="group" hidden></div>
     </div>
-
-    <button class="button" id="open-trial" type="button" data-open="trial">Hear the difference</button>
 
     <div class="shore">
       <div>
         <label class="label" for="input">Microphone</label>
         <div class="pick"><span aria-hidden="true"></span><svg><use href="#down"/></svg><select id="input"></select></div>
         <label class="toggle">
-          <input type="checkbox" role="switch" id="echo">
-          <span>Take out loudspeaker echo</span>
-          <small>So that others don’t hear themselves</small>
+          <input type="checkbox" role="switch" id="echo" aria-labelledby="echo-name" aria-describedby="echo-hint">
+          <span id="echo-name">Take out loudspeaker echo</span>
+          <small id="echo-hint"></small>
         </label>
       </div>
       <div>
         <label class="label" for="output">Clean sound goes to</label>
-        <div class="pick"><span aria-hidden="true"></span><svg><use href="#down"/></svg><select id="output"></select></div>
+        <div class="pick"><span aria-hidden="true"></span><svg><use href="#down"/></svg><select id="output" aria-describedby="output-hint"></select></div>
+        <small id="output-hint" hidden>For this, Quell listens even while the window is closed</small>
         <label class="toggle">
-          <input type="checkbox" role="switch" id="listening">
-          <span>Hear yourself</span>
+          <input type="checkbox" role="switch" id="listening" aria-labelledby="listening-name" aria-describedby="listening-hint">
+          <span id="listening-name">Hear yourself</span>
           <small id="listening-hint"></small>
         </label>
       </div>
-      <div id="live-name">
-        <p class="label" id="live-name-label"></p>
-        <p id="live-name-value"></p>
-        <button class="button" type="button" id="live-copy">Copy the name</button>
-        <button class="button" type="button" id="live-setup" data-open="settings" data-focus="group-microphone">Set it up</button>
+      <div id="call">
+        <p class="label" id="call-label"></p>
+        <p id="call-name"></p>
+        <div class="links" id="call-links">
+          <button class="link" type="button" id="call-copy">Copy the name</button>
+          <button class="link" type="button" id="call-where">Where?</button>
+        </div>
+        <p class="label sign" id="call-use">In use now</p>
+        <div id="call-renew">
+          <p class="label">There is a newer one. <button class="link" type="button">Renew it</button></p>
+          <p class="label">The sound of your Mac stops for a moment.</p>
+        </div>
+        <p class="label" id="call-outdated">There is a newer one. Renew it after your call.</p>
       </div>
     </div>
   </section>
 
   <section class="page" id="trial" aria-labelledby="trial-title" hidden>
-    <header class="sky">
+    <header>
       <h1 id="trial-title" tabindex="-1">Hear the difference</h1>
-      <button class="words" id="trial-side" type="button" role="switch" aria-label="Without the noise">
+      <button class="link" type="button" data-open="live" data-focus="open-trial">Back</button>
+      <button class="words" id="trial-side" type="button" role="switch" aria-label="Before or After: without the noise">
         <span>Before</span><span>After</span>
       </button>
+      <p class="caption" id="trial-caption"><small></small> <span></span></p>
     </header>
-
-    <div class="horizon">
-      <p id="trial-note"></p>
-      <button class="button" type="button" data-open="live" data-focus="open-trial">Back</button>
-    </div>
 
     <div class="lake">
       <div class="water" id="trial-water"></div>
       <div class="playhead" hidden></div>
-      <div class="notice" id="trial-notice">
-        <h2>Say a sentence, and type while you speak</h2>
-        <p>Quell records six seconds. They stay on this computer.</p>
-        <div class="actions"><button class="button main" type="button" id="trial-record">Start recording</button></div>
-      </div>
+      <div class="notice" id="trial-notice" role="group" hidden></div>
     </div>
     <div class="scale" id="trial-scale" role="slider" aria-label="Position in the recording" aria-valuemin="0"></div>
 
     <div class="shore">
       <button class="button main" type="button" id="trial-play"><svg><use href="#play"/></svg><span></span></button>
-      <button class="button" type="button" id="trial-again"></button>
-      <p id="trial-hint">Press the water to switch between the two</p>
+      <button class="link" type="button" id="trial-again">Record again</button>
+      <p class="label" id="trial-hint">Or press the picture to switch between the two</p>
     </div>
   </section>
 
   <section class="page" id="files" aria-labelledby="files-title" hidden>
-    <header class="sky">
-      <h1 id="files-title" tabindex="-1">Recordings</h1>
-      <p>The originals stay as they are</p>
-      <button class="words" id="files-side" type="button" role="switch" aria-label="Without the noise">
+    <header>
+      <h1 id="files-title" tabindex="-1">Files</h1>
+      <button class="words" id="files-side" type="button" role="switch" aria-label="Before or After: without the noise">
         <span>Before</span><span>After</span>
       </button>
+      <p class="caption"><small>Drop recordings on this window</small> <span>the originals stay as they are</span></p>
+      <p class="caption" id="files-unsaved"><small>Clean, but not saved yet</small> <span></span></p>
+      <div class="actions">
+        <button class="link" type="button" id="files-save">Save all…</button>
+        <button class="button" type="button" id="files-pick">Choose files</button>
+      </div>
     </header>
-
-    <div class="horizon">
-      <p>Drop them anywhere on this window</p>
-      <button class="button" type="button" id="files-pick">Choose files</button>
-    </div>
 
     <ul class="scroll" id="files-list"></ul>
     <div class="lake" id="files-empty">
@@ -138,15 +137,15 @@
   </section>
 
   <section class="page" id="settings" aria-labelledby="settings-title" hidden>
-    <header class="sky">
+    <header>
       <h1 id="settings-title" tabindex="-1">Settings</h1>
-      <p>Saved as you change them</p>
+      <p class="caption"><small>No need to save</small> <span>changes take effect at once</span></p>
     </header>
 
     <div class="scroll">
-      <div class="group" role="group" aria-labelledby="group-start">
-        <h2 id="group-start">Starting and closing</h2>
-        <div>
+      <div>
+        <div role="group" aria-labelledby="group-start">
+          <h2 id="group-start">Starting and closing</h2>
           <label class="toggle">
             <input type="checkbox" role="switch" name="autostart">
             <span>Start with the computer</span>
@@ -156,56 +155,55 @@
             <span>Switch on as soon as it starts</span>
           </label>
           <label class="toggle">
-            <input type="checkbox" role="switch" name="keep_in_tray">
-            <span>Keep working when the window is closed</span>
+            <input type="checkbox" role="switch" name="keep_in_tray" aria-labelledby="tray-name" aria-describedby="tray-hint">
+            <span id="tray-name">Keep working when the window is closed</span>
             <small id="tray-hint"></small>
           </label>
+          <button class="link" type="button" id="quit">Quit Quell</button>
         </div>
-      </div>
 
-      <div class="group" role="radiogroup" aria-labelledby="group-model">
-        <h2 id="group-model">What to take out</h2>
-        <div>
+        <div role="radiogroup" aria-labelledby="group-model">
+          <h2 id="group-model">What to take out</h2>
           <label class="toggle">
-            <input type="radio" name="model" value="neural">
-            <span>Every noise</span>
-            <small>Typing, dogs, music and the murmur of a café, too</small>
+            <input type="radio" name="model" value="neural" aria-labelledby="neural-name" aria-describedby="neural-hint">
+            <span id="neural-name">Every noise</span>
+            <small id="neural-hint">Typing, dogs, music and the murmur of a café, too. A voice next to you stays.</small>
           </label>
           <label class="toggle">
-            <input type="radio" name="model" value="statistical">
-            <span>Steady noise only</span>
-            <small>Fans, hiss and traffic, with far less work for the computer</small>
+            <input type="radio" name="model" value="statistical" aria-labelledby="statistical-name" aria-describedby="statistical-hint">
+            <span id="statistical-name">Steady noise only</span>
+            <small id="statistical-hint">Fans, hiss and traffic. Far less work for the computer</small>
           </label>
         </div>
-      </div>
 
-      <div class="group" role="radiogroup" aria-labelledby="group-theme">
-        <h2 id="group-theme">Appearance</h2>
-        <div class="inline">
-          <label class="toggle"><input type="radio" name="theme" value="system"><span>Like the system</span></label>
-          <label class="toggle"><input type="radio" name="theme" value="light"><span>Light</span></label>
-          <label class="toggle"><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+        <div role="radiogroup" aria-labelledby="group-theme">
+          <h2 id="group-theme">Appearance</h2>
+          <div class="inline">
+            <label class="toggle"><input type="radio" name="theme" value="system"><span>Like the system</span></label>
+            <label class="toggle"><input type="radio" name="theme" value="light"><span>Light</span></label>
+            <label class="toggle"><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+          </div>
         </div>
       </div>
 
-      <div class="group" role="group" aria-labelledby="group-microphone">
-        <h2 id="group-microphone" tabindex="-1">Microphone for other apps</h2>
-        <div id="settings-microphone">
-          <h3></h3>
-          <p></p>
-          <div class="actions"></div>
+      <div>
+        <div role="group" aria-labelledby="group-microphone">
+          <h2 id="group-microphone">Microphone for other apps</h2>
+          <div class="notice" id="settings-microphone" role="group" data-heading="h3"></div>
         </div>
-      </div>
 
-      <div class="group" role="group" aria-labelledby="group-about">
-        <h2 id="group-about">About</h2>
-        <div id="about">
-          <h3 id="version"></h3>
-          <p>Free and open source, under the MIT licence</p>
-          <div class="actions">
-            <button class="button" type="button" data-link="source">Source code</button>
-            <button class="button" type="button" data-link="releases">New versions</button>
-            <button class="button" type="button" data-link="help">Get help</button>
+        <div role="group" aria-labelledby="group-about">
+          <h2 id="group-about">About</h2>
+          <div id="about">
+            <img src="icon.svg" alt="">
+            <h3 id="version"></h3>
+            <p>Free and open source, under the MIT licence.</p>
+            <p><span id="about-listening"></span><br>Nothing leaves this computer.</p>
+            <div class="links">
+              <button class="link" type="button" data-link="source">Source code</button>
+              <button class="link" type="button" data-link="releases">New versions</button>
+              <button class="link" type="button" data-link="help">Get help</button>
+            </div>
           </div>
         </div>
       </div>
@@ -213,48 +211,56 @@
   </section>
 
   <section class="page" id="first" aria-labelledby="first-title" hidden>
-    <header class="sky">
+    <header>
       <h1 id="first-title" tabindex="-1"></h1>
+      <button id="first-skip" type="button">Skip</button>
       <p id="first-note" role="status"></p>
+      <ol>
+        <li data-station="microphone">Your microphone</li>
+        <li data-station="quell">Quell</li>
+        <li data-station="app">Your call app</li>
+      </ol>
     </header>
 
-    <ol class="horizon">
-      <li>Your microphone</li>
-      <li>Quell</li>
-      <li>Your call app</li>
-    </ol>
-
     <div class="lake">
-      <div class="water faint" id="first-water" role="img" aria-label="Water that moves with the sound of your microphone"></div>
-      <div class="notice" id="first-notice" role="group" aria-labelledby="first-notice-title">
-        <h2 id="first-notice-title"></h2>
-        <p></p>
-        <div class="actions"></div>
-      </div>
+      <div class="water faint" id="first-water" role="img" aria-label="The sound of your microphone, which turns calm on the right"></div>
+      <div class="water" id="first-example" role="img" aria-label="An example: a voice and noise on the left, and on the right only the voice"></div>
+      <div class="notice" id="first-notice" role="group" hidden></div>
     </div>
 
     <div class="shore">
+      <p id="first-promise"><span></span> Nothing leaves this computer.</p>
       <div role="radiogroup" aria-labelledby="first-title" id="first-microphones"></div>
-      <dl id="first-apps">
-        <div><dt>Zoom</dt><dd>Settings, Audio</dd></div>
-        <div><dt>Teams</dt><dd>Settings, Devices</dd></div>
-        <div><dt>Meet</dt><dd>Settings, Audio</dd></div>
-        <div><dt>Discord</dt><dd>Settings, Voice &amp; Video</dd></div>
-        <div><dt>OBS</dt><dd>Settings, Audio</dd></div>
-      </dl>
+      <div class="apps" id="first-apps"></div>
       <div class="actions">
-        <button class="button" type="button" id="first-back">Back</button>
+        <button class="link" type="button" id="first-back">Back</button>
         <button class="button" type="button" id="first-next"></button>
+        <button class="button main" type="button" id="first-allow">Let Quell listen</button>
       </div>
     </div>
-    <button id="first-skip" type="button">Skip</button>
   </section>
 
 </main>
 
+<dialog id="where" aria-labelledby="where-title">
+  <h2 id="where-title" tabindex="-1"></h2>
+  <div class="apps"></div>
+  <form method="dialog"><button class="button main">Done</button></form>
+</dialog>
+
+<dialog id="quitting" aria-labelledby="quitting-title">
+  <h2 id="quitting-title"></h2>
+  <p>What is not saved is gone when Quell ends.</p>
+  <form class="actions" method="dialog">
+    <button class="button main" type="button" id="quitting-save">Save and quit…</button>
+    <button class="link" type="button" id="quitting-anyway">Quit without saving</button>
+    <button class="link">Not now</button>
+  </form>
+</dialog>
+
 <div id="drop" hidden>
-  <div class="water faint" id="drop-water"></div>
-  <p class="lettering">let go here</p>
+  <div class="water" id="drop-water"></div>
+  <p>Let go, and Quell takes the noise out</p>
 </div>
 
 <p class="unseen" role="status" id="spoken"></p>
@@ -263,12 +269,13 @@
   <li>
     <button class="round" type="button" data-part="play"><svg><use href="#play"/></svg></button>
     <h2 data-part="name" tabindex="-1"></h2>
-    <p class="facts" data-part="facts"></p>
-    <div class="actions">
-      <button class="button" type="button" data-part="save">Save as…</button>
-      <button class="button quiet" type="button" data-part="reveal"></button>
+    <p class="label"><span data-part="facts"></span> <button class="link" type="button" data-part="back">Put it back</button></p>
+    <div class="links">
+      <button class="link" type="button" data-part="reveal"></button>
+      <button class="link" type="button" data-part="save">Save as…</button>
+      <button class="link" type="button" data-part="cancel">Cancel</button>
+      <button class="round quiet" type="button" data-part="remove"><svg><use href="#remove"/></svg></button>
     </div>
-    <button class="round quiet" type="button" data-part="remove"><svg><use href="#remove"/></svg></button>
     <div data-part="strip">
       <div class="water" data-part="water"></div>
       <div class="playhead" data-part="playhead"></div>
@@ -278,6 +285,24 @@
 
 <template id="microphone-choice">
   <label class="toggle"><input type="radio" name="first-input"><span></span></label>
+</template>
+
+<template id="call-apps">
+  <table>
+    <thead>
+      <tr><th scope="col">App</th><th scope="col">Microphone</th><th scope="col">Its own noise removal</th></tr>
+    </thead>
+    <tbody>
+      <tr><th scope="row">Zoom</th><td>Settings, Audio, Microphone</td><td>Settings, Audio, Microphone modes: Original sound for musicians</td></tr>
+      <tr><th scope="row">Teams</th><td>Settings, Devices, Microphone</td><td>Settings, Devices, Noise suppression: off</td></tr>
+      <tr><th scope="row">Google Meet</th><td>Settings, Audio, Microphone</td><td>Settings, Audio, Noise cancellation: off</td></tr>
+      <tr><th scope="row">Slack</th><td>Preferences, Audio &amp; video, Microphone</td><td>Preferences, Audio &amp; video, noise suppression: off</td></tr>
+      <tr><th scope="row">Discord</th><td>User Settings, Voice &amp; Video</td><td>User Settings, Voice &amp; Video, Noise Suppression: None</td></tr>
+      <tr><th scope="row">Webex</th><td>Settings, Audio, Microphone</td><td>Settings, Audio, Smart audio: Music mode</td></tr>
+      <tr><th scope="row">Any other</th><td>Its settings or menus, Microphone</td><td></td></tr>
+    </tbody>
+  </table>
+  <p>If the app takes out noise by itself, switch that off there. Once is enough.</p>
 </template>
 
 </body>
