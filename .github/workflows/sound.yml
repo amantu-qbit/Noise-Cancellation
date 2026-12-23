@@ -1,0 +1,93 @@
+# Takes the engine of the app through calls on a real Windows and on real Macs. They have neither a
+# microphone nor a person, so a virtual cable stands in for both: noisy speech goes into one end, and
+# the app takes the other one for the microphone. Then another program records what a call would hear.
+name: Sound
+
+on:
+  push:
+    paths: [apps/audio/**, apps/macos-driver/**, apps/Cargo.lock, crates/quell/**, .github/workflows/sound.yml]
+  pull_request:
+    paths: [apps/audio/**, apps/macos-driver/**, apps/Cargo.lock, crates/quell/**, .github/workflows/sound.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sound-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: apps
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      # The image is made for servers, and those let no program record anything.
+      - name: Allow microphones
+        run: reg add HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /t REG_SZ /d Allow /f
+      - name: The cable that people install
+        uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
+      - name: Another one, which stands in for a microphone
+        run: |
+          $show = { Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host }
+          & $show
+          Write-Host "== The Hi-Fi Cable"
+          try {
+            Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip -OutFile $env:RUNNER_TEMP\hifi.zip
+            Expand-Archive $env:RUNNER_TEMP\hifi.zip $env:RUNNER_TEMP\hifi
+            Get-ChildItem $env:RUNNER_TEMP\hifi -Recurse | Format-Table -AutoSize Length, FullName | Out-String | Write-Host
+            $setup = (Get-ChildItem $env:RUNNER_TEMP\hifi -Recurse -Filter *.exe)[0].FullName
+            $process = Start-Process $setup "-i -h" -PassThru
+            if (-not $process.WaitForExit(60000)) { Write-Host "It waits for somebody"; $process.Kill() }
+          } catch { Write-Host "It did not work: $_" }
+          & $show
+          Write-Host "== The same cable again"
+          $folder = (Get-ChildItem $env:RUNNER_WORKSPACE\..\_actions\LABSN\sound-ci-helpers -Recurse -Filter devcon.exe)[0].DirectoryName
+          Get-ChildItem $folder -Recurse | Format-Table -AutoSize Length, FullName | Out-String | Write-Host
+          Push-Location $folder
+          Get-PnpDevice -Class MEDIA | Format-List Status, FriendlyName, InstanceId, HardwareID | Out-String | Write-Host
+          foreach ($driver in "vbcable\vbMmeCable64_win10.inf", "vbcable\vbMmeCable64_win7.inf") {
+            .\devcon.exe install $driver VBAudioVACWDM | Out-Host
+            & $show
+          }
+          Pop-Location
+          foreach ($service in "AudioEndpointBuilder", "AudioSrv") { Restart-Service $service -Force }
+          & $show
+      - run: cargo test -p quell-audio --locked --test cables -- --nocapture
+        env:
+          QUELL_ROOM: 2- VB-Audio Virtual Cable
+
+  mac:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust for both kinds of Macs
+        run: >
+          rustup toolchain install stable --profile minimal --no-self-update
+          --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: A cable that stands in for a microphone
+        run: brew install --cask blackhole-2ch
+      # Restarts Core Audio, which finds both then.
+      - name: The Quell microphone
+        working-directory: apps/macos-driver
+        run: |
+          ./bundle.sh target/bundle
+          cargo build --release --locked -p quell-check
+          sudo target/release/quell-check install "target/bundle/Quell Microphone.driver"
+          target/release/quell-check list | grep "default devices\|^device"
+      - run: cargo test -p quell-audio --locked --test cables -- --nocapture
+        env:
+          QUELL_ROOM: BlackHole 2ch

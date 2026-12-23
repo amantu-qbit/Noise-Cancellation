@@ -14,5 +14,5 @@ fn everything_works_with_pipewire() {
         "pipewire-pulse",
         "dbus-run-session",
     ];
-    common::tour("pipewire", &programs, START);
+    common::server::tour("pipewire", &programs, START);
 }

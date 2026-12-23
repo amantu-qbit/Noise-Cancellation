@@ -8,5 +8,5 @@ const START: &str = "exec pulseaudio -n --daemonize=no --exit-idle-time=-1 \
 
 #[test]
 fn everything_works_with_pulseaudio() {
-    common::tour("pulseaudio", &["pulseaudio"], START);
+    common::server::tour("pulseaudio", &["pulseaudio"], START);
 }
