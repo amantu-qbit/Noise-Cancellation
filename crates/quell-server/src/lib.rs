@@ -115,7 +115,7 @@ async fn info(
             "sample_rate_min": quell::stft::MIN_SAMPLE_RATE,
             "sample_rate_max": quell::stft::MAX_SAMPLE_RATE,
             "sample_rate_step": quell::stft::FRAMES_PER_SECOND,
-            "formats": ["s16le", "f32le"],
+            "formats": quell::pcm::SampleFormat::ALL.map(|f| f.name()),
             "auth_required": !config.api_keys.is_empty(),
             "limits": {
                 "max_streams": config.max_streams,

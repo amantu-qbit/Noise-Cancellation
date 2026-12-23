@@ -115,16 +115,17 @@ ws://host:8080/v1/stream?sample_rate=16000
 | ---------------- | -------- | -------------------------------------------------------- |
 | `sample_rate`    | required | Any multiple of 100 Hz from 8000 to 192000               |
 | `channels`       | `1`      | Interleaved channels, each cleaned on its own            |
-| `format`         | `s16le`  | `s16le` or `f32le`                                       |
+| `format`         | `s16le`  | `s16le` or `f32le`, or `mulaw` or `alaw` as telephone lines carry it |
 | `model`          | `neural` | `neural` or `statistical`                                |
 | `attenuation_db` | `60`     | Most that noise is turned down, 0 to 100; with the statistical model the default is 24 |
 | `high_pass`      | `true`   | Cut rumble below 50 Hz                                   |
 | `vad`            | `0`      | Send a speech-probability event per this many ms of audio |
 | `api_key`        |          | For clients that cannot set headers                      |
 
-Send raw PCM in binary messages of any size. Cleaned PCM comes back in binary
-messages, 20 ms behind (10 ms with the statistical model): a message of whole
-10 ms frames is answered at once with a message of the same size. Text
+Send raw audio in binary messages of any size. Cleaned audio comes back in the
+same format, 20 ms behind (10 ms with the statistical model): a message of
+whole 10 ms frames is answered at once with a message of the same size. A
+telephone call goes through as it is with `sample_rate=8000&format=mulaw`. Text
 messages are JSON.
 
 | From the server                                               | When                        |

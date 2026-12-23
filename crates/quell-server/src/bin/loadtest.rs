@@ -35,7 +35,7 @@ OPTIONS:
                             uses unless asked]
     -r, --rate <HZ>         Sample rate [default 16000]
         --channels <N>      Channels [default 1]
-        --format <FORMAT>   s16le or f32le [default s16le]
+        --format <FORMAT>   s16le, f32le, mulaw or alaw [default s16le]
         --chunk-ms <MS>     Audio per message in milliseconds; whole multiples
                             of 10 are answered at once [default 20]
         --ramp <SEC>        Open the streams over this long
@@ -100,14 +100,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>,
             "-m" | "--model" => options.model = Some(number(&arg, args.next())?),
             "-r" | "--rate" => options.sample_rate = number(&arg, args.next())?,
             "--channels" => options.channels = number(&arg, args.next())?,
-            "--format" => {
-                let name: String = number(&arg, args.next())?;
-                options.format = match name.as_str() {
-                    "s16le" => SampleFormat::S16le,
-                    "f32le" => SampleFormat::F32le,
-                    _ => return Err(format!("unknown format '{name}': use s16le or f32le")),
-                };
-            }
+            "--format" => options.format = number(&arg, args.next())?,
             "--chunk-ms" => options.chunk_ms = number(&arg, args.next())?,
             "--ramp" => options.ramp = Some(number(&arg, args.next())?),
             "--flood" => options.flood = true,

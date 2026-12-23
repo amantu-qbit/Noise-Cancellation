@@ -296,6 +296,30 @@ async fn a_stream_accepts_any_chunking_channels_and_floats() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telephone_stream_stays_in_its_own_code() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    for format in [SampleFormat::MuLaw, SampleFormat::ALaw] {
+        let query = format!("sample_rate=8000&format={format}");
+        let mut socket = connect(&server.ws(&query)).await;
+        let sent = encode(format, &noisy(8000, 1));
+        let mut received = Vec::new();
+        for chunk in sent.chunks(160) {
+            socket.send(Message::binary(chunk.to_vec())).await.unwrap();
+            match next(&mut socket).await {
+                Message::Binary(data) => {
+                    assert_eq!(data.len(), chunk.len());
+                    received.extend_from_slice(&data);
+                }
+                other => panic!("expected audio, got {other:?}"),
+            }
+        }
+        finish(&mut socket, &mut received).await;
+        let want = reference(format, 8000, 1, Alignment::Streaming, |c| c, &sent);
+        assert!(received == want, "{format} output differs from the library");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_decides_the_model_of_requests_that_do_not_name_one() {
     let config = ServerConfig {
         model: Model::Statistical,

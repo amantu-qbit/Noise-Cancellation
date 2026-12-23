@@ -5,6 +5,7 @@
 //! to a pipe by ffmpeg or sox). Writes 16/24/32-bit PCM and 32-bit float.
 //! Samples are exchanged as interleaved `f32` in the range -1 to 1.
 
+use crate::pcm::SampleFormat;
 use std::fmt;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
@@ -114,22 +115,6 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(filled)
-}
-
-fn mulaw_to_linear(byte: u8) -> i16 {
-    let u = !byte;
-    let t = ((((u & 0x0f) as i32) << 3) + 0x84) << ((u >> 4) & 0x07);
-    (if u & 0x80 != 0 { 0x84 - t } else { t - 0x84 }) as i16
-}
-
-fn alaw_to_linear(byte: u8) -> i16 {
-    let a = byte ^ 0x55;
-    let mantissa = ((a & 0x0f) as i32) << 4;
-    let t = match (a >> 4) & 0x07 {
-        0 => mantissa + 8,
-        seg => (mantissa + 0x108) << (seg - 1),
-    };
-    (if a & 0x80 != 0 { t } else { -t }) as i16
 }
 
 /// What the header parser is waiting for.
@@ -321,12 +306,8 @@ fn decode_samples(spec: WavSpec, bytes: &[u8], out: &mut Vec<f32>) {
                 0.0
             }
         })),
-        (Encoding::MuLaw, 8) => {
-            out.extend(bytes.iter().map(|&b| mulaw_to_linear(b) as f32 / 32768.0))
-        }
-        (Encoding::ALaw, 8) => {
-            out.extend(bytes.iter().map(|&b| alaw_to_linear(b) as f32 / 32768.0))
-        }
+        (Encoding::MuLaw, 8) => SampleFormat::MuLaw.decode(bytes, out),
+        (Encoding::ALaw, 8) => SampleFormat::ALaw.decode(bytes, out),
         _ => unreachable!("format validated when the header was parsed"),
     }
 }
@@ -1006,17 +987,5 @@ mod tests {
             writer.write_samples(&samples[60..]).unwrap();
         }
         assert_eq!(bytes, encode(WavSpec::pcm16(16000, 1), &samples).unwrap());
-    }
-
-    #[test]
-    fn g711_decoding_matches_reference_points() {
-        assert_eq!(mulaw_to_linear(0xff), 0);
-        assert_eq!(mulaw_to_linear(0x7f), 0);
-        assert_eq!(mulaw_to_linear(0x80), 32124);
-        assert_eq!(mulaw_to_linear(0x00), -32124);
-        assert_eq!(alaw_to_linear(0xd5), 8);
-        assert_eq!(alaw_to_linear(0x55), -8);
-        assert_eq!(alaw_to_linear(0xaa), 32256);
-        assert_eq!(alaw_to_linear(0x2a), -32256);
     }
 }

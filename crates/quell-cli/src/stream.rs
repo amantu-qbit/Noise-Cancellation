@@ -2,7 +2,8 @@
 
 use crate::args::{is_option, Args, Result};
 use crate::denoise::EngineOptions;
-use quell::{pcm, Alignment, MultiChannelDenoiser};
+use quell::pcm::SampleFormat;
+use quell::{Alignment, MultiChannelDenoiser};
 use std::io::{self, Read, Write};
 
 pub const HELP: &str = "\
@@ -14,7 +15,7 @@ Options:
   -r, --rate <Hz>           Sample rate: 8000, 16000, 44100, 48000 or any other
                             multiple of 100 from 8000 to 192000
   -c, --channels <n>        Interleaved channels [default: 1]
-  -f, --format <fmt>        s16le or f32le [default: s16le]
+  -f, --format <fmt>        s16le, f32le, mulaw or alaw [default: s16le]
   -m, --model <name>        neural: removes any noise, typing and music
                             included; statistical: removes steady noise only,
                             for much less work [default: neural]
@@ -31,26 +32,11 @@ ends:
     | ffmpeg -f s16le -ar 48000 -ac 1 -i - out.wav
 ";
 
-#[derive(Clone, Copy, PartialEq)]
-enum Format {
-    S16,
-    F32,
-}
-
-impl Format {
-    fn bytes(self) -> usize {
-        match self {
-            Format::S16 => 2,
-            Format::F32 => 4,
-        }
-    }
-}
-
 pub fn run(mut args: Args) -> Result<()> {
     let mut options = EngineOptions::default();
     let mut rate = None;
     let mut channels = 1usize;
-    let mut format = Format::S16;
+    let mut format = SampleFormat::default();
     while let Some(arg) = args.next() {
         if options.accept(&arg, &mut args)? {
             continue;
@@ -58,13 +44,7 @@ pub fn run(mut args: Args) -> Result<()> {
         match arg.as_str() {
             "-r" | "--rate" => rate = Some(args.parse::<u32>(&arg)?),
             "-c" | "--channels" => channels = args.parse(&arg)?,
-            "-f" | "--format" => {
-                format = match args.value(&arg)?.as_str() {
-                    "s16le" | "s16" => Format::S16,
-                    "f32le" | "f32" => Format::F32,
-                    other => return Err(format!("unknown format '{other}'").into()),
-                }
-            }
+            "-f" | "--format" => format = args.parse(&arg)?,
             "-h" | "--help" => {
                 out!("{HELP}");
                 return Ok(());
@@ -92,10 +72,7 @@ pub fn run(mut args: Args) -> Result<()> {
             return Ok(());
         }
         encoded.clear();
-        match format {
-            Format::S16 => pcm::f32_to_s16le(clean, &mut encoded),
-            Format::F32 => pcm::f32_to_f32le(clean, &mut encoded),
-        }
+        format.encode(clean, &mut encoded);
         stdout.write_all(&encoded)?;
         stdout.flush()
     };
@@ -110,10 +87,7 @@ pub fn run(mut args: Args) -> Result<()> {
         let have = carried + n;
         let usable = have - have % unit;
         samples.clear();
-        match format {
-            Format::S16 => pcm::s16le_to_f32(&bytes[..usable], &mut samples),
-            Format::F32 => pcm::f32le_to_f32(&bytes[..usable], &mut samples),
-        };
+        format.decode(&bytes[..usable], &mut samples);
         clean.clear();
         denoiser.process(&samples, &mut clean);
         match emit(&clean, &mut stdout) {

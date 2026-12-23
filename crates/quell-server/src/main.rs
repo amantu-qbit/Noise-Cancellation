@@ -53,7 +53,8 @@ Sizes take an optional k, m or g suffix. API keys can also be given in
 QUELL_API_KEYS, separated by commas; without any key the server is open.
 
 ENDPOINTS:
-    GET  /v1/stream?sample_rate=16000[&channels=1][&format=s16le|f32le]
+    GET  /v1/stream?sample_rate=16000[&channels=1]
+                   [&format=s16le|f32le|mulaw|alaw]
                    [&model=neural|statistical][&attenuation_db=60]
                    [&high_pass=true][&vad=100]
          WebSocket. Send raw PCM in binary messages; cleaned PCM comes back

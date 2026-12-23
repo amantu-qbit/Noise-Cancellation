@@ -3,59 +3,7 @@
 use crate::error::ApiError;
 use crate::ServerConfig;
 
-/// How raw samples are laid out on the wire.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SampleFormat {
-    /// Signed 16-bit little-endian integers.
-    S16le,
-    /// 32-bit little-endian floats in the range -1 to 1.
-    F32le,
-}
-
-impl SampleFormat {
-    /// Bytes per sample.
-    pub fn bytes(self) -> usize {
-        match self {
-            SampleFormat::S16le => 2,
-            SampleFormat::F32le => 4,
-        }
-    }
-
-    /// Name used in the API.
-    pub fn name(self) -> &'static str {
-        match self {
-            SampleFormat::S16le => "s16le",
-            SampleFormat::F32le => "f32le",
-        }
-    }
-
-    fn parse(value: &str) -> Result<Self, ApiError> {
-        match value.to_ascii_lowercase().as_str() {
-            "s16le" | "s16" | "pcm16" | "pcm_s16le" | "int16" => Ok(SampleFormat::S16le),
-            "f32le" | "f32" | "float32" | "pcm_f32le" => Ok(SampleFormat::F32le),
-            _ => Err(ApiError::bad_request(
-                "bad_format",
-                format!("unknown sample format '{value}': use s16le or f32le"),
-            )),
-        }
-    }
-
-    /// Decode bytes (a whole number of samples) and append to `out`.
-    pub fn decode(self, bytes: &[u8], out: &mut Vec<f32>) {
-        match self {
-            SampleFormat::S16le => quell::pcm::s16le_to_f32(bytes, out),
-            SampleFormat::F32le => quell::pcm::f32le_to_f32(bytes, out),
-        };
-    }
-
-    /// Encode samples and append the bytes to `out`.
-    pub fn encode(self, samples: &[f32], out: &mut Vec<u8>) {
-        match self {
-            SampleFormat::S16le => quell::pcm::f32_to_s16le(samples, out),
-            SampleFormat::F32le => quell::pcm::f32_to_f32le(samples, out),
-        }
-    }
-}
+pub use quell::pcm::SampleFormat;
 
 /// Decoded query string: keys with their values, in order.
 #[derive(Debug, Default)]
@@ -302,7 +250,14 @@ fn take_layout(query: &mut Query, limits: &ServerConfig) -> Result<Option<PcmLay
     let channels = query.number::<usize>(&["channels"])?;
     let format = query
         .take(&["format"])
-        .map(|v| SampleFormat::parse(&v))
+        .map(|v| {
+            v.parse::<SampleFormat>().map_err(|_| {
+                ApiError::bad_request(
+                    "bad_format",
+                    format!("unknown sample format '{v}': use s16le, f32le, mulaw or alaw"),
+                )
+            })
+        })
         .transpose()?;
     let Some(sample_rate) = sample_rate else {
         if channels.is_some() || format.is_some() {
@@ -318,7 +273,7 @@ fn take_layout(query: &mut Query, limits: &ServerConfig) -> Result<Option<PcmLay
     Ok(Some(PcmLayout {
         sample_rate,
         channels,
-        format: format.unwrap_or(SampleFormat::S16le),
+        format: format.unwrap_or_default(),
     }))
 }
 
