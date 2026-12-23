@@ -40,7 +40,7 @@ use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 
-pub use config::{ServerConfig, STREAMS_PER_THREAD};
+pub use config::{streams_per_thread, ServerConfig};
 pub use error::ApiError;
 pub use params::SampleFormat;
 

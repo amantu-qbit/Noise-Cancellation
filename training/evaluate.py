@@ -73,7 +73,7 @@ class Command:
             soundfile.write(files["input"], noisy, rate, subtype="PCM_16")
             subprocess.run([word.format(**files) for word in self.words], check=True)
             heard, rate = soundfile.read(files["output"], dtype="float32")
-        return at_16k(heard, rate)
+        return at_16k(heard[round(LATE * rate / 1000):], rate)
 
 
 def si_sdr(clean, heard):
@@ -97,20 +97,20 @@ def quieter(clean, noisy, heard):
     return 10 * np.log10((noisy[pause].sum() + 1e-9) / (heard[pause].sum() + 1e-9))
 
 
-SYSTEM = LATE = None
+SYSTEM, LATE = None, 0
 
 
 def start(system, delay):
     global SYSTEM, LATE
     SYSTEM = Checkpoint(system) if system.endswith(".pt") else Command(shlex.split(system))
-    LATE = round(delay * 16)
+    LATE = delay
 
 
 def judge(example):
     """Scores of the input and of the output. What comes before the example in
     the same stream is heard but not judged."""
     clean, noisy, rate, first = example
-    heard = SYSTEM(np.concatenate([first, noisy]), rate)[len(first) * 16000 // rate + LATE:]
+    heard = SYSTEM(np.concatenate([first, noisy]), rate)[len(first) * 16000 // rate:]
     clean, noisy = at_16k(clean, rate), at_16k(noisy, rate)
     size = min(len(clean), len(heard))
     clean, noisy, heard = clean[:size], noisy[:size], heard[:size]
@@ -118,10 +118,12 @@ def judge(example):
         before = scores(clean, noisy)
     except pesq.NoUtterancesError:  # there is no speech to judge in this file
         return None
-    try:
-        after = scores(clean, heard)
-    except pesq.NoUtterancesError:  # none is left: as bad as it gets
-        after = 1.0, 0.0, np.nan
+    after = 1.0, 0.0, np.nan  # as bad as it gets, if nothing is left
+    if heard.any():
+        try:
+            after = scores(clean, heard)
+        except pesq.NoUtterancesError:
+            pass
     return *before, *after, quieter(clean, noisy, heard)
 
 
@@ -143,7 +145,7 @@ def held_out(store, rate, kind, label, count, after):
     from data import Mixer, level
 
     def scene(random):
-        clean = before.talk(random, before.length)
+        clean = before.talk(random, before.length, dense=after < 2)  # or it may be all pause
         noise = before.recorded(random, before.length, random.choice(["place", "sound", "music"]))
         noise *= np.sqrt(level(clean) / (level(noise) + 1e-12)) * 10 ** (-random.uniform(0, 15) / 20)
         return (clean + noise) * 0.05 / np.sqrt(level(clean))

@@ -52,7 +52,7 @@ fn info() {
         quell::stft::MIN_SAMPLE_RATE,
         quell::stft::MAX_SAMPLE_RATE
     );
-    outln!("sample formats  : 16-bit PCM, 32-bit float (WAV also 8/24/32-bit, A-law, mu-law)");
+    outln!("sample formats  : 16-bit PCM, 32-bit float, A-law, mu-law (WAV also 8/24/32-bit PCM)");
 }
 
 fn run() -> Result<()> {

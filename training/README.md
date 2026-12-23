@@ -118,7 +118,7 @@ sample rate:
    them in the future, for every frequency in the band. The filtered spectrum
    is the output.
 
-That is 710,000 multiplications per 10 ms with 125,000 weights. The loss
+That is 740,000 multiplications per 10 ms with 125,000 weights. The loss
 compares compressed spectra at three resolutions, and speech that goes missing
 counts more than noise that stays. The matrices are trained with
 [Muon](https://kellerjordan.github.io/posts/muon/), which got about 1.4 times

@@ -2,9 +2,15 @@
 
 use std::time::Duration;
 
-/// Streams that one core carries with room to spare, whatever the model, if
-/// each is a single channel at up to 48 kHz.
-pub const STREAMS_PER_THREAD: usize = 200;
+/// How many streams one core should be given, whatever the model. With AVX2
+/// it is busy with that many single channels at 48 kHz, and has room to spare
+/// at lower rates. Narrower registers get through about half as many.
+pub fn streams_per_thread() -> usize {
+    match quell::simd_backend() {
+        "avx512" | "avx2" => 200,
+        _ => 100,
+    }
+}
 
 /// Limits and behaviour of a server. Every field has a default suited to a
 /// small machine; see `quelld --help` for the matching flags.
@@ -17,7 +23,7 @@ pub struct ServerConfig {
     /// has become a stream no longer counts.
     pub max_connections: usize,
     /// Most WebSocket streams served at once; further ones get a 503. The
-    /// default is [`STREAMS_PER_THREAD`] for every core: more than a machine
+    /// default is [`streams_per_thread`] for every core: more than a machine
     /// can carry would all be late together.
     pub max_streams: usize,
     /// Most batch requests processed at once; further ones get a 503.
@@ -50,7 +56,7 @@ impl Default for ServerConfig {
         Self {
             model: quell::Model::default(),
             max_connections: 1024,
-            max_streams: STREAMS_PER_THREAD
+            max_streams: streams_per_thread()
                 * std::thread::available_parallelism().map_or(1, |n| n.get()),
             max_batch: 8,
             max_channels: 8,

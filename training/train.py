@@ -76,7 +76,7 @@ class Stream:
         part = slice(first, first + length)
         if chance < 0.03:  # these pull harder at the weights than any other scene
             blow = self.mixer.synthetic(random, length)
-            blow *= 10 ** (random.uniform(-20, 3) / 20) / np.sqrt(level(blow))
+            blow *= 10 ** (random.uniform(-20, 3) / 20) / np.sqrt(level(blow) + 1e-12)
             noisy[part] = np.clip(noisy[part] + blow, -1, 1)
         else:
             off = 10 ** (-random.uniform(40, 100) / 20)

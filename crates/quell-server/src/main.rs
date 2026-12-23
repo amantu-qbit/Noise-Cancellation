@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use quell_server::{ServerConfig, STREAMS_PER_THREAD};
+use quell_server::{streams_per_thread, ServerConfig};
 use tokio::net::TcpListener;
 
 const HELP: &str = "\
@@ -28,7 +28,8 @@ OPTIONS:
         --max-connections <N>       Connections with an ordinary request at once; a stream
                                     is not counted [QUELL_MAX_CONNECTIONS, default 1024]
         --max-streams <N>           Concurrent WebSocket streams; further ones get a 503
-                                    [QUELL_MAX_STREAMS, default: 200 per worker thread]
+                                    [QUELL_MAX_STREAMS, default: 200 per worker thread,
+                                    100 on processors without AVX2]
         --max-batch <N>             Concurrent batch requests [QUELL_MAX_BATCH, default 8]
         --max-channels <N>          Channels per stream or file [QUELL_MAX_CHANNELS, default 8]
         --max-message-bytes <SIZE>  Largest WebSocket message [QUELL_MAX_MESSAGE_BYTES, default 1m]
@@ -237,7 +238,7 @@ fn options(
             max_streams: number(
                 "--max-streams",
                 "QUELL_MAX_STREAMS",
-                (threads * STREAMS_PER_THREAD) as u64,
+                (threads * streams_per_thread()) as u64,
                 1,
             )?
             .min(1 << 24) as usize,
@@ -340,10 +341,14 @@ async fn run(options: Options) -> Result<(), String> {
     }
     // Before anybody can know that the server runs: a signal that came
     // earlier than this would end it on the spot.
-    let stop = stop_signal();
-    let listener = TcpListener::bind(&options.listen)
-        .await
-        .map_err(|e| format!("cannot listen on {}: {e}", options.listen))?;
+    let mut stop = Box::pin(stop_signal());
+    let listener = tokio::select! {
+        // This may take a while if a name has to be looked up.
+        bound = TcpListener::bind(&options.listen) => {
+            bound.map_err(|e| format!("cannot listen on {}: {e}", options.listen))?
+        }
+        _ = &mut stop => return Ok(()),
+    };
     let address: Option<SocketAddr> = listener.local_addr().ok();
     errln!(
         "quelld {} listening on {} ({} threads, {}, {})",
@@ -395,7 +400,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(options)) {
+    let result = runtime.block_on(run(options));
+    // Without waiting for a look-up of a name that is still under way.
+    runtime.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             errln!("quelld: {message}");
@@ -436,7 +444,7 @@ mod tests {
     fn flags_override_the_environment_which_overrides_defaults() {
         let o = parse(&[], &[]).unwrap().unwrap();
         assert_eq!(o.listen, "0.0.0.0:8080");
-        assert_eq!(o.config.max_streams, 200 * o.threads);
+        assert_eq!(o.config.max_streams, streams_per_thread() * o.threads);
         assert!(o.config.api_keys.is_empty());
 
         let o = parse(
