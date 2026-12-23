@@ -2816,7 +2816,7 @@ checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
 name = "quell"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "quell-audio"
