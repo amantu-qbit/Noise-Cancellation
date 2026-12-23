@@ -536,5 +536,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CARGO_TARGET
 
 ## License
 
-No license has been chosen yet, so for now all rights are reserved. Pick one
-before anyone else is meant to use or contribute to this.
+[MIT](LICENSE), for the code and the trained weights alike. The recordings that
+the weights were trained on are not part of this repository and keep their own
+terms, which [`training/`](training/README.md) lists; some are share-alike. The
+two short clips in the tests are in the public domain.

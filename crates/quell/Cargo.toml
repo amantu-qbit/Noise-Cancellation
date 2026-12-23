@@ -4,6 +4,7 @@ description = "Real-time noise cancellation engine: low-latency, allocation-free
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lib]
