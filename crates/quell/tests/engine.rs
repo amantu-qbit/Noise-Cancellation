@@ -93,11 +93,11 @@ fn the_network_removes_typing_from_a_sentence() {
         let quieter = quieter_in_pauses(&clean, &noisy, out);
         println!("{when}: SNR {before:.1} -> {after:.1} dB, pauses {quieter:.1} dB quieter");
         assert!(
-            after > before + 6.0,
+            after > before + 9.0,
             "{when}: SNR {before:.1} -> {after:.1} dB"
         );
         assert!(
-            quieter > 15.0,
+            quieter > 25.0,
             "{when}: pauses only {quieter:.1} dB quieter"
         );
     }

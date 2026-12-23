@@ -24,8 +24,8 @@ python train.py data/store runs/one --workers 4 --batch 2
 ```
 
 That takes 40,000 steps of eight examples, a bit under two hours on four cores
-of a 2.1 GHz Xeon. The weights in the crate had 38,000, and during the first
-15,000 the settings still changed, so this is the same recipe but not the very
+of a 2.1 GHz Xeon. The weights in the crate had 42,000, and during the first
+31,000 the recipe still changed, so this is the same recipe but not the very
 same run.
 
 The part above 8 kHz is trained last, on a selection of the recordings at
