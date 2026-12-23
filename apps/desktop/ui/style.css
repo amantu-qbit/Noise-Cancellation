@@ -1,0 +1,611 @@
+/* Still water. Everything stands around one surface: the sky above the horizon
+   says how things are, the lake shows the sound, the shore holds the controls.
+   Whatever crosses the threshold crosses it at --axis. */
+
+@font-face {
+  font-family: "Ysabeau Office";
+  src: url("fonts/latin-normal.woff2") format("woff2");
+  font-weight: 1 1000;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Ysabeau Office";
+  src: url("fonts/latin-italic.woff2") format("woff2");
+  font-weight: 1 1000;
+  font-style: italic;
+}
+/* For the names of devices and files. */
+@font-face {
+  font-family: "Ysabeau Office";
+  src: url("fonts/latin-ext-normal.woff2") format("woff2");
+  font-weight: 1 1000;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Ysabeau Office";
+  src: url("fonts/cyrillic-normal.woff2") format("woff2");
+  font-weight: 1 1000;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: "Ysabeau Office";
+  src: url("fonts/greek-normal.woff2") format("woff2");
+  font-weight: 1 1000;
+  unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+}
+
+/* Morning mist. */
+:root {
+  color-scheme: light;
+  --paper: #e4ebe8; /* sky, water and shore */
+  --ink: #12333b; /* text, the voice, whatever is on */
+  --soft: #47616a; /* text of second rank */
+  --edge: #5f7d84; /* outlines of controls */
+  --line: #6f8d92; /* still water */
+  --noise: #b3195f; /* noise, and nothing else */
+  --weight: 430;
+
+  --axis: 38.2%;
+  --margin: 1.25rem;
+  --title: clamp(2rem, 0.16rem + 4vw, 3rem);
+  background: var(--paper);
+  font-size: clamp(100%, 62.5% + 0.35vw + 0.4vh, 137.5%);
+  overscroll-behavior: none;
+}
+
+/* A clear night, the moon on the water. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #0e1d22;
+  --ink: #e9eadb;
+  --soft: #a3b4b3;
+  --edge: #6d8b91;
+  --line: #49676e;
+  --noise: #d4709c;
+  --weight: 400; /* light letters on dark look heavier */
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) { background: #0e1d22; } /* until the engine has told which one it is */
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  color: var(--ink);
+  font: var(--weight) 1.0625rem / 1.35 "Ysabeau Office", "Gill Sans", "Trebuchet MS", sans-serif;
+  font-variant-numeric: lining-nums tabular-nums;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+h1, h2, h3, p, ul, ol, dl, dd { margin: 0; padding: 0; font: inherit; }
+ul, ol { list-style: none; }
+h1 { font-size: var(--title); font-weight: 300; line-height: 1.05; }
+h2 { font-size: 1.1875rem; line-height: 1.25; }
+h3 { font-weight: 500; }
+h1, h2, small, .horizon, .notice p { text-wrap: balance; }
+small, dt, .label, .facts { display: block; color: var(--soft); font-size: 0.9375rem; line-height: 1.25; }
+.facts::first-letter { text-transform: uppercase; }
+/* What people pass on when they look for help. */
+.notice :is(h2, p), .facts, #live-name-value, #version { -webkit-user-select: text; user-select: text; }
+button, select { font: inherit; color: inherit; }
+svg { width: 1rem; height: 1rem; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+[tabindex="-1"]:focus-visible { outline: none; }
+
+.unseen {
+  position: fixed;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* The parts of a page ----------------------------------------------------- */
+
+nav {
+  position: absolute;
+  z-index: 1;
+  top: 0.375rem;
+  left: calc(var(--margin) - 0.75rem);
+}
+nav button, #first-skip {
+  min-height: 2.25rem;
+  padding: 0 0.75rem;
+  border: 0;
+  background: none;
+  color: var(--soft);
+}
+nav button:hover, #first-skip:hover, [aria-current="page"], [aria-current="step"] { color: var(--ink); }
+[aria-current="page"] {
+  text-decoration: underline 1px;
+  text-underline-offset: 0.4em;
+}
+
+.page {
+  position: relative;
+  display: grid;
+  grid-template: auto auto 1fr / minmax(0, 1fr);
+  min-height: 100vh;
+  padding-top: 2.875rem;
+}
+.page > * { grid-column: 1; }
+.sky { grid-row: 1; }
+.horizon { grid-row: 2; }
+.lake { grid-row: 3; }
+
+/* The sky says how things are. */
+.sky {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-content: start;
+  align-items: center;
+  gap: 0.125rem 1rem;
+  padding: 0 var(--margin);
+}
+:where(#live, #trial) .sky { min-height: 4.8125rem; } /* with or without a note, the horizon stays */
+/* The first line of a title stands level with the switch, whether there is one or not. */
+.sky h1 { min-height: 3.25rem; margin-left: -0.03em; padding-top: calc(1.625rem - 0.525em); }
+.sky p { grid-area: 2 / 1 / 2 / 3; align-self: start; color: var(--soft); }
+.sky p:empty { display: none; }
+.sky .words { grid-area: 1 / 2; align-self: start; }
+
+/* The horizon names what lies below it, in the slanted letters that charts keep for water. */
+.horizon {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 3.5rem;
+  padding: 0.375rem var(--margin) 0.5rem;
+  border-bottom: 1px solid var(--line);
+  font-style: italic;
+  line-height: 1.2;
+}
+.horizon .button { flex: none; font-style: normal; }
+
+.lake {
+  position: relative;
+  display: grid;
+  align-items: center;
+  min-height: 11rem;
+}
+.water {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  contain: strict;
+}
+.water div { position: absolute; top: 0; height: 100%; overflow: hidden; }
+.water canvas { position: absolute; top: 0; left: 0; will-change: transform; }
+
+/* Where no sound flows, the water is faint. */
+.water { transition: opacity 500ms; }
+.faint, [data-state="idle"] .water, [data-state="waiting"] .water { opacity: 0.5; }
+
+/* Around lettering the lines leave room. */
+.lettering {
+  position: relative;
+  justify-self: center;
+  padding: 0 0.5em 0.1em 1em;
+  background: var(--paper);
+  color: var(--soft);
+  font-size: 1.5rem;
+  font-style: italic;
+  letter-spacing: 0.42em;
+  white-space: nowrap;
+}
+.notice {
+  position: relative;
+  justify-self: start;
+  padding: 0.625rem 1.5rem 0.875rem var(--margin);
+  background: var(--paper);
+}
+.notice h2 { max-width: 36rem; font-size: 1.5rem; }
+.notice p { max-width: 29rem; margin-top: 0.25rem; }
+
+/* What lies in the way of the horizon goes under. */
+.scroll { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+
+.shore {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+  padding: 1rem var(--margin);
+}
+
+/* Controls ---------------------------------------------------------------- */
+
+/* A switch that reads as one of two words. */
+.words {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 3.25rem;
+  padding: 0;
+  border: 1.5px solid var(--ink);
+  border-radius: 2rem;
+  background: var(--paper);
+  font-size: 1.25rem;
+  font-weight: 500;
+}
+.words span {
+  position: relative;
+  align-self: center;
+  min-width: 4.5rem;
+  padding: 0 1.125rem 0.1em;
+  color: var(--soft);
+  transition: color 160ms;
+}
+.words::before {
+  content: "";
+  position: absolute;
+  inset: 0.25rem auto 0.25rem 0.25rem;
+  width: calc(50% - 0.25rem);
+  border: 1.5px solid var(--ink);
+  border-radius: inherit;
+  transition: transform 200ms ease-out, background-color 160ms;
+}
+.words[aria-checked="true"]::before { transform: translateX(100%); background: var(--ink); }
+.words[aria-checked="true"] :last-child { color: var(--paper); }
+.words[aria-checked="false"] :first-child { color: var(--ink); }
+.words:hover span { color: var(--ink); }
+.words[aria-checked="true"]:hover :last-child { color: var(--paper); }
+
+.button, .round {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.25rem;
+  padding: 0 1rem;
+  border: 1.5px solid var(--ink);
+  border-radius: 2rem;
+  background: var(--paper);
+  font-weight: 500;
+}
+.round { width: 2.25rem; padding: 0; }
+.button.main { background: var(--ink); color: var(--paper); }
+.quiet { border-color: transparent; }
+.button:not(.main):hover, .round:hover { border-color: var(--ink); background: color-mix(in srgb, var(--ink) 9%, var(--paper)); }
+.button.main:hover { background: color-mix(in srgb, var(--ink) 86%, var(--paper)); }
+.actions { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+p + .actions { margin-top: 0.875rem; }
+
+.pick {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2rem;
+  border-bottom: 1.5px solid var(--edge);
+  font-weight: 500;
+}
+.pick:hover { border-color: var(--ink); }
+.pick:has(:focus-visible)::before {
+  content: "";
+  position: absolute;
+  inset: 0.25rem -0.5rem -0.3125rem;
+  border: 2px solid var(--ink);
+}
+.pick span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pick select { position: absolute; inset: 0; width: 100%; opacity: 0; }
+
+/* A box or a button to tick, with its words. */
+.toggle {
+  display: grid;
+  grid-template: minmax(1.75rem, auto) auto / auto 1fr;
+  align-items: center;
+  column-gap: 0.75rem;
+}
+.toggle small { grid-column: 2; margin-top: -0.125rem; }
+.toggle input {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: 0;
+  border: 1.5px solid var(--edge);
+  border-radius: 1rem;
+}
+.toggle input::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 0.875rem;
+  height: 0.875rem;
+  margin: auto;
+  border-radius: 50%;
+  background: var(--ink);
+  transform: scale(0);
+  transition: transform 160ms ease-out;
+}
+.toggle:hover input:enabled, .toggle input:checked { border-color: var(--ink); }
+.toggle input:checked::before { transform: none; }
+.toggle [role="switch"] { width: 2.5rem; }
+.toggle [role="switch"]::before { margin-left: 0.25rem; background: var(--edge); transform: none; }
+.toggle [role="switch"]:checked { background: var(--ink); }
+.toggle [role="switch"]:checked::before { background: var(--paper); transform: translateX(1rem); }
+.toggle :disabled, .toggle :disabled ~ span { opacity: 0.6; }
+
+/* Live -------------------------------------------------------------------- */
+
+/* The staff reaches from the switch down to the shore. The higher its mark, the
+   more noise is held back. */
+.staff {
+  position: absolute;
+  inset: 0 auto 0 calc(var(--axis) - 1.375rem);
+  width: 2.75rem;
+  isolation: isolate;
+  touch-action: none;
+  cursor: ns-resize;
+}
+.staff::before, #live .horizon::before, #live .sky::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--axis) - 0.75px);
+  border-left: 1.5px solid var(--ink);
+}
+.staff::before, #live .horizon::before { content: ""; }
+.staff::before { left: calc(50% - 0.75px); }
+.staff div { position: absolute; inset: 1.5rem 0; }
+.staff div::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: -0.75px calc(50% - 0.25rem) -0.75px calc(50% - 0.25rem);
+  background: repeating-linear-gradient(var(--ink) 0 1.5px, transparent 0 calc((100% - 1.5px) / 6));
+}
+.staff span, .staff p { position: absolute; bottom: calc(var(--height) * 100%); }
+.staff span {
+  z-index: 1;
+  left: calc(50% - 0.75rem);
+  width: 1.5rem;
+  height: 1.5rem;
+  transform: translateY(50%) rotate(45deg);
+  border: 1.5px solid var(--ink);
+  background: var(--noise);
+  transition: transform 120ms;
+}
+.staff:hover span { transform: translateY(50%) rotate(45deg) scale(1.15); }
+.staff p {
+  left: 2.875rem;
+  padding: 0 0.5rem;
+  transform: translateY(50%);
+  font-style: italic;
+  white-space: nowrap;
+}
+.staff p::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(50% - var(--above)) 0 calc(50% - var(--below)) calc(0.75px - 1.5rem); /* from the staff on */
+  background: var(--paper);
+}
+
+#live .horizon { justify-content: flex-start; gap: 0; padding-inline: 0; }
+#live .horizon::before { top: 0.5rem; bottom: -1px; }
+#live .horizon p:first-child { width: var(--axis); padding: 0 0.25rem 0 var(--margin); }
+#live .horizon p { padding-left: 0.75rem; }
+#open-trial { margin: 1rem var(--margin) 0; justify-self: start; }
+.shore .toggle { margin-top: 0.5rem; }
+#live-name { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 1rem; }
+#live-name-value { padding-top: 0.15rem; font-weight: 500; }
+#live-name .button { grid-area: 1 / 2 / 3; }
+
+/* While no sound flows, the switch is not filled, even though it is on. */
+#live:not([data-status="running"]) :is(.staff, .horizon p) { visibility: hidden; }
+#live:not([data-status="running"]) .horizon::before, #live:not([data-status="running"]) .sky::after { display: none; }
+#live:not([data-status="running"]) .words[aria-checked="true"]::before { background: none; }
+#live:not([data-status="running"]) .words[aria-checked="true"] :last-child { color: var(--ink); }
+
+/* Hear the difference ------------------------------------------------------ */
+
+#trial .shore { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; min-height: 4.5rem; padding-top: 0.75rem; }
+#trial-hint { color: var(--soft); }
+#trial-play { min-width: 5.75rem; }
+#trial:is([data-state="ready"], [data-state="playing"]) .water { cursor: pointer; }
+.playhead {
+  position: absolute;
+  inset: 0;
+  transform: translateX(calc(var(--position) * 100%));
+  border-left: 1.5px solid var(--ink);
+  pointer-events: none;
+}
+
+/* The frame of a chart: a field for every second, and a pointer below. */
+.scale { position: relative; height: 1.75rem; overflow: hidden; }
+.scale::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 0.5rem;
+  border: solid var(--ink);
+  border-width: 1.5px 0;
+  background: repeating-linear-gradient(90deg, var(--ink) 0 calc(100% / var(--seconds)), transparent 0 calc(200% / var(--seconds)));
+}
+.scale::after {
+  content: "";
+  position: absolute;
+  top: 0.625rem;
+  left: clamp(0px, var(--position) * 100% - 0.5rem, 100% - 1rem);
+  width: 1rem;
+  height: 0.75rem;
+  background: var(--ink);
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+.scale[aria-disabled="true"]::after { display: none; }
+.scale:focus-visible, [data-part="strip"]:focus-visible { outline-offset: -2px; }
+
+/* Files -------------------------------------------------------------------- */
+
+#files-list li {
+  display: grid;
+  grid-template-columns: 2.25rem 1fr auto;
+  align-items: center;
+  column-gap: 1rem;
+  padding: 1.375rem var(--margin) 0;
+}
+#files-list li:last-child { padding-bottom: 1.5rem; }
+[data-part="play"] { grid-area: 1 / 1 / 3; }
+[data-part="name"] { grid-area: 1 / 2; overflow: hidden; margin-bottom: -0.2em; padding-bottom: 0.2em; font-size: inherit; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
+[data-part="facts"] { grid-area: 2 / 2; }
+[data-part="remove"] { grid-area: 1 / 3 / 3; margin-right: -0.625rem; }
+[data-part="strip"] { position: relative; grid-area: 3 / 1 / 3 / 4; height: 4.25rem; margin: 0 calc(-1 * var(--margin)); }
+#files-list .actions { grid-area: 4 / 1 / 4 / 4; gap: 0.25rem; margin-top: 0.5rem; }
+[data-state="done"] [data-part="strip"] { cursor: pointer; }
+[data-state="failed"] [data-part="facts"] { color: var(--ink); }
+
+/* Settings ----------------------------------------------------------------- */
+
+#settings .scroll { margin-top: 0.75rem; border-top: 1px solid var(--line); }
+.group { display: grid; gap: 0.5rem; padding: 1rem var(--margin) 1.25rem; }
+.group + .group { border-top: 1px solid var(--line); }
+.group :is(h2, h3) { line-height: 1.75rem; }
+.group .toggle + .toggle { margin-top: 0.75rem; }
+.group > .inline { display: flex; flex-wrap: wrap; gap: 0 2rem; }
+.group > .inline .toggle { margin: 0; }
+
+#about { position: relative; padding-left: 4.25rem; }
+#about::before {
+  content: "";
+  position: absolute;
+  top: 0.25rem;
+  left: 0;
+  width: 3rem;
+  height: 3rem;
+  background: var(--ink);
+  -webkit-mask: url("logo.svg") center / contain no-repeat;
+  mask: url("logo.svg") center / contain no-repeat;
+}
+
+/* First run ----------------------------------------------------------------- */
+
+#first-skip { position: absolute; top: 0.375rem; right: calc(var(--margin) - 0.75rem); }
+#first .horizon { counter-reset: step; color: var(--soft); }
+#first li { counter-increment: step; }
+#first li::before { content: counter(step) " "; font-style: normal; }
+#first-microphones, dl { display: flex; flex-wrap: wrap; gap: 0.375rem 1.25rem; }
+#first .toggle { margin: 0; }
+#first .shore > .actions { justify-content: flex-end; }
+
+/* Files over the window ------------------------------------------------------ */
+
+#drop {
+  position: fixed;
+  z-index: 2;
+  inset: 0;
+  display: grid;
+  align-items: center;
+  background: var(--paper);
+  pointer-events: none;
+}
+
+/* Room for more -------------------------------------------------------------- */
+
+@media (min-width: 46rem) {
+  :root { --margin: 2.5rem; }
+  nav, #first-skip { top: 1.625rem; right: calc(var(--margin) - 0.75rem); left: auto; }
+  .page { padding: 0; }
+
+  .sky {
+    position: relative;
+    grid-template: auto 1fr / minmax(min-content, var(--axis)) 1fr; /* a long title pushes the switch aside */
+    gap: 0.375rem 0;
+    min-height: calc(3.375rem + 1.575 * var(--title)); /* room for a title of two lines, so that the horizon stays */
+    padding: 1.375rem 0 0;
+  }
+  .sky h1, .sky p { margin-left: var(--margin); }
+  .sky h1 { padding-right: 5.25rem; }
+  :is(#trial, #files) h1 { padding-right: 6.5rem; }
+  .sky .words { justify-self: start; transform: translateX(-50%); }
+  #first h1 { grid-column: 1 / 3; }
+  #live .sky::after { content: ""; top: 4.625rem; }
+
+  .horizon { padding-block: 0.5rem 0.625rem; font-size: 1.1875rem; }
+  .horizon .button { font-size: 1.0625rem; }
+  #live .horizon::before { top: 0; }
+  #live .horizon p { padding-left: 1.25rem; }
+  #open-trial { grid-row: 2; z-index: 1; place-self: end; margin: 0 var(--margin) 0.6875rem 0; }
+  .notice { padding-block: 0.875rem 1.125rem; }
+  .shore { gap: 0; padding-block: 1.25rem 1.5rem; }
+  .shore .toggle { margin-top: 0.75rem; }
+  .pick { min-height: 2.25rem; }
+  #live .shore { grid-template-columns: var(--axis) repeat(2, minmax(0, 1fr)); padding-inline: 0; }
+  #live .shore > div { padding: 0 1.25rem; }
+  #live .shore > :first-child { padding-left: var(--margin); }
+  #live .shore > :last-child { padding-right: var(--margin); }
+  #live-name { display: block; }
+  #live-name-value { padding: 0.35rem 0 0.45rem; }
+  #live-name .button { margin-top: 0.75rem; }
+
+  #files-list li { grid-template-columns: 2.25rem 1fr auto auto; padding-top: 1.125rem; }
+  #files-list .actions { grid-area: 1 / 3 / 3; margin: 0; }
+  [data-part="remove"] { grid-area: 1 / 4 / 3; margin-left: -0.75rem; }
+  [data-part="strip"] { grid-area: 3 / 1 / 3 / 5; }
+
+  #trial-hint { margin-left: 0.5rem; }
+  .group { grid-template-columns: calc(var(--axis) + 1.25rem) 1fr; gap: 0; align-items: start; padding-inline: 0; }
+  .group h2 { padding-left: var(--margin); }
+  .group > div { margin-right: var(--margin); }
+  #settings .scroll { margin: 0; }
+  #first .horizon { padding-inline: 0; }
+  #first li:first-child { width: calc(var(--axis) + 1.25rem); padding-left: var(--margin); }
+  #first li:last-child { margin-left: auto; padding-right: var(--margin); }
+  #first .horizon { justify-content: flex-start; gap: 0; }
+  #first .shore { grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 1.25rem; }
+  #first .shore > .actions { grid-column: 2; }
+  /* What a step is about stands below its name. */
+  [data-step="1"] .notice { margin-left: var(--axis); padding-left: 1.25rem; }
+  [data-step="2"] .notice { justify-self: end; padding: 0.875rem var(--margin) 1.125rem 1.5rem; }
+  [data-step="2"] .notice p { max-width: 17.5rem; }
+}
+
+/* Very large letters in a small window. */
+@media (max-width: 20rem) {
+  nav { position: static; margin: 0 0.5rem; }
+  .page:not(#first) { padding: 0; }
+  .sky { grid-template-columns: minmax(0, 1fr); }
+  .sky .words { grid-area: auto; justify-self: start; }
+  .sky p { grid-area: auto; }
+  .horizon, #live .horizon { flex-wrap: wrap; }
+  #live .horizon::before { display: none; }
+  #live .horizon p:nth-child(n) { width: 100%; padding: 0 var(--margin); }
+  #live .horizon p + p { text-align: right; }
+  .staff p { width: calc(61.8vw - 2.25rem); white-space: normal; }
+  .lettering { letter-spacing: normal; }
+  #live-name { display: block; }
+  .scroll, .page:has(.scroll) { height: auto; overflow: visible; }
+}
+
+/* Where there is height enough, long pages pass below the horizon. */
+@media (min-height: 30rem) {
+  .page:has(.scroll) { height: 100vh; grid-template-rows: auto auto minmax(0, 1fr); }
+  #settings.page { grid-template-rows: auto minmax(0, 1fr); }
+  .scroll { overflow-y: auto; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+}
+
+/* Where people have chosen their own few colours, filled shapes need them, too. */
+@media (forced-colors: active) {
+  .toggle input, .toggle input::before, .words::before, .words span, .staff div::before, .staff span, .scale::before, .scale::after, #about::before { forced-color-adjust: none; }
+  .toggle input, .words::before { border-color: ButtonText; }
+  .toggle input::before, .words[aria-checked="true"]::before, .toggle [role="switch"]:checked { background: ButtonText; }
+  .toggle [role="switch"]:checked::before { background: ButtonFace; }
+  .words span { color: ButtonText; }
+  .words[aria-checked="true"] :last-child { color: ButtonFace !important; }
+}

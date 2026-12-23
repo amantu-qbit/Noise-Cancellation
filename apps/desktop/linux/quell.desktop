@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+GenericName=Noise removal
+Comment={{comment}}
+Exec={{exec}}{{exec_arg}}
+Icon={{icon}}
+Categories=AudioVideo;Audio;Utility;
+Keywords=noise;echo;microphone;call;voice;
+StartupNotify=true
+StartupWMClass={{exec}}
+Terminal=false

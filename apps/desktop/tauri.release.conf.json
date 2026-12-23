@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "../../LICENSE": "LICENSE",
+      "../THIRD-PARTY.txt": "THIRD-PARTY.txt"
+    },
+    "macOS": {
+      "files": {
+        "Resources/Quell Microphone.driver": "../macos-driver/target/bundle/Quell Microphone.driver"
+      }
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/doc/quell/copyright": "../../LICENSE"
+        }
+      }
+    }
+  }
+}

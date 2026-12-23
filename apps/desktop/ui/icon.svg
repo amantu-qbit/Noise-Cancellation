@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>Quell</title>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#12333b"/>
+  <!-- The mark of logo.svg, with its waves in the colour of noise. -->
+  <g transform="translate(218 208) scale(19)">
+    <path fill="#e05c96" d="M4.83 20C6.8 19.6 8.2 15.6 9 9.2C9.8 15.4 11 18.7 12.8 18.7C14.4 18.7 14.9 17.2 16.3 17.2C17.9 17.2 18.3 20 21 20V21H4.83z"/>
+    <path fill="#e4ebe8" fill-rule="evenodd" d="M32 20H27.42A14 14 0 1 0 25.49 24H32zM4.83 20H23.17A10 10 0 1 0 4.83 20z"/>
+  </g>
+</svg>

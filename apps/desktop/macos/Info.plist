@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Quell listens to your microphone to take the noise out of it. No sound leaves this Mac.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Quell listens to what this Mac plays, so that it can take its echo out of your microphone. No sound leaves this Mac.</string>
+</dict>
+</plist>

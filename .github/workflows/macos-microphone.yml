@@ -51,12 +51,6 @@ jobs:
         run: >
           rustup toolchain install stable --profile minimal --no-self-update
           --target aarch64-apple-darwin --target x86_64-apple-darwin
-      - name: What Apple calls it now
-        run: |
-          sdk=$(xcrun --sdk macosx --show-sdk-path)
-          echo "$sdk"
-          sed -n '/^struct AudioServerPlugInIOCycleInfo/,/^};/p' "$sdk/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h"
-          grep -rn "HostTicksPerFrame" "$sdk/System/Library/Frameworks/CoreAudio.framework/Headers/" || true
       - name: Try out the microphone
         run: $FOLDER/check.sh
       # Nobody is there to type a password. So on this Mac, which is thrown away afterwards, an

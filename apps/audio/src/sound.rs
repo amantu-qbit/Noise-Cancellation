@@ -1,0 +1,187 @@
+//! What Quell needs from the sound system of a computer.
+
+use crate::pipe::{Outflow, Progress};
+use crate::ring::{ring, Reader, Writer};
+use crate::state::{Code, Devices, Problem};
+use std::sync::{Arc, OnceLock};
+use std::thread::Thread;
+
+#[cfg(not(target_os = "linux"))]
+mod cpal;
+#[cfg(target_os = "linux")]
+mod linux;
+
+/// The sound system of this computer.
+pub fn system() -> Arc<dyn Sound> {
+    #[cfg(target_os = "linux")]
+    return Arc::new(linux::Server::default());
+    #[cfg(not(target_os = "linux"))]
+    return Arc::new(cpal::Host);
+}
+
+/// The devices of a computer. Every call may take a second or, with a driver that hangs, for
+/// ever, so none belongs on a thread that others wait for.
+pub trait Sound: Send + Sync {
+    /// The devices that are there now.
+    fn scan(&self) -> Result<Devices, Problem>;
+
+    /// Begin to record. `begin` is told the format that the device has, and returns what takes in
+    /// the sound.
+    fn record(
+        &self,
+        source: &Source,
+        begin: Begin<Format, Capture>,
+        lost: Lost,
+    ) -> Result<Stream, Problem>;
+
+    /// Begin to play to the output with the id `output`. `begin` is told the rate that the device
+    /// has, and returns what the sound comes from.
+    fn play(
+        &self,
+        output: &str,
+        begin: Begin<u32, Box<dyn Supply>>,
+        lost: Lost,
+    ) -> Result<Stream, Problem>;
+}
+
+/// Makes our end of a stream, once it is known how the device wants it.
+pub type Begin<'a, F, E> = Box<dyn FnOnce(F) -> E + 'a>;
+
+/// Something that can be recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The input with this id.
+    Microphone(String),
+    /// What the output with this id plays.
+    Speakers(String),
+}
+
+/// How a device delivers its sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    /// Frames per second.
+    pub rate: u32,
+    pub channels: usize,
+}
+
+fn denied() -> Problem {
+    Problem::new(
+        Code::Permission,
+        "Quell is not allowed to use the microphone.",
+    )
+}
+
+fn busy() -> Problem {
+    Problem::new(Code::Busy, "Another app is using this device exclusively.")
+}
+
+fn gone() -> Problem {
+    Problem::new(Code::Other, "The device was disconnected.")
+}
+
+/// The sound system is not there.
+pub fn mute() -> Problem {
+    Problem::new(
+        Code::Other,
+        "The sound system of this computer does not answer.",
+    )
+}
+
+/// A device that says yes and does not mean it.
+pub fn odd() -> Problem {
+    Problem::new(Code::Other, "The device could not be used.")
+}
+
+/// A running stream. Dropping it ends it, which may take as long as beginning it.
+pub type Stream = Box<dyn Send>;
+
+/// Is called when a stream ends by itself.
+pub type Lost = Box<dyn FnOnce(Problem) + Send>;
+
+/// Provides sound to an output, in its callback.
+pub trait Supply: Send {
+    /// Fill `frames`, the left and the right side of what the output asks for at `now`. Never
+    /// waits and never allocates.
+    fn fill(&mut self, now: f64, frames: &mut [[f32; 2]]);
+}
+
+/// Seconds of sound that wait for the worker at the most.
+const PATIENCE: f64 = 0.5;
+
+/// Takes in what a device records, in its callback.
+pub struct Capture {
+    ring: Writer,
+    progress: Arc<Progress>,
+    rate: u32,
+    worker: Alarm,
+}
+
+/// Wakes the worker, as soon as there is one.
+pub type Alarm = Arc<OnceLock<Thread>>;
+
+/// The other end of a [`Capture`].
+pub struct Recorded {
+    pub ring: Reader,
+    pub format: Format,
+    pub progress: Arc<Progress>,
+}
+
+/// Prepare for a stream in `format` whose sound is worked on by the thread behind `worker`.
+pub fn capture(format: Format, worker: Alarm) -> (Capture, Recorded) {
+    let (writer, reader) = ring((PATIENCE * format.rate as f64) as usize, format.channels);
+    let progress = Arc::new(Progress::default());
+    let capture = Capture {
+        ring: writer,
+        progress: progress.clone(),
+        rate: format.rate,
+        worker,
+    };
+    (
+        capture,
+        Recorded {
+            ring: reader,
+            format,
+            progress,
+        },
+    )
+}
+
+impl Capture {
+    /// Take in the interleaved samples of a block that has arrived at `now`. Never waits and never
+    /// allocates.
+    pub fn take(&mut self, now: f64, samples: impl ExactSizeIterator<Item = f32>) {
+        let frames = self.ring.write(samples);
+        self.progress.advance(now, frames, self.rate);
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+}
+
+/// The sound of a pipe on both sides of an output.
+pub struct Voice {
+    pipe: Outflow,
+    mono: Vec<f32>,
+}
+
+impl Voice {
+    pub fn new(pipe: Outflow, rate: u32) -> Self {
+        // More than any device asks for at once.
+        Self {
+            pipe,
+            mono: vec![0.0; rate as usize],
+        }
+    }
+}
+
+impl Supply for Voice {
+    fn fill(&mut self, now: f64, frames: &mut [[f32; 2]]) {
+        for frames in frames.chunks_mut(self.mono.len()) {
+            let mono = &mut self.mono[..frames.len()];
+            self.pipe.fill(now, mono);
+            for (frame, sample) in frames.iter_mut().zip(mono) {
+                *frame = [*sample; 2];
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-/target
+target/
 **/*.rs.bk
 .DS_Store
 __pycache__/
@@ -6,3 +6,8 @@ __pycache__/
 .venv/
 /training/data/
 /training/runs/
+
+# Made while the desktop app is built
+/apps/desktop/gen/
+/apps/THIRD-PARTY.txt
+/out/

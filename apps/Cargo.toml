@@ -1,0 +1,30 @@
+# The desktop app. It is a workspace of its own, so that nobody who only wants the engine, the
+# command line or the server has to do with windows and sound cards.
+[workspace]
+resolver = "2"
+members = ["audio", "desktop"]
+# Is built for two kinds of Mac at once, and has a version of its own.
+exclude = ["macos-driver"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[profile.dev]
+debug = 1
+
+# These make sound in real time, also while somebody works on the app.
+[profile.dev.package.quell]
+opt-level = 3
+[profile.dev.package.quell-audio]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

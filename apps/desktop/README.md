@@ -1,0 +1,76 @@
+# What the window and the engine say to each other
+
+The window (`ui`: HTML, CSS and plain JavaScript modules) talks to the Rust side through
+`ui/bridge.js`: `call(name, args)` returns a promise, `on(name, handler)` listens. In a browser
+`ui/dev/simulator.js` takes the place of the engine.
+
+The window decides nothing and remembers nothing but what is on the screen, such as which page is
+open. It draws the state that it is told, and asks for changes. When a change has come about, the
+state says so.
+
+## Events
+
+| Event | What it brings |
+|---|---|
+| `state` | The whole state, whenever any of it changes. The first one is the answer to `greet` |
+| `meter` | About 30 times a second while Quell is on and hears the microphone: when `live.status` is `running`, and also when it is `error` with the code `no_output`. None while the window is hidden |
+| `playback` | `{ id, position }` while a file plays, position from 0 to 1 |
+| `drag` | `enter`, `leave` or `drop`: files are held over the window. Dropped files are added by the Rust side |
+
+States come in the order in which things happen, about 30 times a second at the most.
+
+## The state
+
+| Field | Meaning |
+|---|---|
+| `version`, `platform` | Of the app; `windows`, `macos` or `linux` |
+| `live.on` | What the person wants |
+| `live.status` | What is the case: `off`, `starting`, `running`, `error` |
+| `live.error` | `null` or `{ code, message }`. Codes: `permission`, `no_microphone`, `microphone_lost`, `no_output`, `busy`, `other`. The message is a sentence for the person, and names the device if there is one. The engine keeps trying: when the reason is gone, the error goes as well. There may be an error while `live.on` is false: the trial or a file could not be recorded or played. The next action takes it away |
+| `live.input` | Id of the chosen microphone, or `null` for the one the system uses |
+| `live.output` | `null` for the Quell microphone, or else the id of an output that the clean sound is played to |
+| `live.limit_db` | The most by which noise is lowered, 6 to 60. 60 stands for all of it |
+| `live.echo`, `live.echo_active` | Take out what the loudspeakers play; whether that is really happening |
+| `live.model` | `neural`: every noise. `statistical`: steady noise only, with a fraction of the work |
+| `live.listening` | The person hears the clean sound. Ends with `live.on` |
+| `names.input`, `names.output` | Names of the chosen devices, also while they are not connected. `null` if none was chosen or the name is not known |
+| `devices.inputs[]`, `devices.outputs[]` | `{ id, name, default, kind }`. Kinds: `builtin`, `headset`, `usb`, `bluetooth`, `virtual`, `other`. The Quell microphone is never among them |
+| `microphone.state` | Of the microphone that other apps pick: `ready`, `missing`, `installing`, `needs_restart` |
+| `microphone.name` | What it is called in other apps |
+| `microphone.method` | `builtin` (Linux: made on the fly, always there), `driver` (macOS: installed once, with a password), `cable` (Windows: the person installs a free cable driver by somebody else) |
+| `microphone.outdated` | macOS: a newer one has come with the app. `microphone_install` puts it in place |
+| `microphone.plays_system` | Windows: the computer plays its own sound into the cable by mistake, so the person does not hear it and everybody in a call does. It has to be put right in the sound settings |
+| `trial` | `{ state, seconds, position, side, before[], after[] }`. States: `idle`, `recording`, `ready`, `playing`. Position from 0 to 1. Sides: `before`, `after` |
+| `files[]` | `{ id, name, duration, state, progress, error, removed_db, saved, before[], after[] }`. States: `waiting`, `working`, `done`, `failed`. The duration in seconds is `null` until it is known. What is not `saved` is gone when the app ends |
+| `playing` | `null` or `{ id, side }`: the file that plays |
+| `settings` | `{ autostart, keep_in_tray, start_on, theme, first_run_done }`. Themes: `system`, `light`, `dark` |
+
+`before` and `after` are up to 400 peaks for a picture of the recording, as amplitudes from 0 to 1.
+They grow while it is recorded or cleaned. (On the way they travel separately, as `pictures`, and only
+when they have changed; `bridge.js` puts them in their places.)
+
+A `meter` is `{ input, output, removed, speech, before[48], after[48] }`. The first two are levels in dB
+of full scale, from -90 to 0; `removed` says by how many dB the noise is lowered; `speech` is from 0 to 1.
+The bands go from 80 Hz to 12 kHz. Their loudness is linear in dB: 0 stands for -85 dB, 1 for -20 dB.
+
+## Calls
+
+A call resolves when it is done, or for most things as soon as they are on their way. It rejects with a
+sentence for the person.
+
+| Call | What it does |
+|---|---|
+| `greet()` | The window is there: it is told the state, and from then on whatever is new |
+| `set_live({ on })`, `set_limit({ db })`, `set_echo({ on })`, `set_model({ model })`, `set_listening({ on })` | |
+| `choose_input({ id })`, `choose_output({ id })` | `null` as in the state |
+| `trial_record()` | Records `trial.seconds`, also while Quell is off |
+| `trial_play({ side, position })`, `trial_side({ side })`, `trial_stop()`, `trial_clear()` | The side changes while it plays, without a gap |
+| `microphone_install()`, `microphone_remove()` | macOS: ask for a password, and resolve when it is there or gone. Reject if nobody types it. Linux: at once. Windows: always reject, since that is up to the installer of the cable |
+| `microphone_check()` | Look now whether it is there. When this resolves, the state says so |
+| `files_pick()`, `files_add({ paths })`, `file_remove({ id })` | The first one opens a dialog. Removing also ends the work on a file |
+| `file_play({ id, side, position })`, `file_side({ side })`, `file_stop()` | |
+| `file_save({ id })` | Asks where to. Resolves to whether it was saved |
+| `files_save()` | Asks for a folder, and saves all clean files that are not saved yet. Resolves to their number |
+| `file_reveal({ id })` | Shows a saved file in its folder |
+| `set_setting({ name, value })` | |
+| `open_link({ what })` | `cable`, `source`, `releases`, `help`, `sound_settings`, `privacy_settings` |
