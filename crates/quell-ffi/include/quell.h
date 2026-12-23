@@ -46,7 +46,7 @@ extern "C" {
 
 typedef struct QuellDenoiser QuellDenoiser;
 
-/* The version of the library, such as "0.1.0". The string is static. */
+/* The version of the library, such as "0.2.0". The string is static. */
 const char *quell_version(void);
 
 /* The instruction set the library selected on this machine, such as

@@ -48,7 +48,7 @@ impl Server {
         let mut line = String::new();
         log.read_line(&mut line)
             .expect("cannot read the log of quelld");
-        // "quelld 0.1.0 listening on 127.0.0.1:38981 (2 threads, ...)"
+        // "quelld 0.2.0 listening on 127.0.0.1:38981 (2 threads, ...)"
         let address = line
             .split("listening on ")
             .nth(1)

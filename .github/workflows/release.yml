@@ -1,0 +1,276 @@
+name: Release
+
+# A tag such as v0.2.0 builds everything, tries every installer on the systems
+# it is for, and publishes the lot. Started by hand, or by a change of this
+# pipeline itself, it does the same except for publishing.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths: [".github/workflows/release.yml", "packaging/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  TAURI: "@tauri-apps/cli@2.13.1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Version and licences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag, the crates and the change log agree
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: packaging/version.sh "$TAG"
+      - name: Collect the licences of all that goes into the app
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          packaging/third-party.py apps/Cargo.toml THIRD-PARTY.txt apps/desktop/ui/fonts/OFL.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: licences
+          path: THIRD-PARTY.txt
+
+  windows:
+    name: App for Windows ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: windows-latest }
+          - { arch: arm64, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: licences
+          path: apps
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Build
+        working-directory: apps/desktop
+        run: npx --yes "$TAURI" build --ci --config tauri.release.conf.json --bundles nsis -- --locked
+      - name: Give it a name that does not change
+        run: |
+          mkdir out
+          mv apps/target/release/bundle/nsis/*-setup.exe "out/Quell-windows-${{ matrix.arch }}-setup.exe"
+      - name: Install, start, remove
+        shell: pwsh
+        run: packaging/try-windows.ps1 (Get-Item out/*.exe).FullName
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  linux:
+    name: App for Linux ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest system decides on which others the app runs.
+          - { arch: x86_64, os: ubuntu-22.04 }
+          - { arch: aarch64, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: licences
+          path: apps
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
+      - name: Build
+        working-directory: apps/desktop
+        run: npx --yes "$TAURI" build --ci --config tauri.release.conf.json --bundles deb,rpm,appimage -- --locked
+      - name: Give them names that do not change
+        run: |
+          mkdir out
+          for kind in deb rpm AppImage; do
+            mv apps/target/release/bundle/"${kind,,}"/*."$kind" "out/Quell-linux-${{ matrix.arch }}.$kind"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  try-linux:
+    name: Try on ${{ matrix.image }} (${{ matrix.arch }})
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:26.04", "debian:13", "fedora:latest"]
+        arch: [x86_64, aarch64]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: out
+      - run: docker run --rm -v "$PWD:/quell:ro" "${{ matrix.image }}" /quell/packaging/try-linux.sh /quell/out
+
+  macos:
+    name: App for macOS
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: licences
+          path: apps
+      - run: |
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build the microphone
+        run: apps/macos-driver/bundle.sh apps/macos-driver/target/bundle apps/desktop/icons/icon.icns
+      - name: Build
+        working-directory: apps/desktop
+        env:
+          # Otherwise the window of the disk image is left without its layout.
+          TAURI_BUNDLER_DMG_IGNORE_CI: true
+        run: |
+          npx --yes "$TAURI" build --ci --config tauri.release.conf.json \
+            --target universal-apple-darwin --bundles app,dmg -- --locked
+      - name: Give it a name that does not change
+        run: |
+          mkdir out
+          mv apps/target/universal-apple-darwin/release/bundle/dmg/*.dmg out/Quell-macos.dmg
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: out/*
+          if-no-files-found: error
+
+  try-macos:
+    name: Try on ${{ matrix.os }}
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-macos
+          path: out
+      - run: packaging/try-macos.sh out/Quell-macos.dmg
+
+  programs:
+    name: Programs for ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04, targets: x86_64-unknown-linux-musl }
+          - { name: linux-aarch64, os: ubuntu-22.04-arm, targets: aarch64-unknown-linux-musl }
+          - { name: macos, os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { name: windows-x64, os: windows-latest, targets: x86_64-pc-windows-msvc }
+          - { name: windows-arm64, os: windows-11-arm, targets: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: packaging/programs.sh "quell-${{ matrix.name }}" ${{ matrix.targets }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-programs-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  container:
+    name: Container image
+    needs: [prepare, programs]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/quelld
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-programs-linux-*
+          path: out
+          merge-multiple: true
+      - name: Unpack the programs
+        run: |
+          for pair in x86_64:amd64 aarch64:arm64; do
+            mkdir -p "image/${pair#*:}"
+            tar -xzf "out/quell-linux-${pair%:*}.tar.gz" -C "image/${pair#*:}" --strip-components 1
+          done
+      - name: Build it and see whether it is well
+        run: |
+          docker build -f packaging/Dockerfile --build-arg TARGETARCH=amd64 -t quelld image
+          docker run -d --name quelld -p 8080:8080 quelld
+          sleep 2
+          docker exec quelld /quelld --check
+          curl --fail --silent --show-error http://127.0.0.1:8080/v1/info
+          docker stop quelld
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          docker buildx build -f packaging/Dockerfile --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:${VERSION#v}" -t "$IMAGE:latest" --push image
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: [windows, try-linux, try-macos, programs, container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: out
+          merge-multiple: true
+      - name: Checksums
+        working-directory: out
+        run: sha256sum * | tee SHA256SUMS.txt
+      - name: Say where the files come from
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: out/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          packaging/notes.sh "$TAG" > notes.md
+          gh release create "$TAG" --verify-tag --title "Quell ${TAG#v}" --notes-file notes.md out/*
