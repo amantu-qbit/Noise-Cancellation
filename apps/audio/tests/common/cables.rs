@@ -9,27 +9,36 @@ use quell_audio::{MicrophoneState, Side, TrialState};
 use std::sync::{Arc, Mutex};
 
 /// Plays a sound to an output, again and again, until it is dropped.
-struct Player {
+pub struct Player {
     _stream: Stream,
+    /// When the first sample was handed over, as the earliest block of all tells.
+    begun: Arc<Mutex<Instant>>,
 }
 
 impl Player {
-    fn start(output: &str, sound: Vec<f32>) -> Self {
+    pub fn start(output: &str, sound: Vec<f32>) -> Self {
         let device = find(output, Device::supports_output);
         let config = device.default_output_config().unwrap();
         let (step, channels) = shape(&config);
-        let mut place = 0.0;
+        let begun = Arc::new(Mutex::new(Instant::now() + LONG));
+        let shared = begun.clone();
+        let mut given = 0.0;
         let fill = move |samples: &mut [f32], _: &_| {
+            let first = Instant::now() - Duration::from_secs_f64(given / RATE as f64);
+            let mut begun = shared.lock().unwrap();
+            *begun = first.min(*begun);
             for frame in samples.chunks_exact_mut(channels) {
+                let place = given % sound.len() as f64;
                 let next = (place as usize + 1) % sound.len();
                 frame.fill(between(sound[place as usize], sound[next], place));
-                place = (place + step) % sound.len() as f64;
+                given += step;
             }
         };
         let config = config.config();
         let stream = device.build_output_stream(config, fill, complain, None);
         Self {
             _stream: run(stream),
+            begun,
         }
     }
 }
@@ -90,7 +99,7 @@ fn between(one: f32, next: f32, place: f64) -> f32 {
 fn find(name: &str, fits: impl Fn(&Device) -> bool) -> Device {
     let is_it = |device: &Device| {
         let description = device.description();
-        fits(device) && description.is_ok_and(|description| description.name() == name)
+        fits(device) && description.is_ok_and(|description| description.name().contains(name))
     };
     let mut devices = cpal::default_host().devices().unwrap();
     devices.find(is_it).expect(name)
@@ -106,12 +115,34 @@ fn complain(error: cpal::Error) {
     println!("a device says: {error}");
 }
 
+/// How long a cable takes by itself, from the program that plays to the one that records.
+fn measure(cable: &str) {
+    let clock = Instant::now();
+    let sound = voice_in_noise();
+    let player = Player::start(cable, sound.clone());
+    let listener = Listener::start(cable, clock);
+    until("six seconds are heard", || {
+        listener.heard().samples.len() > 6 * RATE
+    });
+    let begun = player.begun.lock().unwrap().duration_since(clock);
+    let played = Heard {
+        samples: sound,
+        begun: begun.as_secs_f64(),
+    };
+    let time = 1e3 * delay(&played, &listener.heard());
+    println!("{cable} alone takes {time:.0} ms");
+}
+
 /// Try everything with the microphone whose name contains that in `QUELL_ROOM`.
 pub fn tour() {
     let Ok(room) = std::env::var("QUELL_ROOM") else {
         println!("skipped: QUELL_ROOM does not say which cable stands in for a microphone");
         return;
     };
+    measure(&room);
+    if cfg!(windows) {
+        measure("VB-Audio Virtual Cable");
+    }
     let app = App::new();
     let state = app.wait("the devices are known", |state| {
         !state.devices.inputs.is_empty()
