@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["driver", "feed", "check"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# The driver runs inside Core Audio's own process: small, and no unwinding into foreign code.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The tests of the driver play an hour of sound.
+[profile.test]
+opt-level = 2

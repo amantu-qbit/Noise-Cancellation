@@ -1,0 +1,73 @@
+# Tries out the microphone for Macs on real ones, whenever something about it has changed.
+name: macOS microphone
+
+on:
+  push:
+    paths: [apps/macos-driver/**, .github/workflows/macos-microphone.yml]
+  pull_request:
+    paths: [apps/macos-driver/**, .github/workflows/macos-microphone.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FOLDER: apps/macos-driver
+
+jobs:
+  # Without a Mac, tests can turn the clock themselves, so an hour of sound takes them a second.
+  logic:
+    name: Logic
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.FOLDER }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: >
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          --target aarch64-apple-darwin --no-self-update
+      - run: cargo fmt --all --check
+      - name: Lints, for this system and for Macs
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            cargo clippy --workspace --all-targets --locked --target "$target" -- -D warnings
+          done
+      - run: cargo test --workspace --locked
+
+  mac:
+    name: Try on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every macOS that GitHub has. The first is macOS 27, which has its name from Xcode.
+        os: [xcode-27, macos-latest, macos-26-intel, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust for both kinds of Macs
+        run: >
+          rustup toolchain install stable --profile minimal --no-self-update
+          --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Try out the microphone
+        run: $FOLDER/check.sh
+      # Nobody is there to type a password. So on this Mac, which is thrown away afterwards, an
+      # administrator's rights are given to everybody who asks for them. Where macOS shows its
+      # dialog all the same, there is nothing to try out.
+      - name: Install it as the app does, without sudo
+        run: |
+          sudo security authorizationdb write system.privilege.admin allow
+          who='do shell script "id -u" with administrator privileges'
+          if [ "$(perl -e 'alarm 30; exec @ARGV' osascript -e "$who")" != 0 ]; then
+            echo "::notice::macOS wants a person to type the password, so this was not tried out"
+            exit 0
+          fi
+          cd "$FOLDER"
+          # The driver goes through a folder whose name would do harm if it were not quoted.
+          export TMPDIR="$PWD/target/It's a \"folder\" & \$(more)"
+          mkdir -p "$TMPDIR"
+          target/release/quell-check install "target/bundle/Quell Microphone.driver"
+          target/release/quell-check sound
+          target/release/quell-check remove
