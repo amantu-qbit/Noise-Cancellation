@@ -240,7 +240,7 @@ def demand(archives):
         yield path.name, f"place/{path.stem.split('_')[0]}", False, path.read_bytes()
 
 
-def simulated_room(random, seconds=1.0):
+def simulated_room(random, rate, seconds=1.0):
     """The response between two points of a random box, by mirror sources."""
     size = random.uniform([2.2, 2.0, 2.2], [9.0, 7.0, 3.6])
     source, ear = (random.uniform(0.3, size - 0.3) for _ in range(2))
@@ -255,7 +255,7 @@ def simulated_room(random, seconds=1.0):
     counts = np.ceil(reach / (2 * size)).astype(int)
     grids = np.meshgrid(*(np.arange(-n, n + 1) for n in counts), indexing="ij")
     order = np.stack([grid.ravel() for grid in grids], axis=1)
-    response = np.zeros(int(seconds * RATE) + 2)
+    response = np.zeros(int(seconds * rate) + 2)
     for flip in np.ndindex(2, 2, 2):
         flip = np.array(flip)
         image = (1 - 2 * flip) * source + 2 * order * size
@@ -265,31 +265,32 @@ def simulated_room(random, seconds=1.0):
         # A random sign now and then avoids the ringing of a perfect box.
         gain = reflection ** hits[near] / np.maximum(distance[near], 0.1)
         gain *= np.where(random.random(near.sum()) < 0.3, -1, 1) ** (hits[near] > 1)
-        at = distance[near] / 343.0 * RATE
+        at = distance[near] / 343.0 * rate
         whole = at.astype(int)
         part = at - whole
         keep = whole < len(response) - 1
         np.add.at(response, whole[keep], (gain * (1 - part))[keep])
         np.add.at(response, whole[keep] + 1, (gain * part)[keep])
-    high_pass = scipy.signal.butter(2, 60, "highpass", fs=RATE, output="sos")
+    high_pass = scipy.signal.butter(2, 60, "highpass", fs=rate, output="sos")
     return scipy.signal.sosfilt(high_pass, response)
 
 
-def trimmed(response, length):
-    """Start two milliseconds before the direct sound, with unit energy."""
-    start = max(0, int(np.argmax(np.abs(response) > 0.3 * np.abs(response).max())) - RATE // 500)
-    response = response[start:start + length].astype(np.float32)
-    response = np.pad(response, (0, length - len(response)))
-    fade = RATE // 20
+def trimmed(response, rate):
+    """One second that starts two milliseconds before the direct sound, with
+    unit energy."""
+    start = max(0, int(np.argmax(np.abs(response) > 0.3 * np.abs(response).max())) - rate // 500)
+    response = response[start:start + rate].astype(np.float32)
+    response = np.pad(response, (0, rate - len(response)))
+    fade = rate // 20
     response[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
     return response / np.sqrt((response**2).sum())
 
 
-def _simulated(seed):
-    return trimmed(simulated_room(np.random.default_rng([seed, 51])), RATE)
+def _simulated(seed, rate):
+    return trimmed(simulated_room(np.random.default_rng([seed, 51]), rate), rate)
 
 
-def rooms(archives, store, pool, simulated=1500):
+def rooms(archives, store, pool, rate, simulated=1500):
     """Room responses: 25 measured rooms (six capsules each) and simulated ones."""
     index = store / "rooms.npy"
     if index.exists():
@@ -302,12 +303,12 @@ def rooms(archives, store, pool, simulated=1500):
         for name in sorted(archive.namelist()):
             if name.startswith("measurements/") and name.endswith(".sofa"):
                 with h5py.File(io.BytesIO(archive.read(name))) as file:
-                    rate = int(file["Data.SamplingRate"][0])
+                    theirs = int(file["Data.SamplingRate"][0])
                     for response in file["Data.IR"][...].reshape(-1, file["Data.IR"].shape[-1]):
-                        response = scipy.signal.resample_poly(response, 1, rate // RATE)
-                        responses.append(trimmed(response, RATE))
+                        response = scipy.signal.resample_poly(response, 1, theirs // rate)
+                        responses.append(trimmed(response, rate))
     measured = len(responses)
-    responses += pool.map(_simulated, range(simulated), chunksize=16)
+    responses += pool.starmap(_simulated, [(seed, rate) for seed in range(simulated)], chunksize=16)
     np.save(index, np.stack(responses))
     print(f"rooms: {measured} measured, {simulated} simulated", flush=True)
 
@@ -341,7 +342,7 @@ def main():
     with multiprocessing.Pool() as pool:
         for name in options.names or [*SETS, "rooms"]:
             if name == "rooms":
-                rooms(archives, store, pool)
+                rooms(archives, store, pool, options.rate)
             else:
                 members = itertools.islice(SETS[name](archives), 0, None, options.every)
                 write_store(store, name, members, pool, options.rate)

@@ -7,6 +7,9 @@
 | `wide_noisy.wav`    | 0.8 s at 48 kHz: part of the sentence with typing                 |
 | `*_expected.wav`    | what PyTorch computes for the noisy file with the shipped weights |
 | `*_expected.voice`  | the voice activity per 10 ms frame, 32-bit floats                 |
+| `*echo_expected.*`  | the same for the sentence with typing and an echo                 |
+
+The test makes the echo itself: a loudspeaker says the sentence backwards.
 
 `training/export.py` writes the expected files together with the weights.
 

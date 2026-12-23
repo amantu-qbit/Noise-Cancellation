@@ -3,13 +3,16 @@
     python download.py ARCHIVES [name ...]
 
 Files that are there already are kept, and one that was cut off goes on where
-it stopped. README.md lists where the recordings come from and their terms.
+it stopped. The name "echo_test" stands for what only the test of the echo
+canceller needs. README.md lists where the recordings come from and their
+terms.
 """
 
 import io
 import os
 import pathlib
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -35,6 +38,16 @@ FILES = {
     "guitarset_mic.zip": ZENODO.format(3371780, "audio_mono-mic.zip"),
     "ok5_measurements.zip": ZENODO.format(18622201, "measurements.zip"),
 }
+# For the test of the echo canceller: which noise is in which recording, and the
+# network that judges what is left of an echo.
+FOR_ECHO_TEST = {
+    "logfiles.zip": SPEECH.format("11185dc8-9cf1-405b-b858-35bd6a04aedd"),
+    "aecmos.onnx": "https://raw.githubusercontent.com/microsoft/AEC-Challenge/main/AECMOS/AECMOS_local/Run_1663915512_Stage_0.onnx",
+}
+# Rooms that training never hears: these of Ilmenau, and those of the ACE corpus.
+ROOMS = ["offices/H3520_0_1_0", "offices/H3520_0_1_1", "offices/H3525_0_1_0", "offices/H3525_0_1_1",
+         "lecture halls/H1527_0_2_0", "lecture halls/H1527_30_2_0", "lecture halls/K-HS1_0_2_0",
+         "lecture halls/K-HS1_30_2_0", "lecture halls/K-HS2_0_2_0", "lecture halls/K-HS2_30_2_0"]
 # The places of DEMAND but for the five that the test set was made with.
 PLACES = ["DKITCHEN", "DWASHING", "NFIELD", "NPARK", "NRIVER", "OHALLWAY", "OMEETING", "PCAFETER",
           "PRESTO", "PSTATION", "STRAFFIC", "TCAR", "TMETRO"]
@@ -100,8 +113,16 @@ class Remote(io.RawIOBase):
         count = min(len(buffer), self.size - self.position)
         if count <= 0:
             return 0
-        with fetch(self.url, self.position, self.position + count) as reply:
-            data = reply.read()
+        for attempt in range(10):
+            try:
+                with fetch(self.url, self.position, self.position + count) as reply:
+                    data = reply.read()
+                break
+            except OSError as error:
+                print(f"{self.url}: {error}, trying again", flush=True)
+                time.sleep(3 * (attempt + 1))
+        else:
+            sys.exit(f"{self.url}: gave up")
         buffer[:len(data)] = data
         self.position += len(data)
         return len(data)
@@ -121,6 +142,25 @@ def demand(place, folder):
             os.replace(part, path)
 
 
+def rooms(folder):
+    """What becomes of a sound in rooms that training never hears."""
+    if (folder / "there").exists():
+        return
+    folder.mkdir(exist_ok=True)
+    url = ZENODO.format(6541444, "srir_dataset_tu_ilmenau_v1.0.zip")
+    with zipfile.ZipFile(io.BufferedReader(Remote(url), 1 << 22)) as archive:
+        for name in ROOMS:
+            (folder / f"{name.split('/')[1]}.mat").write_bytes(archive.read(f"measurements/{name}.mat"))
+    # The archive of a gigabyte is mostly noise, and has to be read from front to back.
+    url = ZENODO.format(6257551, "ACE_Corpus_RIRN_Chromebook.tbz2")
+    with tarfile.open(fileobj=io.BufferedReader(Remote(url), 1 << 24), mode="r|bz2") as archive:
+        for member in archive:
+            if member.name.endswith("_RIR.wav"):
+                room, place = pathlib.PurePath(member.name).parts[-3:-1]
+                (folder / f"{room}_{place}.wav").write_bytes(archive.extractfile(member).read())
+    (folder / "there").touch()
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -129,6 +169,11 @@ def main():
     for name in sys.argv[2:] or [*FILES, *PLACES]:
         if name in PLACES:
             demand(name, folder / "demand")
+        elif name == "echo_test":
+            for file, url in FOR_ECHO_TEST.items():
+                if not (folder / file).exists():
+                    download(url, folder / file)
+            rooms(folder / "rooms")
         elif not (folder / name).exists():
             download(FILES[name], folder / name)
         print(f"{name}: there", flush=True)

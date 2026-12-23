@@ -6,6 +6,11 @@ Each block first lets the bands talk to each other, then gives every band a
 memory (a gated recurrence whose matrix eight neighbouring bands share). At the
 end every frequency gets a short complex filter over the last few frames.
 
+Where a loudspeaker plays into the microphone, the echo canceller of the engine
+has already taken out what it could. The network then gets two hints: how loud
+the echo was that has been taken out, and how loud the signal is that it stems
+from, for every frequency.
+
 What follows is the definition of the network. For training on a CPU
 `Suppressor.forward` hands over to kernels.c, which computes the same.
 
@@ -53,21 +58,31 @@ def synthesise(spectrum, hop=HOP):
     return out.flatten(-2)
 
 
+def compress(power):
+    """|X| ** 0.25 from |X| ** 2, which at the scale of `analyse`."""
+    return (power / HOP + SILENCE).sqrt().sqrt().sqrt()
+
+
 def loudness(spectrum, carry):
     """|X| ** 0.25 for every frequency, and the running mean of that. The mean
     starts as the plain one of what there was so far. `carry` holds the mean
     and the number of frames that it is of, and is brought up to date."""
-    real, imag = spectrum.real, spectrum.imag
-    power = (real * real + imag * imag) / HOP + SILENCE
-    root = power.sqrt().sqrt().sqrt()
+    root = compress(spectrum.real.square() + spectrum.imag.square())
+    return root, usual(root.mean(-1), carry).unsqueeze(-1)
+
+
+def usual(now, carry):
+    """The running mean of the level `now` of every frame."""
+    if now.device.type == "cpu" and not now.requires_grad:
+        return kernels.usual(now, carry, LEVEL_RATE, QUIET)
     (mean, frames), means = carry.clone().unbind(-1), []
-    for now in root.mean(-1).unbind(1):
+    for now in now.unbind(1):
         counts = (frames == 0) | (now > QUIET)
         frames = frames + counts
         mean = mean + counts * (now - mean) * (1 / frames).clamp(min=LEVEL_RATE)
         means.append(mean)
     carry[:] = torch.stack([mean, frames], -1).detach()
-    return root, torch.stack(means, 1).unsqueeze(-1)
+    return torch.stack(means, 1)
 
 
 def features(spectrum, carry):
@@ -76,6 +91,17 @@ def features(spectrum, carry):
     root, level = loudness(spectrum, carry)
     turn = math.sqrt(1 / HOP) / (root**3 * level)
     return torch.cat([root / level, spectrum.real * turn, spectrum.imag * turn], dim=-1)
+
+
+def hinted(spectrum, hints, carry, carry_played):
+    """The two hints, [examples, frames, 2, bins] of power, in the terms of
+    `features`: nothing is zero, the echo is measured against the usual level
+    of the microphone and the signal it stems from against its own."""
+    root = compress(hints)
+    level = loudness(spectrum, carry.clone())[1]
+    played = usual(root[:, :, 1].mean(-1), carry_played).clamp(min=QUIET)
+    root = root - SILENCE**0.125
+    return torch.cat([root[:, :, 0] / level, root[:, :, 1] / played.unsqueeze(-1)], -1)
 
 
 def unit(x):
@@ -169,17 +195,20 @@ class Suppressor(nn.Module):
         reach = max(WIDTHS) + 2
         # Band b sees its own frequencies and one more on each side.
         gather = torch.full((BANDS, 3 * reach), 3 * BINS)
+        gather_hints = torch.full((BANDS, 2 * reach), 2 * BINS)
         scatter = torch.zeros(BINS, dtype=torch.long)
         first = 1
         for b, width in enumerate(WIDTHS):
             low, high = max(first - 1, 0), min(first + width + 1, BINS)
             for part in range(3):
                 gather[b, part * reach:part * reach + high - low] = torch.arange(low, high) + part * BINS
+            gather_hints[b] = torch.where(gather[b, :2 * reach] < 2 * BINS, gather[b, :2 * reach], 2 * BINS)
             for i in range(width):
                 scatter[first + i] = b * max(WIDTHS) + i
             first += width
         assert first == BINS
         self.register_buffer("gather", gather, persistent=False)
+        self.register_buffer("gather_hints", gather_hints, persistent=False)
         self.register_buffer("scatter", scatter[1:], persistent=False)
         self.encode = Bands(3 * reach, dim)
         self.blocks = nn.ModuleList()
@@ -191,6 +220,8 @@ class Suppressor(nn.Module):
             self.decode.bias.view(BANDS, max(WIDTHS), taps, 2)[:, :, ahead - self.age, 0] = 0.7
         self.voice = nn.Parameter(torch.zeros(BANDS, dim))
         self.voice_bias = nn.Parameter(torch.zeros(()))
+        # What the hints add to the encoded bands. At first: nothing.
+        self.hear = nn.Parameter(torch.zeros(BANDS, 2 * reach, dim))
         self.sizes = dict(
             bands=BANDS, reach=reach, widest=max(WIDTHS), dim=dim, blocks=blocks, hidden=hidden,
             groups=groups, zones=zones, taps=taps, age=self.age, ahead=ahead, silence=SILENCE, level_rate=LEVEL_RATE,
@@ -198,47 +229,63 @@ class Suppressor(nn.Module):
 
     def nothing(self, examples):
         """What the audio before has left behind when there was none: the usual
-        level, the number of frames it is of, and the memory of every block."""
-        return torch.zeros(examples, 2 + self.options["blocks"] * BANDS * self.dim, device=self.voice.device)
+        level, the number of frames it is of, the memory of every block, and the
+        level of what the loudspeaker plays and its number of frames."""
+        return torch.zeros(examples, 4 + self.options["blocks"] * BANDS * self.dim, device=self.voice.device)
 
-    def understand(self, spectrum, carry=None):
+    def heard(self, spectrum, hints, carry):
+        """What the hints about the echo add to the encoded bands:
+        [examples, frames, bands, dim]."""
+        n, t = hints.shape[:2]
+        f = nn.functional.pad(hinted(spectrum, hints, carry[:, :2], carry[:, -2:]), (0, 1))
+        f = f.index_select(-1, self.gather_hints.flatten()).view(n * t, BANDS, -1).transpose(0, 1)
+        return torch.bmm(f, self.hear).transpose(0, 1).reshape(n, t, BANDS, self.dim)
+
+    def understand(self, spectrum, carry=None, hints=None):
         """What the network knows about every band after the last block:
         [examples, bands, frames, dim]."""
         n, t, _ = spectrum.shape
         carry = self.nothing(n) if carry is None else carry
+        heard = 0 if hints is None else self.heard(spectrum, hints, carry).transpose(1, 2)
         f = nn.functional.pad(features(spectrum, carry[:, :2]), (0, 1))
         f = f.index_select(-1, self.gather.flatten()).view(n * t, BANDS, -1).transpose(0, 1)
-        x = self.encode(f.contiguous()).view(BANDS, n, t, self.dim).transpose(0, 1).contiguous()
-        memories = carry[:, 2:].view(n, -1, BANDS, self.dim).unbind(1)
+        x = self.encode(f.contiguous()).view(BANDS, n, t, self.dim).transpose(0, 1).contiguous() + heard
+        memories = carry[:, 2:-2].view(n, -1, BANDS, self.dim).unbind(1)
         for mix, remember, memory in zip(self.blocks[::2], self.blocks[1::2], memories):
             x, last = remember(mix(x), memory.clone())
             memory[:] = last.detach()
         return unit(x)
 
-    def coefficients(self, spectrum, carry=None):
+    def coefficients(self, spectrum, carry=None, hints=None):
         """Filter taps [examples, frames, bins 1.., taps] (complex) and the
         voice activity [examples, frames] as a logit."""
         n, t, _ = spectrum.shape
-        x = self.understand(spectrum, carry)
+        x = self.understand(spectrum, carry, hints)
         voice = torch.einsum("nbtd,bd->nt", x, self.voice) / BANDS + self.voice_bias
         y = self.decode(x.transpose(0, 1).reshape(BANDS, n * t, self.dim))
         y = y.view(BANDS, n * t, -1, 2 * self.taps).transpose(1, 2).flatten(0, 1)
         y = y.index_select(0, self.scatter).permute(1, 0, 2).reshape(n, t, BINS - 1, self.taps, 2)
         return torch.view_as_complex(y.contiguous()), voice
 
-    def forward(self, spectrum, carry=None):
+    def forward(self, spectrum, carry=None, hints=None):
         """Returns the speech and the voice activity (a logit), `ahead` frames
         shorter than the input: frame i needs frame i + ahead of the input.
         `carry` is what the audio before has left behind, see `nothing`, and
-        is brought up to date."""
+        is brought up to date. `hints` are the powers of the echo that has been
+        taken out and of what it stems from: [examples, frames, 2, bins]."""
         whole = all(size % 16 == 0 for size in (BANDS, self.sizes["hidden"], self.dim // self.sizes["groups"]))
         if whole and spectrum.device.type == "cpu":
             carry = self.nothing(len(spectrum)) if carry is None else carry
-            return kernels.network(self.sizes, WIDTHS, spectrum, carry, self.parameters())
-        return self.plain(spectrum, carry)
+            heard = None if hints is None else self.heard(spectrum, hints, carry)
+            others = [p for p in self.parameters() if p is not self.hear]
+            own = carry[:, :-2].contiguous()
+            result = kernels.network(self.sizes, WIDTHS, spectrum, heard, own, others)
+            carry[:, :-2] = own
+            return result
+        return self.plain(spectrum, carry, hints)
 
-    def plain(self, spectrum, carry=None):
-        taps, voice = self.coefficients(spectrum, carry)
+    def plain(self, spectrum, carry=None, hints=None):
+        taps, voice = self.coefficients(spectrum, carry, hints)
         out = 0
         for tap in range(self.taps):
             age = tap + self.age
@@ -247,9 +294,9 @@ class Suppressor(nn.Module):
         return nn.functional.pad(out, (1, 0))[:, self.ahead:], voice[:, self.ahead:]
 
     def cost(self):
-        """Multiplications per frame that the engine will need."""
+        """Multiplications per frame that the engine will need with an echo."""
         d = self.dim
-        inputs = sum(3 * (min(width + 2, BINS)) for width in WIDTHS)
+        inputs = sum(5 * (min(width + 2, BINS)) for width in WIDTHS)
         total = inputs * d + sum(WIDTHS) * 2 * self.taps * d + BANDS * d
         for block in self.blocks:
             if isinstance(block, Mix):

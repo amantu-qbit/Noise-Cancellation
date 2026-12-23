@@ -1,5 +1,6 @@
 //! The frame-level noise suppressor.
 
+use crate::echo::{EchoCanceller, Hints, Residual, Task, Through};
 use crate::fastmath::db_to_amplitude;
 use crate::neural::{self, NeuralSuppressor};
 use crate::pcm;
@@ -22,6 +23,10 @@ const HIGH_PASS: [f32; 2] = [0.0, 0.5];
 /// memory on multiples of this many floats, so that each starts on a cache
 /// line.
 const ALIGN: usize = 16;
+
+/// Where more than this is always let through of the input, 40 dB below it,
+/// an echo could be heard in that part.
+const AUDIBLE: f32 = 0.01;
 
 const fn aligned(len: usize) -> usize {
     len.next_multiple_of(ALIGN)
@@ -127,6 +132,15 @@ pub struct Config {
     pub attenuation_limit_db: Option<f32>,
     /// Cut rumble below roughly 50 Hz, and most of a constant offset.
     pub high_pass: bool,
+    /// Take the echo of a loudspeaker out of the microphone. What it plays
+    /// has to be passed to [`Denoiser::play`]. This costs 200 KiB per stream,
+    /// and time only while something is played.
+    ///
+    /// The neural model has a network of its own for this, which has learned
+    /// what is left of an echo. Where there is none it keeps slightly less of
+    /// a voice than the other one, so turn this on only where a loudspeaker
+    /// can be heard.
+    pub echo_cancellation: bool,
 }
 
 impl Config {
@@ -137,6 +151,7 @@ impl Config {
             model: Model::default(),
             attenuation_limit_db: None,
             high_pass: true,
+            echo_cancellation: false,
         }
     }
 
@@ -158,6 +173,12 @@ impl Config {
         self
     }
 
+    /// Enable or disable echo cancellation.
+    pub fn echo_cancellation(mut self, on: bool) -> Self {
+        self.echo_cancellation = on;
+        self
+    }
+
     /// The part of the input that is always let through.
     fn floor_gain(&self) -> Result<f32, Error> {
         let default = self.model.default_attenuation_limit_db();
@@ -169,13 +190,29 @@ impl Config {
         }
         Ok(db_to_amplitude(-limit))
     }
+
+    /// Whether what is left of an echo has to be estimated when `floor` of
+    /// the input is always let through.
+    fn estimate_echo(&self, floor: f32) -> bool {
+        self.model == Model::Statistical || floor > AUDIBLE
+    }
 }
 
 /// What the suppressor learned about one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct FrameInfo {
     /// Probability, from 0 to 1, that the frame contains speech.
     pub speech_probability: f32,
+    /// How many frames the echo turned out to come before the loudspeaker
+    /// signal that it stems from, at most 4. Nothing can be done about an
+    /// echo that comes first. Hold the microphone back by this many frames
+    /// from the next one on, and it comes after it.
+    ///
+    /// Said once, in the frame that makes it clear, and 0 otherwise. Only
+    /// somebody who records what the loudspeaker plays needs this: whoever
+    /// plays it knows it early enough. See [`Denoiser::play`].
+    pub echo_ahead: usize,
 }
 
 /// Which compiled variant of the per-frame code runs on this CPU.
@@ -236,6 +273,34 @@ enum Suppressor {
     Statistical(StatSuppressor),
 }
 
+/// What takes the echo of a loudspeaker out.
+#[derive(Debug)]
+struct Echo {
+    canceller: EchoCanceller,
+    hints: Hints,
+    residual: Residual,
+    /// How much the neural model may let through of the frame that comes out
+    /// next.
+    through: Through,
+}
+
+impl Echo {
+    fn new(plan: std::sync::Arc<Plan>) -> Self {
+        Self {
+            canceller: EchoCanceller::new(plan, kernels().1),
+            hints: Hints::NONE,
+            residual: Residual::new(),
+            through: Through::ALL,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.canceller.reset();
+        self.residual = Residual::new();
+        self.through = Through::ALL;
+    }
+}
+
 /// Real-time noise suppressor for one mono stream.
 ///
 /// Audio is processed in frames of exactly 10 ms ([`Denoiser::frame_size`]
@@ -257,11 +322,17 @@ enum Suppressor {
 pub struct Denoiser {
     config: Config,
     stft: Stft,
+    /// Works on the microphone before anything else does.
+    echo: Option<Box<Echo>>,
     suppressor: Suppressor,
     /// Scratch memory of a stream whose frames are too large for the stack;
     /// empty otherwise.
     scratch: Box<[f32]>,
     kernel: Kernel,
+    /// Whether what is left of an echo has to be estimated: the statistical
+    /// model cannot do without, and what the neural one lets through of its
+    /// input is free of echo only then.
+    estimate_echo: bool,
     /// Set while [`prime`](Self::prime) has the analysis state in use.
     priming: bool,
 }
@@ -274,10 +345,14 @@ impl Denoiser {
         let bins = plan.bins();
         let need = scratch_len(plan.hop(), plan.transform_size());
         Ok(Self {
+            echo: config
+                .echo_cancellation
+                .then(|| Box::new(Echo::new(plan.clone()))),
             stft: Stft::new(plan),
             suppressor: match config.model {
                 Model::Neural => {
-                    Suppressor::Neural(NeuralSuppressor::new(bins, floor, kernels().1))
+                    let echo = config.echo_cancellation;
+                    Suppressor::Neural(NeuralSuppressor::new(bins, floor, kernels().1, echo))
                 }
                 Model::Statistical => Suppressor::Statistical(StatSuppressor::new(bins, floor)),
             },
@@ -287,6 +362,7 @@ impl Denoiser {
                 Box::default()
             },
             kernel: kernels().0,
+            estimate_echo: config.estimate_echo(floor),
             priming: false,
             config,
         })
@@ -323,13 +399,47 @@ impl Denoiser {
             Suppressor::Neural(net) => net.set_floor_gain(floor),
             Suppressor::Statistical(stat) => stat.set_floor_gain(floor),
         }
+        self.estimate_echo = config.estimate_echo(floor);
         self.config = config;
         Ok(())
+    }
+
+    /// The microphone is held back by `frames` frames, so the echo will come
+    /// so much later. Has to be said before the first frame.
+    pub(crate) fn expect_echo_after(&mut self, frames: usize) {
+        if let Some(echo) = &mut self.echo {
+            echo.canceller.expect_after(frames);
+        }
     }
 
     /// Turn the cut of rumble below 50 Hz on or off while running.
     pub fn set_high_pass(&mut self, on: bool) {
         self.config.high_pass = on;
+    }
+
+    /// Turn echo cancellation on or off while running. This takes 200 KiB
+    /// from the heap or gives them back, so it is not for a real-time audio
+    /// thread. While nothing is played it does not cost any time, so there is
+    /// no need to turn it off in the pauses of a call.
+    ///
+    /// The neural model goes over to another network, which has to find its
+    /// way into the stream first: expect a second in which it removes too
+    /// much or too little. Where that matters, let a second denoiser listen
+    /// in for a while before it takes over.
+    pub fn set_echo_cancellation(&mut self, on: bool) {
+        self.config.echo_cancellation = on;
+        if on != self.echo.is_some() {
+            self.echo = on.then(|| {
+                let mut echo = Echo::new(self.stft.plan().clone());
+                if self.kernel == Kernel::Portable {
+                    echo.canceller.set_kernel(neural::Kernel::Base);
+                }
+                Box::new(echo)
+            });
+            if let Suppressor::Neural(net) = &mut self.suppressor {
+                net.set_echo(on);
+            }
+        }
     }
 
     /// Run the portable code path even when a faster one is available.
@@ -340,12 +450,18 @@ impl Denoiser {
         if let Suppressor::Neural(net) = &mut self.suppressor {
             net.set_kernel(neural::Kernel::Base);
         }
+        if let Some(echo) = &mut self.echo {
+            echo.canceller.set_kernel(neural::Kernel::Base);
+        }
     }
 
     /// Forget everything about the stream: buffered audio and what was
     /// learned from it.
     pub fn reset(&mut self) {
         self.stft.reset();
+        if let Some(echo) = &mut self.echo {
+            echo.reset();
+        }
         match &mut self.suppressor {
             Suppressor::Neural(net) => net.reset(),
             Suppressor::Statistical(stat) => stat.reset(),
@@ -367,6 +483,9 @@ impl Denoiser {
     /// only whole frames of each piece are used. Call this before the first
     /// frame or right after [`reset`](Self::reset): priming in the middle of
     /// a stream interrupts it.
+    ///
+    /// To learn the way of an echo at the same time, pass one frame at a
+    /// time, each after what was played during it ([`play`](Self::play)).
     pub fn prime(&mut self, audio: &[f32]) {
         let hop = self.frame_size();
         if !self.priming {
@@ -378,14 +497,65 @@ impl Denoiser {
         }
     }
 
-    /// Forget the audio seen while priming before the first frame is
-    /// processed.
-    #[inline(always)]
-    fn end_priming(&mut self) {
-        if self.priming {
-            self.forget_audio();
-            self.priming = false;
+    /// Say what the loudspeaker plays during the next frame of the
+    /// microphone, so that its echo can be taken out of that. Pass one frame
+    /// here before every frame that is processed; where none is passed, the
+    /// loudspeaker counts as silent. Mix several loudspeaker channels to one.
+    ///
+    /// The sound may reach the microphone up to 1.2 seconds later; the
+    /// canceller finds out when. It must not reach it earlier, so hand over
+    /// the signal at the latest when it is played. If that is not in your
+    /// hands, [`FrameInfo::echo_ahead`] tells when it happens.
+    ///
+    /// Does nothing unless [`Config::echo_cancellation`] is on.
+    ///
+    /// ```
+    /// use quell::{Config, Denoiser};
+    ///
+    /// let config = Config::new(16_000).echo_cancellation(true);
+    /// let mut denoiser = Denoiser::new(config).unwrap();
+    /// let from_far_end = [0.0f32; 160];
+    /// let microphone = [0.0f32; 160];
+    /// let mut to_far_end = [0.0f32; 160];
+    /// denoiser.play(&from_far_end);
+    /// denoiser.process_frame(&microphone, &mut to_far_end);
+    /// ```
+    ///
+    /// # Panics
+    /// If the slice is not exactly one frame long.
+    #[inline]
+    pub fn play(&mut self, frame: &[f32]) {
+        assert_eq!(frame.len(), self.frame_size(), "must be exactly one frame");
+        if self.echo.is_some() {
+            self.dispatch(Io::Play(frame));
         }
+    }
+
+    /// The same as [`play`](Self::play) for 16-bit PCM.
+    ///
+    /// # Panics
+    /// If the slice is not exactly one frame long.
+    #[inline]
+    pub fn play_i16(&mut self, frame: &[i16]) {
+        assert_eq!(frame.len(), self.frame_size(), "must be exactly one frame");
+        if self.echo.is_some() {
+            self.dispatch(Io::PlayPcm16(frame));
+        }
+    }
+
+    /// Forget the audio seen while priming before the first frame is
+    /// processed. Returns whether there was any.
+    #[inline(always)]
+    pub(crate) fn end_priming(&mut self) -> bool {
+        let primed = std::mem::take(&mut self.priming);
+        if primed {
+            self.forget_audio();
+            if let Some(echo) = &mut self.echo {
+                echo.canceller.forget_audio();
+                echo.through = Through::ALL;
+            }
+        }
+        primed
     }
 
     /// Forget the audio that is still to come out, but not what was learned
@@ -515,15 +685,36 @@ impl Denoiser {
         let pcm = &mut pcm[..hop];
 
         let input: &[f32] = match &io {
-            Io::Separate(input, _) | Io::Observe(input) => input,
+            Io::Separate(input, _) | Io::Observe(input) | Io::Play(input) => input,
             Io::InPlace(frame) => frame,
-            Io::Pcm16(input, _) => {
+            Io::Pcm16(input, _) | Io::PlayPcm16(input) => {
                 pcm::i16_to_f32(input, pcm);
                 pcm
             }
             Io::Pcm16InPlace(frame) => {
                 pcm::i16_to_f32(frame, pcm);
                 pcm
+            }
+        };
+        // Whether there may be an echo in this frame.
+        let mut heard = false;
+        let mut echo_ahead = 0;
+        let input = match &mut self.echo {
+            None => input,
+            Some(echo) => {
+                if matches!(io, Io::Play(_) | Io::PlayPcm16(_)) {
+                    let task = Task::Listen(input);
+                    echo.canceller.process(task, re, im, transform);
+                    return FrameInfo::default();
+                }
+                let task = Task::Cancel {
+                    heard: input,
+                    out: &mut gain[..hop],
+                    hints: &mut echo.hints,
+                };
+                heard = echo.canceller.process(task, re, im, transform);
+                echo_ahead = echo.canceller.ahead();
+                &gain[..hop]
             }
         };
         self.stft.analyze(input, re, im, transform);
@@ -534,8 +725,31 @@ impl Denoiser {
         let silent = sum(power) <= SILENCE_POWER * bins as f32;
         let observing = matches!(io, Io::Observe(_));
 
+        // What is left of the echo. The network finds that out by itself.
+        let left = &mut transform[..bins];
+        if let (true, Some(echo)) = (heard && self.estimate_echo, &mut self.echo) {
+            let noise = match &self.suppressor {
+                Suppressor::Neural(_) => &[],
+                Suppressor::Statistical(stat) => stat.noise(),
+            };
+            echo.residual.estimate(power, noise, &echo.hints, left);
+        }
+
         let speech_probability = match &mut self.suppressor {
-            Suppressor::Neural(net) => net.process(re, im, silent),
+            Suppressor::Neural(net) => match &mut self.echo {
+                None => net.process(re, im, silent, None, &Through::ALL),
+                Some(echo) => {
+                    let hints = heard.then_some(&echo.hints);
+                    let speech = net.process(re, im, silent, hints, &echo.through);
+                    // That was for the frame before; this one is next.
+                    if heard && self.estimate_echo {
+                        echo.through.beside(power, left);
+                    } else {
+                        echo.through = Through::ALL;
+                    }
+                    speech
+                }
+            },
             Suppressor::Statistical(stat) => {
                 if !silent {
                     stat.observe(power);
@@ -544,7 +758,11 @@ impl Denoiser {
                     gain.fill(1.0);
                     0.0
                 } else {
-                    let speech = stat.gains(power, gain, suppressor);
+                    let speech = if heard {
+                        stat.gains::<true>(power, left, gain, suppressor)
+                    } else {
+                        stat.gains::<false>(power, &[], gain, suppressor)
+                    };
                     for k in 0..bins {
                         re[k] *= gain[k];
                         im[k] *= gain[k];
@@ -557,7 +775,7 @@ impl Denoiser {
             Io::Separate(_, output) => (output, None),
             Io::InPlace(frame) => (frame, None),
             Io::Pcm16(_, output) | Io::Pcm16InPlace(output) => (pcm, Some(output)),
-            Io::Observe(_) => return FrameInfo::default(),
+            Io::Observe(_) | Io::Play(_) | Io::PlayPcm16(_) => return FrameInfo::default(),
         };
         if self.config.high_pass {
             for (k, &h) in HIGH_PASS.iter().enumerate() {
@@ -570,7 +788,10 @@ impl Denoiser {
         if let Some(pcm_output) = pcm_output {
             pcm::f32_to_i16(output, pcm_output);
         }
-        FrameInfo { speech_probability }
+        FrameInfo {
+            speech_probability,
+            echo_ahead,
+        }
     }
 }
 
@@ -581,4 +802,7 @@ enum Io<'a> {
     Pcm16InPlace(&'a mut [i16]),
     /// Analysis only, to learn the noise floor.
     Observe(&'a [f32]),
+    /// What the loudspeaker plays during the next frame.
+    Play(&'a [f32]),
+    PlayPcm16(&'a [i16]),
 }

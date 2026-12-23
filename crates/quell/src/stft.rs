@@ -32,12 +32,29 @@ const MIN_SAMPLE: f32 = 1e-15;
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 192_000;
 
+/// Keeps NaN, infinity and absurd levels out of the state of a stream, and
+/// also levels so low that the arithmetic on them would be slow (denormal
+/// numbers cost x86 dozens of times the usual).
+#[inline(always)]
+pub(crate) fn sane(x: f32) -> f32 {
+    if x.is_finite() && x.abs() >= MIN_SAMPLE {
+        x.max(-MAX_SAMPLE).min(MAX_SAMPLE)
+    } else {
+        0.0
+    }
+}
+
+/// Bins that [`Plan::low`] is for: 0 to 8 kHz.
+pub(crate) const LOW_BINS: usize = 161;
+
 /// Immutable tables for one sample rate, shared by every stream at that rate.
 #[derive(Debug)]
 pub struct Plan {
     sample_rate: u32,
     hop: usize,
     rfft: RealFft,
+    /// See [`Plan::low`]. None if there is no transform smaller than `rfft`.
+    low: Option<RealFft>,
     analysis: Box<[f32]>,
     synthesis: Box<[f32]>,
 }
@@ -81,10 +98,13 @@ impl Plan {
         let analysis = window.iter().map(|&w| (w / hop as f64) as f32).collect();
         let synthesis = window.iter().map(|&w| (w * hop as f64) as f32).collect();
 
+        let size = low_size(rfft.len(), hop);
+        let low = (size < rfft.len()).then(|| RealFft::new(size)).flatten();
         Ok(Plan {
             sample_rate,
             hop,
             rfft,
+            low,
             analysis,
             synthesis,
         })
@@ -117,6 +137,21 @@ impl Plan {
     #[inline(always)]
     pub fn bin_hz(&self) -> f32 {
         self.sample_rate as f32 / self.rfft.len() as f32
+    }
+
+    /// The transform itself.
+    #[inline(always)]
+    pub(crate) fn transform(&self) -> &RealFft {
+        &self.rfft
+    }
+
+    /// The smallest transform for signals without anything above 8 kHz: as
+    /// long as the other one in time, and with the same bins, but of fewer
+    /// samples. Also how many of those are 10 ms.
+    #[inline(always)]
+    pub(crate) fn low(&self) -> (&RealFft, usize) {
+        let low = self.low.as_ref().unwrap_or(&self.rfft);
+        (low, self.hop * low.len() / self.rfft.len())
     }
 
     /// Floats of scratch memory that [`Stft::analyze`] and
@@ -159,6 +194,14 @@ pub const fn transform_size(frame: usize) -> usize {
         }
         size += 8;
     }
+}
+
+/// Length of [`Plan::low`] beside a transform of `size` samples: 10 ms have to
+/// be a whole number of samples in it as well.
+fn low_size(size: usize, hop: usize) -> usize {
+    (2 * (LOW_BINS - 1)..size)
+        .find(|&low| transform_size(low) == low && (hop * low).is_multiple_of(size))
+        .unwrap_or(size)
 }
 
 /// Whether `sample_rate` can be processed.
@@ -217,14 +260,7 @@ impl Stft {
             *t = x * w;
         }
         for (((t, p), &x), &w) in t_new.iter_mut().zip(prev.iter_mut()).zip(input).zip(w_new) {
-            // Keep NaN, infinity and absurd levels out of the filter state,
-            // and also levels so low that the arithmetic on them would be
-            // slow (denormal numbers cost x86 dozens of times the usual).
-            let x = if x.is_finite() && x.abs() >= MIN_SAMPLE {
-                x.max(-MAX_SAMPLE).min(MAX_SAMPLE)
-            } else {
-                0.0
-            };
+            let x = sane(x);
             *p = x;
             *t = x * w;
         }
@@ -325,6 +361,30 @@ mod tests {
                 }
             }
             assert_eq!(rest, 1, "rate {rate}: {size}");
+        }
+    }
+
+    #[test]
+    fn the_transform_for_the_lower_bins_covers_the_same_time() {
+        for (rate, len, hop) in [
+            (8000, 160, 80),
+            (16000, 320, 160),
+            (24000, 320, 160),
+            (44100, 384, 189),
+            (48000, 320, 160),
+            (96000, 320, 160),
+        ] {
+            let plan = Plan::get(rate).unwrap();
+            let (low, low_hop) = plan.low();
+            assert_eq!((low.len(), low_hop), (len, hop), "{rate} Hz");
+            assert_eq!(low_hop * plan.transform_size(), plan.hop() * len);
+        }
+        for rate in (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).step_by(700) {
+            let plan = Plan::build(rate).unwrap();
+            assert!(
+                plan.low().0.bins() >= LOW_BINS.min(plan.bins()),
+                "{rate} Hz"
+            );
         }
     }
 

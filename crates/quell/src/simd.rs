@@ -23,12 +23,20 @@ mod imp {
 
     // SAFETY, for every block below: the instructions belong to SSE2, which
     // this module is only compiled for when the target guarantees it, and
-    // the two that touch memory are handed references to exactly four
-    // floats, with no alignment asked for.
+    // those that touch memory are handed references to exactly four
+    // numbers, with no alignment asked for.
     impl V4 {
         #[inline(always)]
         pub(crate) fn load(from: &[f32; 4]) -> Self {
             V4(unsafe { _mm_loadu_ps(from.as_ptr()) })
+        }
+
+        #[inline(always)]
+        pub(crate) fn load_i16(from: &[i16; 4]) -> Self {
+            V4(unsafe {
+                let four = _mm_loadl_epi64(from.as_ptr().cast());
+                _mm_cvtepi32_ps(_mm_srai_epi32::<16>(_mm_unpacklo_epi16(four, four)))
+            })
         }
 
         #[inline(always)]
@@ -154,12 +162,17 @@ mod imp {
 
     // SAFETY, for every block below: the instructions belong to NEON, which
     // this module is only compiled for when the target guarantees it, and
-    // the two that touch memory are handed references to exactly four
-    // floats.
+    // those that touch memory are handed references to exactly four
+    // numbers.
     impl V4 {
         #[inline(always)]
         pub(crate) fn load(from: &[f32; 4]) -> Self {
             V4(unsafe { vld1q_f32(from.as_ptr()) })
+        }
+
+        #[inline(always)]
+        pub(crate) fn load_i16(from: &[i16; 4]) -> Self {
+            V4(unsafe { vcvtq_f32_s32(vmovl_s16(vld1_s16(from.as_ptr()))) })
         }
 
         #[inline(always)]
@@ -286,6 +299,11 @@ mod imp {
         #[inline(always)]
         pub(crate) fn load(from: &[f32; 4]) -> Self {
             V4(*from)
+        }
+
+        #[inline(always)]
+        pub(crate) fn load_i16(from: &[i16; 4]) -> Self {
+            V4(from.map(f32::from))
         }
 
         #[inline(always)]

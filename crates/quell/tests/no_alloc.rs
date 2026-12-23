@@ -3,22 +3,30 @@
 use quell::synth::{white_noise, Rng};
 use quell::{Config, Denoiser, Model};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 struct Counting;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Of this thread alone: the one that runs the tests allocates as well, when it reports that
+    /// a test takes long.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count() {
+    ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         System.alloc(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         System.realloc(ptr, layout, new_size)
     }
 }
@@ -31,6 +39,7 @@ fn processing_frames_never_allocates() {
     for model in Model::ALL {
         for rate in [8_000u32, 16_000, 44_100, 48_000] {
             run_and_count(Config::new(rate).model(model));
+            run_and_count(Config::new(rate).model(model).echo_cancellation(true));
         }
     }
 }
@@ -47,16 +56,19 @@ fn run_and_count(config: Config) {
     let mut in_place = vec![0.0f32; hop];
 
     // Warm up, then count.
+    denoiser.play(&audio[..hop]);
     denoiser.process_frame(&audio[..hop], &mut out);
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.get();
     for (frame, pcm_frame) in audio.chunks_exact(hop).zip(pcm.chunks_exact(hop)) {
+        denoiser.play(frame);
         denoiser.process_frame(frame, &mut out);
+        denoiser.play_i16(pcm_frame);
         denoiser.process_frame_i16(pcm_frame, &mut out_pcm);
         in_place.copy_from_slice(frame);
         denoiser.process_frame_in_place(&mut in_place);
     }
     denoiser.reset();
-    let after = ALLOCATIONS.load(Ordering::Relaxed);
+    let after = ALLOCATIONS.get();
     assert_eq!(
         after, before,
         "{model}, {rate} Hz: the audio path allocated"

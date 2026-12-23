@@ -15,8 +15,16 @@ pub enum Alignment {
     /// Offline processing: the latency is removed, so output sample `n`
     /// corresponds to input sample `n` and both have the same length after
     /// [`StreamDenoiser::finish`].
+    ///
+    /// Two recordings seldom begin at quite the same moment. With echo
+    /// cancellation, the microphone therefore waits for the loudspeaker: the
+    /// output comes another 200 ms later, and an echo may come up to 200 ms
+    /// before the signal that it stems from, or up to a second after it.
     Aligned,
 }
+
+/// Frames that the microphone waits for the loudspeaker in a recording.
+const LEAD: usize = 20;
 
 /// A [`Denoiser`] for one mono stream that takes input of any length.
 ///
@@ -29,6 +37,15 @@ pub struct StreamDenoiser {
     alignment: Alignment,
     hop: usize,
     pending: Vec<f32>,
+    /// What the loudspeaker plays, and how much of that has been used.
+    played: Vec<f32>,
+    used: usize,
+    /// Frames of the microphone that wait for the loudspeaker, how many have
+    /// come since the start, and how many there may be.
+    waiting: Vec<f32>,
+    arrived: usize,
+    lead: usize,
+    ahead: usize,
     /// Output samples still to be dropped at the start (aligned mode).
     skip: usize,
     fed: u64,
@@ -41,12 +58,23 @@ pub struct StreamDenoiser {
 impl StreamDenoiser {
     /// Create a streaming suppressor.
     pub fn new(config: Config, alignment: Alignment) -> Result<Self, Error> {
-        let denoiser = Denoiser::new(config)?;
+        let lead = match alignment {
+            Alignment::Aligned if config.echo_cancellation => LEAD,
+            _ => 0,
+        };
+        let mut denoiser = Denoiser::new(config)?;
+        denoiser.expect_echo_after(lead);
         let hop = denoiser.frame_size();
         Ok(Self {
             alignment,
             hop,
             pending: Vec::with_capacity(hop),
+            played: Vec::new(),
+            used: 0,
+            waiting: vec![0.0; lead * hop],
+            arrived: 0,
+            lead,
+            ahead: 0,
             skip: Self::initial_skip(alignment, &denoiser),
             denoiser,
             fed: 0,
@@ -84,6 +112,15 @@ impl StreamDenoiser {
         self.speech
     }
 
+    /// How many frames the echo has turned out to come before the signal of
+    /// the loudspeaker that it stems from, if that became clear in the last
+    /// call of [`process`](Self::process), and 0 otherwise. Such an echo is
+    /// not removed. Hold the microphone back by so many frames more, and it
+    /// is; see [`FrameInfo::echo_ahead`].
+    pub fn echo_ahead(&self) -> usize {
+        self.ahead
+    }
+
     /// Total samples accepted so far.
     pub fn samples_in(&self) -> u64 {
         self.fed
@@ -94,17 +131,88 @@ impl StreamDenoiser {
         self.emitted
     }
 
+    /// Say what the loudspeaker plays, so that its echo can be taken out of
+    /// the microphone; see [`Denoiser::play`]. Any number of samples may be
+    /// passed. They belong to the audio that is passed to
+    /// [`process`](Self::process) next, sample for sample. If there are too
+    /// few of them for a frame, the loudspeaker counts as silent during it,
+    /// and they are used for the next one.
+    ///
+    /// Both signals have to run on the same clock. Does nothing unless
+    /// [`Config::echo_cancellation`] is on.
+    ///
+    /// ```
+    /// use quell::{Alignment, Config, StreamDenoiser};
+    ///
+    /// let config = Config::new(48_000).echo_cancellation(true);
+    /// let mut stream = StreamDenoiser::new(config, Alignment::Streaming).unwrap();
+    /// let (from_far_end, microphone) = ([0.0f32; 1024], [0.0f32; 1024]);
+    /// let mut to_far_end = Vec::new();
+    /// stream.play(&from_far_end);
+    /// stream.process(&microphone, &mut to_far_end);
+    /// ```
+    pub fn play(&mut self, audio: &[f32]) {
+        self.make_room(audio.len());
+        self.played.extend_from_slice(audio);
+    }
+
+    /// The same as [`play`](Self::play) for 16-bit samples.
+    pub fn play_i16(&mut self, audio: &[i16]) {
+        self.make_room(audio.len());
+        let start = self.played.len();
+        self.played.resize(start + audio.len(), 0.0);
+        pcm::i16_to_f32(audio, &mut self.played[start..]);
+    }
+
+    /// Forget what has been used if there would not be room otherwise.
+    fn make_room(&mut self, samples: usize) {
+        if self.played.len() + samples > self.played.capacity() {
+            self.played.drain(..self.used);
+            self.used = 0;
+        }
+    }
+
+    /// Hand on what is played during the next frame.
     #[inline]
-    fn run_frame(&mut self, frame: Option<&[f32]>, out: &mut Vec<f32>) {
+    fn play_frame(&mut self) {
+        if let Some(frame) = self.played[self.used..].get(..self.hop) {
+            self.denoiser.play(frame);
+            self.used += self.hop;
+        }
+    }
+
+    /// Let `frame` wait, and put the one that has waited long enough into
+    /// `out`. Returns whether there is one.
+    fn wait(&mut self, frame: &[f32], out: &mut [f32]) -> bool {
+        let place = self.arrived % self.lead * self.hop;
+        let place = &mut self.waiting[place..][..self.hop];
+        out.copy_from_slice(place);
+        place.copy_from_slice(frame);
+        self.arrived += 1;
+        self.arrived > self.lead
+    }
+
+    #[inline]
+    fn run_frame(&mut self, frame: &[f32], out: &mut Vec<f32>) {
+        if self.denoiser.end_priming() {
+            // What waits now comes once more.
+            self.arrived = 0;
+        }
+        self.play_frame();
         let start = out.len();
         out.resize(start + self.hop, 0.0);
-        let info: FrameInfo = match frame {
-            Some(frame) => self.denoiser.process_frame(frame, &mut out[start..]),
-            None => self
-                .denoiser
-                .process_frame(&self.pending, &mut out[start..]),
+        let info: FrameInfo = if self.lead == 0 {
+            self.denoiser.process_frame(frame, &mut out[start..])
+        } else if self.wait(frame, &mut out[start..]) {
+            self.denoiser.process_frame_in_place(&mut out[start..])
+        } else {
+            out.truncate(start);
+            return;
         };
         self.speech = info.speech_probability;
+        if info.echo_ahead > 0 {
+            self.ahead = self.lead + info.echo_ahead;
+        }
         if self.skip > 0 {
             let drop = self.skip.min(self.hop);
             out.drain(start..start + drop);
@@ -113,12 +221,34 @@ impl StreamDenoiser {
         self.emitted += (out.len() - start) as u64;
     }
 
+    /// Process the frame that has been collected.
+    fn run_pending(&mut self, out: &mut Vec<f32>) {
+        let mut frame = std::mem::take(&mut self.pending);
+        self.run_frame(&frame, out);
+        frame.clear();
+        self.pending = frame;
+    }
+
     /// Learn the noise floor from `audio` before the stream starts; see
     /// [`Denoiser::prime`]. When the audio is passed in several pieces, each
     /// should hold a whole number of frames, as the rest of a piece is not
-    /// used.
+    /// used. What was passed to [`play`](Self::play) before counts as played
+    /// during it, so the way of an echo is learned as well.
     pub fn prime(&mut self, audio: &[f32]) {
-        self.denoiser.prime(audio);
+        let frames = audio.chunks_exact(self.hop);
+        let rest = frames.remainder().len();
+        let mut waited = std::mem::take(&mut self.scratch_out);
+        waited.resize(self.hop, 0.0);
+        for frame in frames {
+            self.play_frame();
+            if self.lead == 0 {
+                self.denoiser.prime(frame);
+            } else if self.wait(frame, &mut waited) {
+                self.denoiser.prime(&waited);
+            }
+        }
+        self.scratch_out = waited;
+        self.used = (self.used + rest).min(self.played.len());
     }
 
     /// Feed samples and append whatever output is ready to `out`. Returns the
@@ -126,6 +256,7 @@ impl StreamDenoiser {
     pub fn process(&mut self, mut input: &[f32], out: &mut Vec<f32>) -> usize {
         let before = out.len();
         self.fed += input.len() as u64;
+        self.ahead = 0;
 
         if !self.pending.is_empty() {
             let take = (self.hop - self.pending.len()).min(input.len());
@@ -134,13 +265,12 @@ impl StreamDenoiser {
             if self.pending.len() < self.hop {
                 return 0;
             }
-            self.run_frame(None, out);
-            self.pending.clear();
+            self.run_pending(out);
         }
 
         while input.len() >= self.hop {
             let (frame, rest) = input.split_at(self.hop);
-            self.run_frame(Some(frame), out);
+            self.run_frame(frame, out);
             input = rest;
         }
         self.pending.extend_from_slice(input);
@@ -178,14 +308,12 @@ impl StreamDenoiser {
         if self.fed > 0 {
             if !self.pending.is_empty() {
                 self.pending.resize(self.hop, 0.0);
-                self.run_frame(None, out);
-                self.pending.clear();
+                self.run_pending(out);
             }
             // Silence pushes out what is still inside.
             while self.emitted < target {
                 self.pending.resize(self.hop, 0.0);
-                self.run_frame(None, out);
-                self.pending.clear();
+                self.run_pending(out);
             }
             let excess = self.emitted.saturating_sub(target) as usize;
             out.truncate(out.len() - excess.min(out.len() - before));
@@ -208,6 +336,10 @@ impl StreamDenoiser {
     pub fn reset(&mut self) {
         self.denoiser.reset();
         self.pending.clear();
+        self.played.clear();
+        self.used = 0;
+        self.arrived = 0;
+        self.ahead = 0;
         self.skip = Self::initial_skip(self.alignment, &self.denoiser);
         self.fed = 0;
         self.emitted = 0;
@@ -216,9 +348,26 @@ impl StreamDenoiser {
 }
 
 /// Independent suppression of each channel of interleaved audio.
+///
+/// ```
+/// use quell::{Alignment, Config, MultiChannelDenoiser};
+///
+/// // A recording of a call: the microphone left, the loudspeaker right.
+/// let recording = vec![0.0f32; 2 * 16_000];
+/// let config = Config::new(16_000);
+/// let mut call =
+///     MultiChannelDenoiser::with_loudspeaker(config, 2, Alignment::Aligned).unwrap();
+/// let mut microphone = Vec::new();
+/// call.process(&recording, &mut microphone);
+/// call.finish(&mut microphone);
+/// assert_eq!(microphone.len(), 16_000);
+/// ```
 #[derive(Debug)]
 pub struct MultiChannelDenoiser {
     channels: Vec<StreamDenoiser>,
+    /// Whether the input has one channel more, the last one, which is what
+    /// the loudspeaker plays.
+    loudspeaker: bool,
     planar_in: Vec<f32>,
     planar_out: Vec<Vec<f32>>,
 }
@@ -237,14 +386,59 @@ impl MultiChannelDenoiser {
         let planar_out = vec![Vec::new(); channels.len()];
         Ok(Self {
             channels,
+            loudspeaker: false,
             planar_in: Vec::new(),
             planar_out,
         })
     }
 
-    /// Number of channels.
+    /// The same for input whose last channel is what the loudspeaker plays,
+    /// the others being microphones: the echo is taken out of them, and the
+    /// output has one channel less than the input. This turns on
+    /// [`Config::echo_cancellation`].
+    pub fn with_loudspeaker(
+        config: Config,
+        channels: usize,
+        alignment: Alignment,
+    ) -> Result<Self, Error> {
+        if channels < 2 {
+            return Err(Error::InvalidConfig(
+                "echo cancellation needs a microphone channel and one for the loudspeaker",
+            ));
+        }
+        let config = config.echo_cancellation(true);
+        let mut this = Self::new(config, channels - 1, alignment)?;
+        this.loudspeaker = true;
+        Ok(this)
+    }
+
+    /// Number of channels that come out.
     pub fn channels(&self) -> usize {
         self.channels.len()
+    }
+
+    /// Number of channels that go in: as many as come out, and one more if
+    /// the last one is that of the loudspeaker.
+    pub fn input_channels(&self) -> usize {
+        self.channels.len() + self.loudspeaker as usize
+    }
+
+    /// Cut the audio of one channel out of interleaved input.
+    fn pick(&mut self, input: &[f32], channel: usize) {
+        let step = self.input_channels();
+        self.planar_in.clear();
+        self.planar_in
+            .extend(input.iter().skip(channel).step_by(step));
+    }
+
+    /// Hand on the channel of the loudspeaker, if the input has one.
+    fn play_last(&mut self, input: &[f32]) {
+        if self.loudspeaker {
+            self.pick(input, self.channels.len());
+            for channel in &mut self.channels {
+                channel.play(&self.planar_in);
+            }
+        }
     }
 
     /// Change the attenuation limit of every channel; takes effect from the
@@ -262,6 +456,13 @@ impl MultiChannelDenoiser {
             .iter()
             .map(|c| c.speech_probability())
             .fold(0.0, f32::max)
+    }
+
+    /// How many frames the echo has turned out to come before the signal of
+    /// the loudspeaker; see [`StreamDenoiser::echo_ahead`].
+    pub fn echo_ahead(&self) -> usize {
+        let ahead = self.channels.iter().map(StreamDenoiser::echo_ahead);
+        ahead.max().unwrap_or(0)
     }
 
     /// Total sample frames accepted so far.
@@ -300,15 +501,27 @@ impl MultiChannelDenoiser {
     /// # Panics
     /// If `audio.len()` is not a multiple of the channel count.
     pub fn prime(&mut self, audio: &[f32]) {
-        let ch = self.channels.len();
-        assert_eq!(audio.len() % ch, 0, "audio must hold whole sample frames");
-        if ch == 1 {
+        let inputs = self.input_channels();
+        assert_eq!(
+            audio.len() % inputs,
+            0,
+            "audio must hold whole sample frames"
+        );
+        if inputs == 1 {
             return self.channels[0].prime(audio);
         }
-        for (c, channel) in self.channels.iter_mut().enumerate() {
-            self.planar_in.clear();
-            self.planar_in.extend(audio.iter().skip(c).step_by(ch));
-            channel.prime(&self.planar_in);
+        self.play_last(audio);
+        for c in 0..self.channels.len() {
+            self.pick(audio, c);
+            self.channels[c].prime(&self.planar_in);
+        }
+    }
+
+    /// Say what the loudspeaker plays, as one channel: its echo is taken out
+    /// of every channel of the microphone; see [`StreamDenoiser::play`].
+    pub fn play(&mut self, audio: &[f32]) {
+        for channel in &mut self.channels {
+            channel.play(audio);
         }
     }
 
@@ -318,18 +531,20 @@ impl MultiChannelDenoiser {
     /// # Panics
     /// If `input.len()` is not a multiple of the channel count.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) -> usize {
-        let ch = self.channels.len();
-        assert_eq!(input.len() % ch, 0, "input must hold whole sample frames");
-        if ch == 1 {
+        let inputs = self.input_channels();
+        assert_eq!(
+            input.len() % inputs,
+            0,
+            "input must hold whole sample frames"
+        );
+        if inputs == 1 {
             return self.channels[0].process(input, out);
         }
-        let frames = input.len() / ch;
-        for (c, channel) in self.channels.iter_mut().enumerate() {
-            self.planar_in.clear();
-            self.planar_in
-                .extend(input.iter().skip(c).step_by(ch).take(frames));
+        self.play_last(input);
+        for c in 0..self.channels.len() {
+            self.pick(input, c);
             self.planar_out[c].clear();
-            channel.process(&self.planar_in, &mut self.planar_out[c]);
+            self.channels[c].process(&self.planar_in, &mut self.planar_out[c]);
         }
         self.interleave(out)
     }

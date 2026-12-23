@@ -3,9 +3,13 @@
 use super::{above, decoded, BANDS, BLOCKS, DIM, GROUP, GROUPS, HIDDEN, READS, TAPS, ZONES};
 use std::sync::OnceLock;
 
-/// The file that `training/export.py` writes: a header, then every number as
+/// The files that `training/export.py` writes: a header, then every number as
 /// a 16-bit float, in the order and layout in which they are used.
-static FILE: &[u8] = include_bytes!("weights.bin");
+static PLAIN: &[u8] = include_bytes!("weights.bin");
+/// Those of a network for streams with a loudspeaker next to the microphone.
+/// It has learned to deal with what is left of an echo, and ends with the
+/// weights for the hints about that.
+static ECHO: &[u8] = include_bytes!("echo.bin");
 
 const MAGIC: &[u8; 8] = b"QUELLNN1";
 const SHAPE: [u32; 7] = [
@@ -27,6 +31,8 @@ const ENCODE: usize = {
     }
     sum
 };
+/// The hints about an echo are two planes instead of three.
+const HEAR_LEN: usize = ENCODE / 3 * 2;
 const DECODED: usize = {
     let (mut sum, mut band) = (0, 0);
     while band < BANDS {
@@ -59,7 +65,8 @@ const ABOVE_FORGET: usize = ABOVE_BIAS + 3 * DIM;
 const ABOVE_RESET: usize = ABOVE_FORGET + DIM;
 const ABOVE_OUT: usize = ABOVE_RESET + DIM;
 const ABOVE_OUT_BIAS: usize = ABOVE_OUT + DIM * 16;
-const TOTAL: usize = ABOVE_OUT_BIAS + 16;
+const HEAR: usize = ABOVE_OUT_BIAS + 16;
+const TOTAL: usize = HEAR + HEAR_LEN;
 
 /// Sixteen floats on a cache line of their own.
 #[derive(Clone, Copy)]
@@ -75,20 +82,25 @@ impl std::fmt::Debug for Weights {
 }
 
 impl Weights {
-    /// The weights the crate comes with.
-    pub(crate) fn built_in() -> &'static Weights {
-        static WEIGHTS: OnceLock<Weights> = OnceLock::new();
-        WEIGHTS.get_or_init(|| Weights::parse(FILE).expect("the built-in weights are intact"))
+    /// The weights the crate comes with, for streams with or without an echo.
+    pub(crate) fn built_in(echo: bool) -> &'static Weights {
+        static WEIGHTS: [OnceLock<Weights>; 2] = [const { OnceLock::new() }; 2];
+        WEIGHTS[echo as usize].get_or_init(|| {
+            let (file, numbers) = if echo { (ECHO, TOTAL) } else { (PLAIN, HEAR) };
+            Weights::parse(file, numbers).expect("the built-in weights are intact")
+        })
     }
 
-    fn parse(file: &[u8]) -> Option<Weights> {
+    /// Unpack a file with this many `numbers`. The others are zero, so hints
+    /// change nothing if there are no weights for them.
+    fn parse(file: &[u8], count: usize) -> Option<Weights> {
         let (header, numbers) = file.split_at_checked(HEADER)?;
         let shape = SHAPE.iter().flat_map(|n| n.to_le_bytes());
         if !header
             .iter()
             .copied()
             .eq(MAGIC.iter().copied().chain(shape))
-            || numbers.len() != 2 * TOTAL
+            || numbers.len() != 2 * count
         {
             return None;
         }
@@ -112,6 +124,11 @@ impl Weights {
     #[inline(always)]
     pub(super) fn encode(&self) -> *const f32 {
         self.at(0)
+    }
+    /// The same for the hints about an echo.
+    #[inline(always)]
+    pub(super) fn hear(&self) -> *const f32 {
+        self.at(HEAR)
     }
     /// `BANDS x DIM`.
     #[inline(always)]

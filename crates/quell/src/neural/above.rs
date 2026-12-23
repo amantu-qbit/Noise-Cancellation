@@ -5,8 +5,8 @@
 //! about its highest bands.
 
 use super::kernels::apply;
-use super::lanes::Lanes;
 use super::{recall, sigmoid, Weights, BINS, DIM, INPUT_SCALE, SILENCE};
+use crate::lanes::Lanes;
 
 pub(super) const BANDS: usize = 8;
 /// Frequencies each band covers, 50 Hz apart. The last one also decides
@@ -40,6 +40,11 @@ impl Above {
 
     pub(super) fn reset(&mut self) {
         self.forget_audio();
+        self.forget();
+    }
+
+    /// Forget what the network has learned about the stream.
+    pub(super) fn forget(&mut self) {
         self.memory = [0.0; DIM];
     }
 

@@ -386,9 +386,11 @@ static long seen(const struct sizes *z, long first, long width, long *low) {
 /* `spectrum` is [examples][frames][bins][2]; `out` and `voice` are `ahead`
  * frames shorter. The states are needed again on the way back. `carry` is what
  * the audio before left behind: per example the level, the number of frames
- * so far and the memory of every block. It is brought up to date. */
+ * so far and the memory of every block. It is brought up to date. `heard`,
+ * which may be missing, is added to what the first block gets:
+ * [examples][frames][bands][dim]. */
 void network_forward(const struct sizes *z, const long *widths, float *all, const float *spectrum,
-                     float *out, float *voice, float *states, float *carry, long keep) {
+                     const float *heard, float *out, float *voice, float *states, float *carry, long keep) {
     const struct weights w = lay_out(z, all);
     const long T = z->frames, B = z->bands, d = z->dim, one = B * d, late = T - z->ahead;
 #pragma omp parallel for schedule(static)
@@ -402,6 +404,8 @@ void network_forward(const struct sizes *z, const long *widths, float *all, cons
         now += 2;
         memcpy(s.before, now, z->blocks * one * sizeof(float));
         for (long j = 0; j < T; j++) memcpy(s.x + j * one, w.encode_bias, one * sizeof(float));
+        if (heard)
+            for (long j = 0; j < T; j++) add(one, heard + (n * T + j) * one, s.x + j * one);
         for (long b = 0, first = 1, low; b < B; first += widths[b++]) {
             long count = seen(z, first, widths[b], &low);
             for (long part = 0; part < 3; part++)
@@ -461,7 +465,7 @@ void network_forward(const struct sizes *z, const long *widths, float *all, cons
 
 static void example_backward(const struct sizes *z, const long *widths, struct weights w,
                              const float *turned, struct state s, const float *in,
-                             const float *gout, const float *gvoice, struct weights grad) {
+                             const float *gout, const float *gvoice, float *gheard, struct weights grad) {
     const long T = z->frames, B = z->bands, d = z->dim, one = B * d, late = T - z->ahead;
     float *gx = calloc(T * one, sizeof(float));
     const float *x = s.x + z->ahead * one;
@@ -525,6 +529,7 @@ static void example_backward(const struct sizes *z, const long *widths, struct w
     free(work);
     free(back);
 
+    if (gheard) memcpy(gheard, gx, T * one * sizeof(float));
     for (long j = 0; j < T; j++) add(one, gx + j * one, grad.encode_bias);
     for (long b = 0, first = 1, low; b < B; first += widths[b++]) {
         long count = seen(z, first, widths[b], &low);
@@ -535,9 +540,10 @@ static void example_backward(const struct sizes *z, const long *widths, struct w
     free(gx);
 }
 
-/* From the gradients of what came out to those of the weights. */
+/* From the gradients of what came out to those of the weights and of `heard`. */
 void network_backward(const struct sizes *z, const long *widths, float *all, const float *spectrum,
-                      float *states, const float *gout, const float *gvoice, float *gradient) {
+                      float *states, const float *gout, const float *gvoice, float *gradient,
+                      float *gheard) {
     const struct weights w = lay_out(z, all);
     const long T = z->frames, late = T - z->ahead, matrix = 3 * z->dim * z->dim;
     float *turned = malloc(z->blocks * z->zones * matrix * sizeof(float));
@@ -552,12 +558,26 @@ void network_backward(const struct sizes *z, const long *widths, float *all, con
         for (long n = 0; n < z->examples; n++)
             example_backward(z, widths, w, turned, open_state(z, states + n * network_state(z, 1)),
                              spectrum + n * T * z->bins * 2, gout + n * late * z->bins * 2,
-                             gvoice + n * late, lay_out(z, own));
+                             gvoice + n * late, gheard ? gheard + n * T * z->bands * z->dim : 0,
+                             lay_out(z, own));
 #pragma omp critical
         add(w.size, own, gradient);
         free(own);
     }
     free(turned);
+}
+
+/* The running mean of `now`, [examples][frames], as `features` takes it. */
+void usual(long examples, long frames, float level_rate, float quiet, const float *now, float *carry,
+           float *level) {
+    for (long n = 0; n < examples; n++, carry += 2)
+        for (long j = 0; j < frames; j++, now++) {
+            if (carry[1] == 0.0f || *now > quiet) {
+                float step = 1.0f / (carry[1] += 1.0f);
+                carry[0] += (*now - carry[0]) * (step > level_rate ? step : level_rate);
+            }
+            *level++ = carry[0];
+        }
 }
 
 /* ---- The loss ---- */

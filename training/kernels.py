@@ -51,13 +51,14 @@ class Sizes(ctypes.Structure):
 def _run(function, *arguments):
     getattr(_LIB, function)(*(
         ctypes.c_void_p(a.data_ptr()) if isinstance(a, torch.Tensor)
+        else ctypes.c_void_p(None) if a is None
         else ctypes.c_float(a) if isinstance(a, float)
         else ctypes.c_long(a) if isinstance(a, int) else a for a in arguments))
 
 
 class _Network(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, sizes, widths, keep, spectrum, carry, weights):
+    def forward(ctx, sizes, widths, keep, spectrum, heard, carry, weights):
         n, frames, bins = spectrum.shape
         z = ctypes.byref(Sizes(examples=n, frames=frames, bins=bins, **sizes))
         widths = (ctypes.c_long * len(widths))(*widths)
@@ -65,28 +66,40 @@ class _Network(torch.autograd.Function):
         out = torch.empty(n, frames - sizes["ahead"], bins, 2)
         voice = torch.empty(n, frames - sizes["ahead"])
         states = torch.empty(n * _LIB.network_state(z, ctypes.c_long(keep)))
-        _run("network_forward", z, widths, weights, spectrum, out, voice, states, carry, int(keep))
+        heard = None if heard is None else heard.contiguous()
+        _run("network_forward", z, widths, weights, spectrum, heard, out, voice, states, carry, int(keep))
         if keep:
             ctx.save_for_backward(weights, spectrum, states)
             ctx.shape = z, widths
+            ctx.heard = None if heard is None else heard.shape
         return out, voice
 
     @staticmethod
     def backward(ctx, of_out, of_voice):
         weights, spectrum, states = ctx.saved_tensors
         gradient = torch.empty_like(weights)
+        of_heard = None if ctx.heard is None else torch.empty(ctx.heard)
         _run("network_backward", *ctx.shape, weights, spectrum, states, of_out.contiguous(),
-             of_voice.contiguous(), gradient)
-        return None, None, None, None, None, gradient
+             of_voice.contiguous(), gradient, of_heard)
+        return None, None, None, None, of_heard, None, gradient
 
 
-def network(sizes, widths, spectrum, carry, parameters):
-    """The same as `Suppressor.plain` in model.py."""
+def network(sizes, widths, spectrum, heard, carry, parameters):
+    """The same as `Suppressor.plain` in model.py. `heard` is what the hints
+    about the echo add to the input of the first block, or None."""
     assert spectrum.dtype == torch.complex64 and carry.dtype == torch.float32
     weights = torch.cat([p.flatten() for p in parameters])
     keep = torch.is_grad_enabled() and weights.requires_grad
-    out, voice = _Network.apply(sizes, widths, keep, spectrum, carry, weights)
+    out, voice = _Network.apply(sizes, widths, keep, spectrum, heard, carry, weights)
     return torch.view_as_complex(out), voice
+
+
+def usual(now, carry, rate, quiet):
+    """The running mean of `now`, [examples, frames]; see model.py."""
+    level, own = torch.empty(now.shape), carry.contiguous()
+    _run("usual", *now.shape, rate, quiet, now.contiguous(), own, level)
+    carry.copy_(own)
+    return level
 
 
 class _Distance(torch.autograd.Function):

@@ -4,7 +4,7 @@
 
 RUN is a folder for checkpoints and the log. Started again with the same
 folder, the run goes on where it stopped. `--minutes` ends this invocation
-early, with a checkpoint. Several workers each take their own examples and
+early, with a checkpoint. `--echo` is the share of scenes with a loudspeaker. Several workers each take their own examples and
 average their gradients.
 """
 
@@ -32,6 +32,7 @@ from torch import nn
 
 import model as network
 from data import SECONDS, Mixer, level
+from echo import Echo
 from kernels import distance
 
 VALIDATION = 96
@@ -43,12 +44,14 @@ class Stream:
     heard in the examples before, as it does in a long call, except that some
     scenes begin a new call."""
 
-    def __init__(self, mixer, seed, place):
+    def __init__(self, mixer, seed, place, echo=0.0):
         self.mixer, self.seed, self.place, self.scene = mixer, seed, place, None
+        self.echo, self.chance = Echo(mixer), echo
 
     def example(self, step):
-        """The noisy signal, the speech, how strong the speech is in the whole
-        scene, and whether a new call begins."""
+        """The noisy signal, the speech, the hints of the echo canceller, how
+        strong the speech is in the whole scene, and whether a new call
+        begins."""
         number, second = divmod(step + self.place, 2)
         begins = self.scene is None
         if begins or not second:
@@ -57,12 +60,18 @@ class Stream:
             random = np.random.default_rng([self.seed, number, self.place, 2])
             loudness = float(np.clip(usual + 4 * random.normal(), -48, -14))
             begins = begins or random.random() < 0.4
-            self.scene = self.mixer.example([self.seed, number, self.place], loudness)
-            noisy, speech = self.scene
+            noisy, speech = self.mixer.example([self.seed, number, self.place], loudness)
+            chance = np.random.default_rng([self.seed, number, self.place, 3])
+            if chance.random() < self.chance:
+                noisy, speech, hints = self.echo.add(chance, noisy, speech)
+            else:
+                hints = np.zeros((len(noisy) // network.HOP, 2, network.BINS), np.float32)
             self.power = float(np.square(speech).mean() or np.square(noisy).mean())
-            self.disturb(random, noisy, speech)
-        part = slice(second * SECONDS * self.mixer.rate, (second + 1) * SECONDS * self.mixer.rate)
-        return self.scene[0][part], self.scene[1][part], self.power, begins
+            if not hints.any():
+                self.disturb(random, noisy, speech)
+            self.scene = noisy, speech, hints
+        parts = [np.split(whole, 2)[second] for whole in self.scene]
+        return *parts, self.power, begins
 
     def disturb(self, random, noisy, speech):
         """Now and then somebody blows into the microphone or bumps against
@@ -99,7 +108,7 @@ def long_spectrum(x, size):
                       normalized=False).transpose(1, 2) * math.sqrt(1 / window.square().sum())
 
 
-def objective(net, noisy, speech, ear=0.0, carry=None, power=None):
+def objective(net, noisy, speech, hints=None, ear=0.0, carry=None, power=None):
     """Loss per example, and the parts of it worth watching. `power` is that
     of the speech, if the examples are parts of something longer: somebody may
     be silent in one of them."""
@@ -109,7 +118,7 @@ def objective(net, noisy, speech, ear=0.0, carry=None, power=None):
         power = torch.where(power > 0, power, noisy.square().mean(1))
     power = power.unsqueeze(1) + 1e-12
     spectrum = network.analyse(noisy)
-    estimate, voice = net(spectrum, carry)
+    estimate, voice = net(spectrum, carry, hints)
     frames = estimate.shape[1]
     scale = 1 / power.sqrt()
     target = network.analyse(speech)[:, :frames]
@@ -130,13 +139,15 @@ def objective(net, noisy, speech, ear=0.0, carry=None, power=None):
     return loss + 0.03 * speaking, loss.detach(), speaking.detach()
 
 
-def snr(net, noisy, speech):
-    """Scale-invariant SNR of the output, for the log."""
-    estimate, _ = net(network.analyse(noisy))
+def measures(net, noisy, speech, hints):
+    """For the log: the scale-invariant SNR of the output, and by how many dB
+    it is quieter than the input."""
+    estimate, _ = net(network.analyse(noisy), None, hints)
     samples = (estimate.shape[1] - 1) * network.HOP
-    heard, wanted = network.synthesise(estimate)[:, :samples], speech[:, :samples]
+    heard, wanted, noisy = network.synthesise(estimate)[:, :samples], speech[:, :samples], noisy[:, :samples]
     part = (heard * wanted).sum(1, keepdim=True) / (wanted.square().sum(1, keepdim=True) + 1e-9) * wanted
-    return 10 * torch.log10(part.square().sum(1) / ((heard - part).square().sum(1) + 1e-12) + 1e-9)
+    ratio = 10 * torch.log10(part.square().sum(1) / ((heard - part).square().sum(1) + 1e-12) + 1e-9)
+    return ratio, 10 * torch.log10((noisy.square().sum(1) + 1e-9) / (heard.square().sum(1) + 1e-9))
 
 
 def rate(step, steps, peak):
@@ -199,13 +210,14 @@ def run(rank, options):
     torch.manual_seed(options.seed)
     net = network.Suppressor(**settings)
     parameters = list(net.parameters())
-    matrices = [p for name, p in net.named_parameters() if name.endswith(("weight", "down", "up"))]
+    matrices = [p for name, p in net.named_parameters() if name.endswith(("weight", "down", "up", "hear"))]
     others = [p for p in parameters if not any(p is matrix for matrix in matrices)]
     optimisers = [Muon(matrices), torch.optim.AdamW(others, betas=(0.9, 0.98), weight_decay=0.0, foreach=True)]
     smooth = [p.detach().clone() for p in parameters]
     step = 0
     if options.start:
-        net.load_state_dict(torch.load(options.start, weights_only=True)["net"])
+        # An older network may not know of echoes yet.
+        net.load_state_dict({"hear": net.hear, **torch.load(options.start, weights_only=True)["net"]})
         smooth = [p.detach().clone() for p in parameters]
     checkpoint = options.run / "checkpoint.pt"
     if checkpoint.exists():
@@ -217,7 +229,7 @@ def run(rank, options):
         smooth = [value.clone() for value in state["net"].values()]
     names = [name for name, _ in net.named_parameters()]
     mixer = Mixer(options.store, seconds=2 * SECONDS)
-    streams = [Stream(mixer, options.seed, rank * options.batch + i) for i in range(options.batch)]
+    streams = [Stream(mixer, options.seed, rank * options.batch + i, options.echo) for i in range(options.batch)]
     carry = net.nothing(options.batch)
 
     def save():
@@ -229,27 +241,36 @@ def run(rank, options):
             os.replace(checkpoint.with_suffix(".new"), checkpoint)
 
     share = range(rank, VALIDATION, workers)
-    held_out = Mixer(options.store, held_out=True).batch([[7, 7, i] for i in share])
+    judge = Mixer(options.store, held_out=True)
+    scenes = [judge.example([7, 7, i]) for i in share]
+    held_out = {"": [(*scene, np.zeros((SECONDS * 100, 2, network.BINS), np.float32)) for scene in scenes]}
+    if options.echo:
+        echo = Echo(judge)
+        held_out["echo_"] = [echo.add(np.random.default_rng([7, 8, i]), *scene) for i, scene in zip(share, scenes)]
+    held_out = {name: [torch.from_numpy(np.stack(part)) for part in zip(*all)] for name, all in held_out.items()}
 
     def validate():
         current = [p.detach().clone() for p in parameters]
-        totals = torch.zeros(4)
+        found = {}
         with torch.no_grad():
             for p, value in zip(parameters, smooth):
                 p.copy_(value)
-            for i in range(0, len(share), 8):
-                noisy, speech = (torch.from_numpy(part[i:i + 8]) for part in held_out)
-                _, loss, speaking = objective(net, noisy, speech, options.ear)
-                there = speech.square().sum(1) > 0
-                gain = (snr(net, noisy, speech))[there]
-                totals += torch.tensor([loss.sum(), speaking.sum(), gain.sum(), there.sum()])
+            for name, whole in held_out.items():
+                totals = torch.zeros(6)
+                for noisy, speech, hints in zip(*(part.split(8) for part in whole)):
+                    _, loss, speaking = objective(net, noisy, speech, hints, options.ear)
+                    there = speech.square().sum(1) > 0
+                    ratio, quieter = measures(net, noisy, speech, hints)
+                    totals += torch.tensor([loss.sum(), speaking.sum(), ratio[there].sum(), there.sum(),
+                                            quieter[~there].sum(), (~there).sum()])
+                average([totals], workers)
+                found |= {f"{name}validation": round(float(totals[0]) * workers / VALIDATION, 5),
+                          f"{name}voice": round(float(totals[1]) * workers / VALIDATION, 4),
+                          f"{name}si_snr": round(float(totals[2] / totals[3]), 3),
+                          f"{name}silenced": round(float(totals[4] / totals[5]), 2)}
             for p, value in zip(parameters, current):
                 p.copy_(value)
-        if workers > 1:
-            torch.distributed.all_reduce(totals)
-        return {"validation": round(float(totals[0]) / VALIDATION, 5),
-                "voice": round(float(totals[1]) / VALIDATION, 4),
-                "si_snr": round(float(totals[2] / totals[3]), 3)}
+        return found
 
     began, seen, total = time.time(), 0, torch.zeros(1)
     while step < options.steps:
@@ -257,14 +278,14 @@ def run(rank, options):
         for optimiser in optimisers:
             for group in optimiser.param_groups:
                 group["lr"] = lr
-        noisy, speech, power, begins = zip(*(stream.example(step) for stream in streams))
-        noisy, speech = (torch.from_numpy(np.stack(part)) for part in (noisy, speech))
+        noisy, speech, hints, power, begins = zip(*(stream.example(step) for stream in streams))
+        noisy, speech, hints = (torch.from_numpy(np.stack(part)) for part in (noisy, speech, hints))
         carry[torch.tensor(begins)] = 0
         net.zero_grad(set_to_none=False)
         # In pieces, which fit the cache of a processor better.
-        for noise, voice, memory, level in zip(*(whole.split(options.piece) for whole in (
-                noisy, speech, carry, torch.tensor(power)))):
-            loss, plain, _ = objective(net, noise, voice, options.ear, memory, level)
+        for noise, voice, hint, memory, level in zip(*(whole.split(options.piece) for whole in (
+                noisy, speech, hints, carry, torch.tensor(power)))):
+            loss, plain, _ = objective(net, noise, voice, hint, options.ear, memory, level)
             (loss.sum() / options.batch).backward()
             total += plain.sum() / options.batch
         average([p.grad for p in parameters], workers)
@@ -306,6 +327,7 @@ def main():
     parser.add_argument("--piece", type=int, default=2, help="examples worked on at a time")
     parser.add_argument("--ear", type=float, default=0.0,
                         help="how much more low frequencies count than high ones, 0 to 1")
+    parser.add_argument("--echo", type=float, default=0.0, help="how many of the scenes have a loudspeaker")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--threads", type=int, default=1, help="threads per worker")
     parser.add_argument("--rate", type=float, default=4e-3)

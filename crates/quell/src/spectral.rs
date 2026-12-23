@@ -272,7 +272,6 @@ impl StatSuppressor {
     /// Raw noise power estimate per bin; multiply by [`NOISE_BIAS`] for the
     /// unbiased noise power.
     #[inline(always)]
-    #[allow(dead_code)]
     pub(crate) fn noise(&self) -> &[f32] {
         &self.state[..self.bins]
     }
@@ -430,15 +429,25 @@ impl StatSuppressor {
     #[cfg(test)]
     pub(crate) fn update(&mut self, power: &[f32], gain: &mut [f32], scratch: &mut [f32]) -> f32 {
         self.observe(power);
-        self.gains(power, gain, scratch)
+        self.gains::<false>(power, &[], gain, scratch)
     }
 
     /// Write the suppression gain of each bin for the frame of bin powers
     /// that [`observe`](Self::observe) just took in. Returns the
     /// power-weighted probability that the frame holds speech. `scratch`
     /// lends [`scratch_len`] floats.
+    ///
+    /// With `ECHO`, `echo` is the power that an echo has in each bin. It is
+    /// treated as noise, but unlike noise it is not left in place at a lower
+    /// level: it goes down to where the noise ends up.
     #[inline(always)]
-    pub(crate) fn gains(&mut self, power: &[f32], gain: &mut [f32], scratch: &mut [f32]) -> f32 {
+    pub(crate) fn gains<const ECHO: bool>(
+        &mut self,
+        power: &[f32],
+        echo: &[f32],
+        gain: &mut [f32],
+        scratch: &mut [f32],
+    ) -> f32 {
         let n = self.bins;
         let w = GLOBAL_HALF_WIDTH;
         let lo = DECISION_LOW_BIN.min(n - 1);
@@ -446,6 +455,7 @@ impl StatSuppressor {
 
         let power = &power[..n];
         let gain = &mut gain[..n];
+        let echo = &echo[..if ECHO { n } else { 0 }];
         let (prob, scratch) = scratch.split_at_mut(n);
         let (global, scratch) = scratch.split_at_mut(n);
         let padded = &mut scratch[..n + 2 * w];
@@ -499,7 +509,14 @@ impl StatSuppressor {
             (self.floor, self.ln_floor)
         };
         for k in 0..n {
-            let inv = 1.0 / (NOISE_BIAS * noise[k]);
+            let steady = NOISE_BIAS * noise[k];
+            let (inv, floor, ln_floor) = if ECHO {
+                let inv = 1.0 / (steady + echo[k]);
+                let ln_floor = ln_floor + 0.5 * ln(steady * inv);
+                (inv, exp(ln_floor), ln_floor)
+            } else {
+                (1.0 / steady, floor, ln_floor)
+            };
             let gamma = power[k] * inv;
             let xi =
                 (DD_ALPHA * clean[k] * inv + (1.0 - DD_ALPHA) * (gamma - 1.0).max(0.0)).max(XI_MIN);

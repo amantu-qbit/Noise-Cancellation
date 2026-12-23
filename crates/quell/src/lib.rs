@@ -1,10 +1,13 @@
 //! # Quell
 //!
-//! A real-time noise cancellation engine.
+//! A real-time engine that takes noise and echo out of a microphone.
 //!
 //! * **Two models** – a neural one that removes most kinds of noise, though
 //!   not other voices, and a statistical one that removes steady noise for a
 //!   fraction of the work; see [`Model`].
+//! * **Echo cancellation** – what a loudspeaker plays into the microphone is
+//!   taken out, wherever the engine is told what that is; see
+//!   [`Denoiser::play`].
 //! * **Low latency** – 10 ms frames, 20 ms of delay, or 10 ms with the
 //!   statistical model.
 //! * **Cheap** – a frame takes microseconds on one core, with no heap
@@ -37,8 +40,10 @@
 #![allow(clippy::manual_clamp)]
 
 mod denoiser;
+mod echo;
 pub mod fastmath;
 pub mod fft;
+mod lanes;
 mod neural;
 pub mod pcm;
 mod simd;
@@ -46,6 +51,8 @@ mod spectral;
 pub mod stft;
 mod stream;
 pub mod synth;
+#[doc(hidden)]
+pub mod training;
 pub mod wav;
 
 pub use denoiser::{simd_backend, Config, Denoiser, FrameInfo, Model};

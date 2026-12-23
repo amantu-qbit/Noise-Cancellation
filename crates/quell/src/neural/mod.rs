@@ -13,6 +13,11 @@
 //! 3. turns the numbers of each band into a short complex filter for every
 //!    frequency in it, over the frame itself and its two neighbours.
 //!
+//! Where an echo has been taken out of the microphone before
+//! ([`crate::echo`]), the first step also reads how loud the echo was and
+//! how loud the signal is that it stems from, and the network removes what
+//! is left of it.
+//!
 //! The third step needs the frame after the one it filters, which adds 10 ms
 //! to the delay. What lies above 8 kHz is lowered in a few wide bands, see
 //! [`above`].
@@ -23,13 +28,13 @@
 
 mod above;
 mod kernels;
-mod lanes;
 mod weights;
 
+use crate::echo::{Hints, Through};
 use crate::fastmath::sigmoid;
+use crate::lanes::{sigmoids, Lanes};
 use above::Above;
 use kernels::{apply, multiply, Onto, View};
-use lanes::{sigmoids, Lanes};
 pub(crate) use weights::Weights;
 
 /// Frequencies the network filters: 50 Hz to 8 kHz. Bin 0 counts for the
@@ -96,6 +101,9 @@ pub(crate) struct NeuralSuppressor {
     /// has seen.
     level: f32,
     frames: u32,
+    /// The same for the signal that an echo stems from.
+    played_level: f32,
+    played_frames: u32,
 }
 
 /// Which compiled variant of the network runs on this processor.
@@ -127,10 +135,11 @@ struct Scratch {
 }
 
 impl NeuralSuppressor {
-    /// `bins` counts the bins of a frame, whatever its sample rate.
-    pub(crate) fn new(bins: usize, floor_gain: f32, kernel: Kernel) -> Self {
+    /// `bins` counts the bins of a frame, whatever its sample rate. With
+    /// `echo` it is the network that knows what to do with hints about one.
+    pub(crate) fn new(bins: usize, floor_gain: f32, kernel: Kernel, echo: bool) -> Self {
         Self {
-            weights: Weights::built_in(),
+            weights: Weights::built_in(echo),
             kernel,
             memory: vec![0.0; BLOCKS * BANDS * DIM].into_boxed_slice(),
             past: Box::new([[0.0; SPAN]; 4]),
@@ -140,11 +149,23 @@ impl NeuralSuppressor {
             quiet: TAPS,
             level: 0.0,
             frames: 0,
+            played_level: 0.0,
+            played_frames: 0,
         }
     }
 
     pub(crate) fn set_kernel(&mut self, kernel: Kernel) {
         self.kernel = kernel;
+    }
+
+    /// Go over to the network that knows of echoes, or back. What the one
+    /// remembers means nothing to the other.
+    pub(crate) fn set_echo(&mut self, echo: bool) {
+        self.weights = Weights::built_in(echo);
+        self.memory.fill(0.0);
+        if let Some(above) = &mut self.above {
+            above.forget();
+        }
     }
 
     pub(crate) fn set_floor_gain(&mut self, floor_gain: f32) {
@@ -160,6 +181,8 @@ impl NeuralSuppressor {
         self.memory.fill(0.0);
         self.level = 0.0;
         self.frames = 0;
+        self.played_level = 0.0;
+        self.played_frames = 0;
     }
 
     /// Forget the frames that are still to come out, but not what the
@@ -176,48 +199,81 @@ impl NeuralSuppressor {
     /// frame before it. Returns the probability that somebody is speaking.
     ///
     /// The network has no filter for bin 0, so of that only the part is left
-    /// that is always let through. While the input is silent the network
-    /// rests.
-    pub(crate) fn process(&mut self, re: &mut [f32], im: &mut [f32], silent: bool) -> f32 {
+    /// that is always let through; `through` says how much of it may be let
+    /// through in the frame that comes out. While the input is silent the
+    /// network rests. `hints` are there if there may be an echo in the frame
+    /// that goes in.
+    pub(crate) fn process(
+        &mut self,
+        re: &mut [f32],
+        im: &mut [f32],
+        silent: bool,
+        hints: Option<&Hints>,
+        through: &Through,
+    ) -> f32 {
         self.quiet = if silent {
             (self.quiet + 1).min(TAPS)
         } else {
             0
         };
         match self.kernel {
-            Kernel::Base => self.process_base(re, im),
+            Kernel::Base => self.process_base(re, im, hints, through),
             #[cfg(target_arch = "x86_64")]
             // SAFETY: this variant is only chosen on processors with AVX2
             // and FMA.
-            Kernel::Avx2 => unsafe { self.process_avx2(re, im) },
+            Kernel::Avx2 => unsafe { self.process_avx2(re, im, hints, through) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: this variant is only chosen on processors with AVX-512.
-            Kernel::Avx512 => unsafe { self.process_avx512(re, im) },
+            Kernel::Avx512 => unsafe { self.process_avx512(re, im, hints, through) },
         }
     }
 
     #[inline(never)]
-    fn process_base(&mut self, re: &mut [f32], im: &mut [f32]) -> f32 {
+    fn process_base(
+        &mut self,
+        re: &mut [f32],
+        im: &mut [f32],
+        hints: Option<&Hints>,
+        through: &Through,
+    ) -> f32 {
         // SAFETY: four lanes work on every processor.
-        unsafe { self.run::<crate::simd::V4>(re, im) }
+        unsafe { self.run::<crate::simd::V4>(re, im, hints, through) }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn process_avx2(&mut self, re: &mut [f32], im: &mut [f32]) -> f32 {
-        self.run::<lanes::V8>(re, im)
+    unsafe fn process_avx2(
+        &mut self,
+        re: &mut [f32],
+        im: &mut [f32],
+        hints: Option<&Hints>,
+        through: &Through,
+    ) -> f32 {
+        self.run::<crate::lanes::V8>(re, im, hints, through)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx2,fma")]
-    unsafe fn process_avx512(&mut self, re: &mut [f32], im: &mut [f32]) -> f32 {
-        self.run::<lanes::V16>(re, im)
+    unsafe fn process_avx512(
+        &mut self,
+        re: &mut [f32],
+        im: &mut [f32],
+        hints: Option<&Hints>,
+        through: &Through,
+    ) -> f32 {
+        self.run::<crate::lanes::V16>(re, im, hints, through)
     }
 
     /// # Safety
     /// The processor must have the instructions of `S`.
     #[inline(always)]
-    unsafe fn run<S: Lanes>(&mut self, re: &mut [f32], im: &mut [f32]) -> f32 {
+    unsafe fn run<S: Lanes>(
+        &mut self,
+        re: &mut [f32],
+        im: &mut [f32],
+        hints: Option<&Hints>,
+        through: &Through,
+    ) -> f32 {
         let mut scratch = Scratch {
             x: [0.0; BANDS * DIM],
             scaled: [0.0; BANDS * DIM],
@@ -250,7 +306,14 @@ impl NeuralSuppressor {
         let (high_re, high_im) = (&mut re[present..], &mut im[present..]);
         if self.quiet < TAPS {
             self.read::<S>(now_re, now_im, features);
-            encode::<S>(self.weights, features, x);
+            // SAFETY: there are as many of them.
+            let bias = std::slice::from_raw_parts(self.weights.encode_bias(), x.len());
+            x.copy_from_slice(bias);
+            encode::<S, 3>(self.weights.encode(), features, x);
+            if let Some(hints) = hints {
+                self.read_hints::<S>(hints, features);
+                encode::<S, 2>(self.weights.hear(), features, x);
+            }
             for block in 0..BLOCKS {
                 unit::<S>(x, scaled);
                 mix::<S>(self.weights, block, x, scaled, hidden);
@@ -291,10 +354,12 @@ impl NeuralSuppressor {
         }
         let floor = self.floor_gain;
         if let Some(above) = &mut self.above {
+            let floor = floor * through.above;
             above.filter(high_re, high_im, &gains.map(|g| g + floor * (1.0 - g)));
         }
         if floor > 0.0 {
             for k in 0..present {
+                let floor = floor * through.bins[k];
                 out_re[k] += floor * (self.past[newer][k] - out_re[k]);
                 out_im[k] += floor * (self.past[newer + 1][k] - out_im[k]);
             }
@@ -322,11 +387,7 @@ impl NeuralSuppressor {
             let power = r.mul(r).add(i.mul(i)).mul_add(scale, silence);
             power.sqrt().sqrt().sqrt().store(root.as_mut_ptr().add(k));
         }
-        let mean = crate::spectral::sum(&root[..BINS + 1]) / (BINS + 1) as f32;
-        if self.frames == 0 || mean > QUIET {
-            self.frames = self.frames.saturating_add(1);
-            self.level += (mean - self.level) * (1.0 / self.frames as f32).max(LEVEL_RATE);
-        }
+        follow(&mut self.level, &mut self.frames, root);
         let level = S::splat(1.0 / self.level);
         let turn = S::splat(INPUT_SCALE.sqrt());
         for k in (0..SPAN).step_by(S::N) {
@@ -341,6 +402,49 @@ impl NeuralSuppressor {
                 .mul(factor)
                 .store(turned_im.as_mut_ptr().add(k));
         }
+    }
+
+    /// Compress the hints as well, such that nothing is zero. The echo is
+    /// measured against the usual level of the microphone, the signal it
+    /// stems from against its own.
+    #[inline(always)]
+    unsafe fn read_hints<S: Lanes>(&mut self, hints: &Hints, features: &mut [f32; 3 * STRIDE]) {
+        let (scale, silence) = (S::splat(INPUT_SCALE), S::splat(SILENCE));
+        for (power, root) in [&hints.echo, &hints.played]
+            .into_iter()
+            .zip(features.as_chunks_mut::<STRIDE>().0)
+        {
+            for k in (0..SPAN).step_by(S::N) {
+                let power = S::load(power.as_ptr().add(k)).mul_add(scale, silence);
+                power.sqrt().sqrt().sqrt().store(root.as_mut_ptr().add(k));
+            }
+        }
+        follow(
+            &mut self.played_level,
+            &mut self.played_frames,
+            &features[STRIDE..],
+        );
+        let nothing = S::splat(SILENCE.sqrt().sqrt().sqrt());
+        for (level, root) in [self.level, self.played_level.max(QUIET)]
+            .into_iter()
+            .zip(features.as_chunks_mut::<STRIDE>().0)
+        {
+            let factor = S::splat(1.0 / level);
+            for k in (0..SPAN).step_by(S::N) {
+                let at = root.as_mut_ptr().add(k);
+                S::load(at).sub(nothing).mul(factor).store(at);
+            }
+        }
+    }
+}
+
+/// Bring a usual level up to date with the magnitudes of a frame.
+#[inline(always)]
+fn follow(level: &mut f32, frames: &mut u32, root: &[f32]) {
+    let mean = crate::spectral::sum(&root[..BINS + 1]) / (BINS + 1) as f32;
+    if *frames == 0 || mean > QUIET {
+        *frames = frames.saturating_add(1);
+        *level += (mean - *level) * (1.0 / *frames as f32).max(LEVEL_RATE);
     }
 }
 
@@ -373,23 +477,27 @@ const fn decoded(band: usize) -> usize {
 
 type Numbers = [f32; BANDS * DIM];
 
+/// Add to the numbers of each band what the first `PLANES` planes of the
+/// features say about it.
 #[inline(always)]
-unsafe fn encode<S: Lanes>(weights: &Weights, features: &[f32; 3 * STRIDE], x: &mut Numbers) {
-    let mut at = weights.encode();
-    let bias = weights.encode_bias();
+unsafe fn encode<S: Lanes, const PLANES: usize>(
+    mut at: *const f32,
+    features: &[f32; 3 * STRIDE],
+    x: &mut Numbers,
+) {
     for band in 0..BANDS {
         let (from, to) = READS[band];
         let count = to - from;
         // Copies of a fixed length are a single move; what they bring along
         // is overwritten or not read.
         let mut input = [0.0f32; 3 * 16];
-        for part in 0..3 {
+        for part in 0..PLANES {
             let source: &[f32; 16] = &*features.as_ptr().add(part * STRIDE + from).cast();
             *input.as_mut_ptr().add(part * count).cast() = *source;
         }
-        let input = &input[..3 * count];
-        let out = x.as_mut_ptr().add(band * DIM);
-        apply::<S>(input, DIM, at, bias.add(band * DIM), out);
+        let input = &input[..PLANES * count];
+        let sum = x.as_mut_ptr().add(band * DIM);
+        apply::<S>(input, DIM, at, sum, sum);
         at = at.add(input.len() * DIM);
     }
 }
@@ -545,6 +653,7 @@ unsafe fn decode<S: Lanes>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::echo::{EchoCanceller, Task};
     use crate::stft::{Plan, Stft};
     use crate::wav;
 
@@ -552,9 +661,10 @@ mod tests {
     const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
 
     fn kernels() -> Vec<Kernel> {
-        let mut all = vec![Kernel::Base];
+        let all = vec![Kernel::Base];
         #[cfg(target_arch = "x86_64")]
-        {
+        let all = {
+            let mut all = all;
             if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
             {
@@ -563,7 +673,8 @@ mod tests {
             if std::arch::is_x86_feature_detected!("avx512f") {
                 all.push(Kernel::Avx512);
             }
-        }
+            all
+        };
         all
     }
 
@@ -586,7 +697,7 @@ mod tests {
         for kernel in kernels() {
             let run = |rests: bool| {
                 let mut stft = Stft::new(plan.clone());
-                let mut net = NeuralSuppressor::new(plan.bins(), 0.0, kernel);
+                let mut net = NeuralSuppressor::new(plan.bins(), 0.0, kernel, false);
                 let mut scratch = vec![0.0; plan.scratch_len()];
                 let mut frames = Vec::new();
                 for frame in 0..53 {
@@ -595,7 +706,7 @@ mod tests {
                     let samples = sound.chunks_exact(hop).nth(frame).unwrap_or(&silence);
                     stft.analyze(samples, &mut re, &mut im, &mut scratch);
                     // The window reaches back into the last hop of sound.
-                    net.process(&mut re, &mut im, rests && frame > 50);
+                    net.process(&mut re, &mut im, rests && frame > 50, None, &Through::ALL);
                     frames.push((re, im));
                 }
                 frames
@@ -607,44 +718,105 @@ mod tests {
         }
     }
 
-    /// `training/export.py` wrote down what PyTorch computes with the same
-    /// weights, for a recording at 16 kHz and one at 48 kHz.
+    /// What `training/export.py` wrote down for a recording: the samples that
+    /// PyTorch computes with the same weights, and the voice activity.
+    fn expected(name: &str) -> (Vec<f32>, Vec<f32>) {
+        let (_, samples) = wav::read_file(format!("{DATA}/{name}_expected.wav")).unwrap();
+        let voice = std::fs::read(format!("{DATA}/{name}_expected.voice")).unwrap();
+        let voice = voice.as_chunks().0.iter();
+        (samples, voice.map(|&b| f32::from_le_bytes(b)).collect())
+    }
+
+    /// A stream through the engine: the samples and the voice activity. Where
+    /// a loudspeaker plays, its echo is taken out first.
+    fn compute(
+        kernel: Kernel,
+        rate: u32,
+        heard: &[f32],
+        played: Option<&[f32]>,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let plan = Plan::get(rate).unwrap();
+        let hop = plan.hop();
+        let mut stft = Stft::new(plan.clone());
+        let mut canceller = EchoCanceller::new(plan.clone(), kernel);
+        let mut net = NeuralSuppressor::new(plan.bins(), 0.0, kernel, played.is_some());
+        let (mut re, mut im) = (vec![0.0; plan.bins()], vec![0.0; plan.bins()]);
+        let mut scratch = vec![0.0; plan.scratch_len()];
+        let (mut left, mut out) = (vec![0.0; hop], vec![0.0; hop]);
+        let (mut output, mut voice) = (Vec::new(), Vec::new());
+        for (i, heard) in heard.chunks_exact(hop).enumerate() {
+            let mut hints = None;
+            left.copy_from_slice(heard);
+            if let Some(played) = played {
+                let task = Task::Listen(&played[i * hop..][..hop]);
+                canceller.process(task, &mut re, &mut im, &mut scratch);
+                let hints = hints.insert(Hints::NONE);
+                let out = &mut left;
+                let task = Task::Cancel { heard, out, hints };
+                canceller.process(task, &mut re, &mut im, &mut scratch);
+            }
+            stft.analyze(&left, &mut re, &mut im, &mut scratch);
+            let speech = net.process(&mut re, &mut im, false, hints.as_ref(), &Through::ALL);
+            voice.push(speech);
+            stft.synthesize(&re, &im, &mut out, &mut scratch);
+            output.extend_from_slice(&out);
+        }
+        // The engine is two frames late: one for the overlap, one for the
+        // frame that the network looks ahead.
+        output.drain(..2 * hop);
+        voice.remove(0);
+        (output, voice)
+    }
+
     #[test]
     fn every_kernel_computes_what_the_training_code_computes() {
         for name in ["typing", "wide"] {
             let (spec, input) = wav::read_file(format!("{DATA}/{name}_noisy.wav")).unwrap();
-            let (_, want) = wav::read_file(format!("{DATA}/{name}_expected.wav")).unwrap();
-            let want_voice: Vec<f32> = std::fs::read(format!("{DATA}/{name}_expected.voice"))
-                .unwrap()
-                .as_chunks()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b))
-                .collect();
+            let (want, want_voice) = expected(name);
             for kernel in kernels() {
-                let plan = Plan::get(spec.sample_rate).unwrap();
-                let hop = plan.hop();
-                let mut stft = Stft::new(plan.clone());
-                let mut net = NeuralSuppressor::new(plan.bins(), 0.0, kernel);
-                let (mut re, mut im) = (vec![0.0; plan.bins()], vec![0.0; plan.bins()]);
-                let mut scratch = vec![0.0; plan.scratch_len()];
-                let (mut output, mut voice) = (Vec::new(), Vec::new());
-                for frame in input.chunks_exact(hop) {
-                    stft.analyze(frame, &mut re, &mut im, &mut scratch);
-                    voice.push(net.process(&mut re, &mut im, false));
-                    let mut out = vec![0.0f32; hop];
-                    stft.synthesize(&re, &im, &mut out, &mut scratch);
-                    output.extend(out);
-                }
-                // The engine is two frames late: one for the overlap, one
-                // for the frame that the network looks ahead. What it has
-                // not put out yet is not compared.
-                let output = &output[2 * hop..];
-                let samples = worst(output, &want[..output.len()]);
-                let voices = worst(&voice[1..], &want_voice);
+                let (output, voice) = compute(kernel, spec.sample_rate, &input, None);
+                // What the engine has not put out yet is not compared.
+                let samples = worst(&output, &want[..output.len()]);
+                let voices = worst(&voice, &want_voice);
                 println!("{name}, {kernel:?}: samples {samples:.1e}, voice {voices:.1e}");
                 assert!(samples < 1e-4, "{name}, {kernel:?}: {samples:e}");
                 assert!(voices < 1e-4, "{name}, {kernel:?}: {voices:e}");
+            }
+        }
+    }
+
+    /// The same with a loudspeaker that says the sentence backwards, twice.
+    /// The second time somebody talks as well. This checks that the network
+    /// gets the hints about the echo as it has got to know them.
+    #[test]
+    fn every_kernel_computes_what_the_training_code_computes_of_an_echo() {
+        let read = |name| wav::read_file(format!("{DATA}/{name}.wav")).unwrap().1;
+        let wide = read("wide_noisy")[..19_200].to_vec();
+        for (name, rate, noisy, clean) in [
+            ("echo", 16_000, read("typing_noisy"), read("typing_clean")),
+            ("wide_echo", 48_000, wide.clone(), wide),
+        ] {
+            let backwards = clean.iter().rev().copied();
+            let played: Vec<f32> = backwards.clone().chain(backwards).collect();
+            let mut heard = vec![0.0; played.len()];
+            for (later, strength) in [(600, 0.5), (713, -0.25), (1130, 0.125), (1900, 0.0625)] {
+                for (heard, &x) in heard[later..].iter_mut().zip(&played) {
+                    *heard += strength * x;
+                }
+            }
+            for (heard, &x) in heard[noisy.len()..].iter_mut().zip(&noisy) {
+                *heard += x;
+            }
+            let (want, want_voice) = expected(name);
+            for kernel in kernels() {
+                let (output, voice) = compute(kernel, rate, &heard, Some(&played));
+                let samples = worst(&output, &want[..output.len()]);
+                let voices = worst(&voice, &want_voice);
+                println!("{name}, {kernel:?}: samples {samples:.1e}, voice {voices:.1e}");
+                // Learning from its own mistakes, the canceller makes more of
+                // the last digit.
+                assert!(samples < 1e-3, "{name}, {kernel:?}: {samples:e}");
+                assert!(voices < 1e-2, "{name}, {kernel:?}: {voices:e}");
             }
         }
     }

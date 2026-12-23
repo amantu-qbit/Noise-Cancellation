@@ -5,8 +5,9 @@
 Whatever the sample rate, the network reads and filters the spectrum up to
 8 kHz. What lies above is lowered in eight bands. This small network says by
 how much, from the levels of those bands and from what the large one knows
-about its highest bands. It is trained last, on audio at 48 kHz, while the
-large one stays as it is. The result goes to `above.pt` next to the
+about its highest bands. Nothing up there has been taken out of an echo, but
+the large one knows that there is one. It is trained last, on audio at 48 kHz,
+while the large one stays as it is. The result goes to `above.pt` next to the
 checkpoint.
 """
 
@@ -26,11 +27,13 @@ from train import MEMORY
 if __name__ == "__main__" and "GLIBC_TUNABLES" not in os.environ:
     os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, **MEMORY})
 
+import numpy as np
 import torch
 from torch import nn
 
 import model as network
 from data import SECONDS, Mixer
+from echo import Echo
 from evaluate import load
 from kernels import distance
 from train import hearing
@@ -71,12 +74,12 @@ class Above(nn.Module):
         return torch.sigmoid(x @ self.out + self.out_bias)[:, 1:]
 
 
-def read(net, mixed, carry=None):
+def read(net, mixed, hints=None, carry=None):
     """What the small network is told, from spectra at 48 kHz."""
     low, high = mixed[..., :network.BINS], mixed[..., network.BINS:]
     carry = net.nothing(len(mixed)) if carry is None else carry
     _, level = network.loudness(low, carry[:, :2].clone())
-    known = net.understand(low, carry)[:, -READS:].permute(0, 2, 1, 3).flatten(2)
+    known = net.understand(low, carry, hints)[:, -READS:].permute(0, 2, 1, 3).flatten(2)
     power = (high.real.square() + high.imag.square()) / network.HOP
     levels = torch.stack([band.mean(-1) for band in power.split(WIDTHS, -1)], -1)
     return (levels + network.SILENCE) ** 0.125 / level, known
@@ -94,10 +97,10 @@ def loss(mixed, speech, gains, power):
                     weight / weight.mean())
 
 
-def rule(net, mixed):
+def rule(net, mixed, hints):
     """What to do without this network: lower all of it as much as the large
     one lowers 5 to 8 kHz."""
-    out, _ = net(mixed[..., :network.BINS])
+    out, _ = net(mixed[..., :network.BINS], None, hints)
     before, after = (x[..., 100:network.BINS].abs().square().sum(-1, keepdim=True)
                      for x in (mixed[:, :-1], out))
     return (after / (before + 1e-20)).sqrt().clamp(max=1).expand(-1, -1, len(WIDTHS))
@@ -112,19 +115,29 @@ def start(folder, held_out, seconds):
     MIXER = Mixer(folder, held_out, RATE, seconds)
 
 
-def examples(seeds):
-    noisy, speech = map(torch.from_numpy, MIXER.batch(seeds))
+def examples(seeds, share):
+    """Scenes, `share` of them with a loudspeaker: what the network hears, the
+    speech, the hints of the canceller and the power of the speech."""
+    scenes = []
+    for seed in seeds:
+        noisy, speech = MIXER.example(seed)
+        hints = np.zeros((len(noisy) // HOP, 2, network.BINS), np.float32)
+        random = np.random.default_rng([*seed, 3])
+        if random.random() < share:
+            noisy, speech, hints = Echo(MIXER).add(random, noisy, speech)
+        scenes.append((noisy, speech, hints))
+    noisy, speech, hints = (torch.from_numpy(np.stack(part)) for part in zip(*scenes))
     power = speech.square().mean(1)
     power = torch.where(power > 0, power, noisy.square().mean(1)) + 1e-12
-    return network.analyse(noisy, HOP).numpy(), network.analyse(speech, HOP).numpy(), power.numpy()
+    return tuple(part.numpy() for part in (network.analyse(noisy, HOP), network.analyse(speech, HOP), hints, power))
 
 
-def ahead(pool, seeds, count=8):
+def ahead(pool, seeds, share, count=8):
     """Examples in order, of which no more than `count` are made in advance."""
-    waiting = collections.deque(pool.apply_async(examples, (s,)) for s in itertools.islice(seeds, count))
+    waiting = collections.deque(pool.apply_async(examples, (s, share)) for s in itertools.islice(seeds, count))
     while waiting:
         part = waiting.popleft().get()
-        waiting.extend(pool.apply_async(examples, (s,)) for s in itertools.islice(seeds, 1))
+        waiting.extend(pool.apply_async(examples, (s, share)) for s in itertools.islice(seeds, 1))
         yield part
 
 
@@ -135,6 +148,7 @@ def main():
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--echo", type=float, default=0.0, help="how many of the scenes have a loudspeaker")
     options = parser.parse_args()
     net = load(options.checkpoint)
     torch.set_num_threads(2)
@@ -142,18 +156,20 @@ def main():
     small = Above(net.dim)
     spawn = multiprocessing.get_context("spawn")
 
+    seeds = [[[8, i + k] for k in range(8)] for i in range(0, VALIDATION, 8)]
     with spawn.Pool(options.workers, start, (options.store, True, SECONDS)) as pool:
-        held_out = [tuple(map(torch.from_numpy, part)) for part in
-                    pool.imap(examples, [[[8, i + k] for k in range(8)] for i in range(0, VALIDATION, 8)])]
+        held_out = {name: [tuple(map(torch.from_numpy, part)) for part in
+                           pool.starmap(examples, [(eight, share) for eight in seeds], chunksize=1)]
+                    for name, share in (("validation", 0), ("echo_validation", 1))}
 
     def validate(gains):
         with torch.no_grad():
-            return sum(float(loss(mixed, speech, gains(mixed), power).sum())
-                       for mixed, speech, power in held_out) / VALIDATION
+            return {name: round(sum(float(loss(mixed, speech, gains(mixed, hints), power).sum())
+                                    for mixed, speech, hints, power in parts) / VALIDATION, 5)
+                    for name, parts in held_out.items()}
 
-    for name, gains in (("left as it is", lambda x: torch.ones(*x[:, 1:].shape[:2], len(WIDTHS))),
-                        ("by the rule", lambda x: rule(net, x))):
-        print(f"held-out loss {name}: {validate(gains):.5f}", flush=True)
+    print("left as it is", validate(lambda x, _: torch.ones(*x[:, 1:].shape[:2], len(WIDTHS))), flush=True)
+    print("by the rule", validate(lambda x, hints: rule(net, x, hints)), flush=True)
 
     optimiser = torch.optim.AdamW(small.parameters(), lr=3e-3, weight_decay=0.01)
     plan = torch.optim.lr_scheduler.OneCycleLR(optimiser, 3e-3, options.steps, pct_start=0.1)
@@ -163,15 +179,15 @@ def main():
     carry, memory = net.nothing(options.batch), torch.zeros(options.batch, DIM)
     began, total = time.time(), 0.0
     with spawn.Pool(options.workers, start, (options.store, False, 2 * SECONDS)) as pool:
-        halves = ((part, half) for part in ahead(pool, seeds) for half in (0, 1))
+        halves = ((part, half) for part in ahead(pool, seeds, options.echo) for half in (0, 1))
         for step, (part, half) in enumerate(itertools.islice(halves, options.steps), 1):
-            mixed, speech, power = map(torch.from_numpy, part)
-            mixed, speech = (x.chunk(2, 1)[half] for x in (mixed, speech))
+            mixed, speech, hints, power = map(torch.from_numpy, part)
+            mixed, speech, hints = (x.chunk(2, 1)[half] for x in (mixed, speech, hints))
             if half == 0:
                 begins = torch.rand(options.batch) < 0.4
                 carry[begins], memory[begins] = 0, 0
             with torch.no_grad():
-                told = read(net, mixed, carry)
+                told = read(net, mixed, hints, carry)
             value = loss(mixed, speech, small(*told, memory), power).mean()
             optimiser.zero_grad()
             value.backward()
@@ -181,7 +197,7 @@ def main():
             total += value.item()
             if step % 250 == 0 or step == options.steps:
                 line = {"step": step, "loss": round(total / (step % 250 or 250), 5),
-                        "validation": round(validate(lambda x: small(*read(net, x))), 5),
+                        **validate(lambda x, hints: small(*read(net, x, hints))),
                         "seconds_per_step": round((time.time() - began) / step, 3)}
                 print(json.dumps(line), flush=True)
                 total = 0.0

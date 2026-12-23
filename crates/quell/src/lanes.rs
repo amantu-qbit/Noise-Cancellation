@@ -1,9 +1,9 @@
-//! Vector registers for the network: 16, 8 or 4 floats side by side.
+//! Vector registers for the network and the echo canceller: 16, 8 or 4 floats
+//! side by side.
 //!
-//! The network is a handful of loops that multiply matrices. They are
-//! written once, against the [`Lanes`] trait, and compiled once per
-//! instruction set. All methods are inlined into a caller that has the
-//! instruction set switched on.
+//! Both are a handful of loops that multiply. They are written once, against
+//! the [`Lanes`] trait, and compiled once per instruction set. All methods are
+//! inlined into a caller that has the instruction set switched on.
 
 use crate::simd::V4;
 
@@ -12,8 +12,8 @@ use crate::simd::V4;
 /// # Safety
 /// Every method except the constructors of [`V4`] may use instructions of
 /// the type's instruction set, so values of a type may only be created on a
-/// processor that has it. `load` and `store` touch `N` floats, which need
-/// not be aligned.
+/// processor that has it. `load`, `load_i16` and `store` touch `N` numbers,
+/// which need not be aligned.
 pub(crate) unsafe trait Lanes: Copy {
     /// Floats in a register.
     const N: usize;
@@ -25,6 +25,7 @@ pub(crate) unsafe trait Lanes: Copy {
     const WIDE: usize;
 
     unsafe fn load(from: *const f32) -> Self;
+    unsafe fn load_i16(from: *const i16) -> Self;
     unsafe fn store(self, to: *mut f32);
     unsafe fn splat(x: f32) -> Self;
     unsafe fn add(self, o: Self) -> Self;
@@ -87,6 +88,10 @@ unsafe impl Lanes for V4 {
     #[inline(always)]
     unsafe fn load(from: *const f32) -> Self {
         V4::load(&*from.cast::<[f32; 4]>())
+    }
+    #[inline(always)]
+    unsafe fn load_i16(from: *const i16) -> Self {
+        V4::load_i16(&*from.cast::<[i16; 4]>())
     }
     #[inline(always)]
     unsafe fn store(self, to: *mut f32) {
@@ -163,6 +168,11 @@ mod x86 {
             V8(_mm256_loadu_ps(from))
         }
         #[inline(always)]
+        unsafe fn load_i16(from: *const i16) -> Self {
+            let eight = _mm_loadu_si128(from.cast());
+            V8(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(eight)))
+        }
+        #[inline(always)]
         unsafe fn store(self, to: *mut f32) {
             _mm256_storeu_ps(to, self.0)
         }
@@ -233,6 +243,11 @@ mod x86 {
         #[inline(always)]
         unsafe fn load(from: *const f32) -> Self {
             V16(_mm512_loadu_ps(from))
+        }
+        #[inline(always)]
+        unsafe fn load_i16(from: *const i16) -> Self {
+            let sixteen = _mm256_loadu_si256(from.cast());
+            V16(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(sixteen)))
         }
         #[inline(always)]
         unsafe fn store(self, to: *mut f32) {

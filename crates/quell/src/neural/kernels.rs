@@ -1,6 +1,6 @@
 //! The loops the network spends its time in.
 
-use super::lanes::Lanes;
+use crate::lanes::Lanes;
 
 /// A rectangular view of floats in memory.
 #[derive(Clone, Copy)]

@@ -1,15 +1,17 @@
 # Training the neural model
 
-Everything behind `crates/quell/src/neural/weights.bin`: which recordings, how
-they are mixed, the network, and the steps to make the file again. It was
-trained on four CPU cores; no GPU is needed.
+Everything behind `weights.bin` and `echo.bin` in `crates/quell/src/neural`:
+which recordings, how they are mixed, the network, and the steps to make the
+files again. The first is for streams that only have a microphone, the second
+for those that say what the loudspeakers play as well. Both were trained on
+four CPU cores; no GPU is needed.
 
 ## Steps
 
 About 27 GB of downloads and 17 GB of prepared audio. Python 3.11 or newer
 with `torch`, `numpy`, `scipy`, `soundfile`, `h5py`, `pesq` and `pystoi`;
-`gcc`; and `bsdtar` (Debian and Ubuntu: `libarchive-tools`) for two archives
-that come as RAR.
+`gcc` and `cargo`; and `bsdtar` (Debian and Ubuntu: `libarchive-tools`) for two
+archives that come as RAR.
 
 ```bash
 python download.py data/archives
@@ -28,25 +30,38 @@ of a 2.1 GHz Xeon. The weights in the crate had 54,000, and during the first
 42,000 the recipe still changed, so this is the same recipe but not the very
 same run.
 
+The network for streams with a loudspeaker goes on from there, with an echo in
+every second scene:
+
+```bash
+python train.py data/store runs/echo --workers 4 --batch 2 --start runs/one/checkpoint.pt --rate 2.5e-3 --echo 0.55
+```
+
+The one in the crate had another 40,000 steps, of which the first 18,000 got
+the hints of the canceller at a wrong scale.
+
 The part above 8 kHz is trained last, on a selection of the recordings at
-48 kHz:
+48 kHz, for each of the two:
 
 ```bash
 python prepare.py data/archives data/store48 demand --rate 48000
 python prepare.py data/archives data/store48 voicebank28 --rate 48000 --every 5
 python prepare.py data/archives data/store48 freesound18 --rate 48000 --every 3
 python prepare.py data/archives data/store48 freesound_test --rate 48000 --every 2
+python prepare.py data/archives data/store48 rooms --rate 48000
 ```
 
 ```bash
 python above.py data/store48 runs/one/checkpoint.pt
+python above.py data/store48 runs/echo/checkpoint.pt --echo 0.5
 ```
 
-Write the weights into the engine, with the results that its test compares
+Write the weights into the engine, with the results that its tests compare
 against:
 
 ```bash
 python export.py runs/one/checkpoint.pt ../crates/quell
+python export.py --echo runs/echo/checkpoint.pt ../crates/quell
 ```
 
 Score them, or any program that turns one WAV file into another. If its output
@@ -59,6 +74,40 @@ python evaluate.py data/archives runs/one/checkpoint.pt
 ```bash
 python evaluate.py data/archives "../target/release/quell denoise -q --prime 0 {input} -o {output}" --held-out data/store48 --rate 48000
 ```
+
+## Testing an echo canceller
+
+`echo_test` makes 600 calls of 26 to 46 seconds: thirty kinds, such as a loud
+echo, a hall, a loudspeaker that distorts or clocks that drift, with twenty
+calls each. Then it measures what a program does to them. It needs another
+gigabyte of downloads, `onnxruntime`, and an hour or so per program:
+
+```bash
+python download.py data/archives echo_test
+```
+
+```bash
+python echo_test/evaluate.py data/archives data/store "../target/release/quell denoise -q --prime 0 -l {far} {mic} -o {out}" --save quell.jsonl
+```
+
+```bash
+python echo_test/evaluate.py --report quell.jsonl
+```
+
+`calls.py` says how the calls are made, `measures.py` what the figures mean.
+Nothing in them has been heard in training: the voices, the music and the noise
+are those that were kept apart, and the rooms come from two collections that
+are used for nothing else:
+
+- the [ACE corpus](https://zenodo.org/records/6257551) by James Eaton, Nikolay
+  D. Gaubitch, Alastair H. Moore and Patrick A. Naylor, CC BY 4.0;
+- the [spatial room impulse responses of Ilmenau](https://zenodo.org/records/6541444)
+  by Florian Klein, Tatiana Surdu, Arthur Aretz, Kilian Birth, Niklas Edelmann,
+  Florian Seitelman, Christian Ziener, Stephan Werner and Thomas Sporer,
+  CC BY 4.0.
+
+One of the measures is [AECMOS](https://github.com/microsoft/AEC-Challenge/tree/main/AECMOS),
+a network by Microsoft that predicts how listeners would judge the result.
 
 ## What it learns from
 
@@ -73,6 +122,15 @@ clicks, because recordings of keyboards are few. Level, colour, speed and pitch
 vary, and every fourth scene is limited to a narrower band, most of those to
 what a telephone carries. In every tenth somebody blows into the microphone, or
 it is off for a while. A few have no noise, a few no speech.
+
+For the second network a loudspeaker plays as well in every second scene
+(`echo.py`): mostly another voice, sometimes with noise around it, sometimes
+music. It has the curve of a small loudspeaker, distorts more or less, and is
+heard through one of the rooms, from much quieter to a good deal louder than
+the person who speaks. The echo canceller of the engine goes first, and in most
+scenes it has already been listening for up to eight seconds, so the network
+learns to deal with what that really leaves over. It is the very same code:
+`canceller` makes a library of it for Python.
 
 A step takes four seconds from each of eight streams, in which one scene
 follows the other. What the network remembers goes on from step to step, and
@@ -112,7 +170,10 @@ by hand-written code. It works on the spectrum up to 8 kHz, whatever the
 sample rate:
 
 1. The magnitudes are compressed (fourth root), divided by their running mean,
-   and gathered into 32 bands, 100 to 650 Hz wide, with 32 numbers each.
+   and gathered into 32 bands, 100 to 650 Hz wide, with 32 numbers each. In
+   the network for echoes two hints are treated in the same way and added: how
+   much of an echo was taken out there, and how loud the sound was that the
+   loudspeaker played.
 2. Four times: a layer that mixes the bands of one frame, then a gated memory
    that runs along the time axis, one per band. Eight neighbouring bands at a
    time share its weights.
@@ -120,9 +181,12 @@ sample rate:
    them in the future, for every frequency in the band. The filtered spectrum
    is the output.
 
-That is 740,000 multiplications per 10 ms with 125,000 weights. The loss
-compares compressed spectra at three resolutions, and speech that goes missing
-counts more than noise that stays. The matrices are trained with
+That is 740,000 multiplications per 10 ms with 125,000 weights; the hints add
+14,000 of each. A single network for both kinds of streams would be simpler,
+but was a little worse where there is no echo.
+
+The loss compares compressed spectra at three resolutions, and speech that goes
+missing counts more than noise that stays. The matrices are trained with
 [Muon](https://kellerjordan.github.io/posts/muon/), which got about 1.4 times
 as far per step as Adam here.
 
@@ -135,3 +199,6 @@ first one.
 `kernels.c` computes the network and the loss, with their gradients, in less
 than half the time that PyTorch takes for them on a CPU. `kernels.py` compiles
 it on first use and hands it to PyTorch, and `kernels_test.py` compares both.
+
+`echo.py` makes the echoes and lets the canceller of the engine loose on them.
+For that it builds the library in `canceller` with `cargo` on first use.
