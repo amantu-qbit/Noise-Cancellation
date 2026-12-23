@@ -510,14 +510,15 @@ fn nothing_that_is_read_is_written_over() {
     };
     let (near, far) = (make("near.wav", "1"), make("far.wav", "2"));
     let before = [&near, &far].map(|path| std::fs::read(path).unwrap());
-    let mut names = vec![far.clone(), dir.path("./far.wav")];
+    let hard = dir.path("hard.wav");
+    std::fs::hard_link(&far, &hard).unwrap();
+    let names = [far.clone(), dir.path("./far.wav"), hard];
     #[cfg(unix)]
-    {
-        let (hard, soft) = (dir.path("hard.wav"), dir.path("soft.wav"));
-        std::fs::hard_link(&far, &hard).unwrap();
+    let names = {
+        let soft = dir.path("soft.wav");
         std::os::unix::fs::symlink(&far, &soft).unwrap();
-        names.extend([hard, soft]);
-    }
+        names.into_iter().chain([soft])
+    };
     for name in &names {
         for args in [
             &["denoise", "-l", &far, &near, name][..],

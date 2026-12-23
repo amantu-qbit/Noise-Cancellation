@@ -107,6 +107,11 @@ const cases = {
   },
 };
 
+function whoIsTooWide() {
+  const all = [...document.querySelectorAll("body *")].filter((one) => one.getBoundingClientRect().right > innerWidth);
+  return all.map((one) => `${one.tagName} ${one.id || one.className?.baseVal || one.className}: ${one.textContent.trim().slice(0, 40)}`).join("; ");
+}
+
 for (const [name, [query, go]] of Object.entries(PAGES)) {
   cases[`page: ${name}`] = async ({ open }) => {
     const tab = await open(query);
@@ -114,7 +119,7 @@ for (const [name, [query, go]] of Object.entries(PAGES)) {
     for (const size of SIZES) {
       await tab.setViewportSize(size);
       const beyond = await tab.evaluate(() => document.documentElement.scrollWidth - innerWidth);
-      assert.ok(beyond <= 0, `${size.width}: ${beyond} px too wide`);
+      assert.ok(beyond <= 0, `${size.width}: ${beyond} px too wide, by ${await tab.evaluate(whoIsTooWide)}`);
       assert.deepEqual(await tab.evaluate(brokenWords), [], `${size.width}: words are broken`);
       const all = await controls(tab);
       for (const control of all) {

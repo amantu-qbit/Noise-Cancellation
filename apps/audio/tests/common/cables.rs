@@ -53,6 +53,17 @@ impl Listener {
     pub fn start(input: &str, clock: Instant) -> Self {
         let device = find(input, Device::supports_input);
         let config = device.default_input_config().unwrap();
+        Self::record(device, config, clock)
+    }
+
+    /// What an output plays.
+    pub fn to_output(output: &str, clock: Instant) -> Self {
+        let device = find(output, Device::supports_output);
+        let config = device.default_output_config().unwrap();
+        Self::record(device, config, clock)
+    }
+
+    fn record(device: Device, config: SupportedStreamConfig, clock: Instant) -> Self {
         let (step, channels) = shape(&config);
         let heard = Arc::new(Mutex::new(Heard::nothing()));
         let shared = heard.clone();
@@ -129,6 +140,7 @@ fn measure(cable: &str) {
     let played = Heard {
         samples: sound,
         begun: begun.as_secs_f64(),
+        blocks: Vec::new(),
     };
     let time = 1e3 * delay(&played, &listener.heard());
     println!("{cable} alone takes {time:.0} ms");

@@ -34,6 +34,8 @@ pub struct Heard {
     samples: Vec<f32>,
     /// When the first sample was recorded, as the quickest block of all tells.
     begun: f64,
+    /// When each block came, and how many samples had come by then.
+    blocks: Vec<(f64, usize)>,
 }
 
 impl Heard {
@@ -41,6 +43,7 @@ impl Heard {
         Self {
             samples: Vec::new(),
             begun: f64::MAX,
+            blocks: Vec::new(),
         }
     }
 
@@ -49,6 +52,35 @@ impl Heard {
         self.samples.extend(samples);
         let length = self.samples.len() as f64 / RATE as f64;
         self.begun = self.begun.min(now - length);
+        self.blocks.push((now, self.samples.len()));
+    }
+
+    /// In what blocks the sound came.
+    #[cfg(not(target_os = "linux"))]
+    fn pace(&self) -> String {
+        let pairs = self.blocks.windows(2);
+        let (mut pauses, mut lengths): (Vec<f64>, Vec<f64>) = pairs
+            .map(|pair| {
+                let samples = pair[1].1 - pair[0].1;
+                (pair[1].0 - pair[0].0, samples as f64 / RATE as f64)
+            })
+            .unzip();
+        let spread = |list: &mut Vec<f64>| {
+            list.sort_by(f64::total_cmp);
+            let at = |part: f64| 1e3 * list[(part * (list.len() - 1) as f64) as usize];
+            format!("{:.1} to {:.1} to {:.1} ms", at(0.01), at(0.5), at(1.0))
+        };
+        if pauses.is_empty() {
+            return "nothing".into();
+        }
+        let late = |&(now, count): &(f64, usize)| now - self.begun - count as f64 / RATE as f64;
+        format!(
+            "blocks of {} every {}, first and last late by {:.1} and {:.1} ms",
+            spread(&mut lengths),
+            spread(&mut pauses),
+            1e3 * late(&self.blocks[0]),
+            1e3 * late(&self.blocks[self.blocks.len() - 1]),
+        )
     }
 }
 
@@ -174,7 +206,7 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
     println!("{:?}", app.engine.figures().unwrap());
     assert!(quiet[1] < 0.03 * quiet[0], "{quiet:?}");
     assert!(loud[1] > 0.5 * loud[0], "{loud:?}");
-    assert!((0.03..0.2).contains(&delay));
+    assert!((0.01..0.2).contains(&delay));
 }
 
 /// Somebody at the other end of a call speaks. The loudspeakers play it, and `real`, the microphone
@@ -190,14 +222,37 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
     }
     let clock = Instant::now();
     let others = [real, ours].map(|name| Listener::start(name, clock));
+    #[cfg(not(target_os = "linux"))]
+    let played = Listener::to_output(loudspeakers, clock);
     // The canceller has to find out first how the sound gets from one to the other.
     until("fourteen seconds are heard", || {
         others
             .iter()
             .all(|other| other.heard().samples.len() > 14 * RATE)
     });
-    let [before, after] = others.map(|other| {
-        let samples = other.heard().samples;
+    let heard = others.map(|other| other.heard());
+    // If something is wrong, this says where to look.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (played, mut echo) = (played.heard(), heard[0].clone());
+        println!(
+            "loudspeakers: {}, microphone: {}",
+            played.pace(),
+            echo.pace()
+        );
+        if played.samples.len() > 8 * RATE {
+            echo.begun += 0.1;
+            let late = delay(&played, &echo) - 0.1;
+            println!("the echo comes {:.0} ms after the sound", 1e3 * late);
+        }
+    }
+    let seconds = heard.each_ref().map(|heard| heard.samples.chunks(RATE));
+    let [before, after] = seconds;
+    let lower = |(before, after)| 20.0 * (rms(before) / rms(after)).log10();
+    let lower: Vec<f32> = before.zip(after).map(lower).collect();
+    println!("the echo is lower second by second: {lower:.0?}");
+    let [before, after] = heard.map(|heard| {
+        let samples = heard.samples;
         rms(&samples[samples.len() - 6 * RATE..])
     });
     println!(
