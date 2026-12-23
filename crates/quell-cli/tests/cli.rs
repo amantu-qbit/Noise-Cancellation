@@ -364,6 +364,113 @@ fn stereo_input_that_ends_inside_a_sample_frame_is_not_fatal() {
 }
 
 #[test]
+fn the_echo_of_a_loudspeaker_is_removed() {
+    use quell::synth::{rms, speech_like, Rng};
+    use quell::wav::{encode, WavSpec};
+    let dir = Workspace::new("echo");
+    let rate = 16000;
+    let len = 5 * rate as usize;
+    let played = speech_like(&mut Rng::new(3), rate, len);
+    let echo: Vec<f32> = std::iter::repeat_n(0.0, 1600)
+        .chain(played.iter().map(|x| 0.4 * x))
+        .take(len)
+        .collect();
+    let both: Vec<f32> = echo
+        .iter()
+        .zip(&played)
+        .flat_map(|(e, p)| [*e, *p])
+        .collect();
+    // The recording of the loudspeaker is in stereo and ends early.
+    let twice: Vec<f32> = played.iter().flat_map(|p| [*p, *p]).collect();
+    let write = |name: &str, channels, samples: &[f32]| {
+        let path = dir.path(name);
+        let file = encode(WavSpec::float32(rate, channels), samples).unwrap();
+        std::fs::write(&path, file).unwrap();
+        path
+    };
+    let microphone = write("microphone.wav", 1, &echo);
+    let loudspeaker = write("loudspeaker.wav", 2, &twice[..2 * (len - 1600)]);
+    let call = write("call.wav", 2, &both);
+    let (apart, together) = (dir.path("apart.wav"), dir.path("together.wav"));
+    ok(&["denoise", "-q", "-l", &loudspeaker, &microphone, &apart]);
+    ok(&["denoise", "-q", "--echo", &call, &together]);
+    assert_eq!(layout(&apart), (rate, 1, len));
+    assert_eq!(layout(&together), (rate, 1, len));
+    // The noise and the way of the echo are learned from the opening, so it
+    // is quiet from the first word on.
+    assert!(rms(&samples(&apart)) < 0.02 * rms(&echo));
+    assert!(rms(&samples(&together)) < 0.02 * rms(&echo));
+
+    // The same through a pipe.
+    let raw: Vec<u8> = both.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let args = ["stream", "-r", "16000", "-c", "2", "-f", "f32le", "-e"];
+    let piped = with_input(&args, &raw);
+    assert!(piped.status.success(), "{}", text(&piped.stderr));
+    // One channel less, and 20 ms more.
+    assert_eq!(piped.stdout.len(), raw.len() / 2 + 320 * 4);
+
+    // The recording of the loudspeaker may begin late, and it may end early,
+    // but if much is missing that is said.
+    let late = |by: usize| {
+        let late: Vec<f32> = std::iter::repeat_n(0.0, by)
+            .chain(played.iter().copied())
+            .take(len)
+            .collect();
+        let late = write("late.wav", 1, &late);
+        let result = quell(&["denoise", "-l", &late, &microphone, &apart]);
+        assert!(result.status.success());
+        text(&result.stderr)
+    };
+    // The echo comes 100 ms after what is played.
+    let said = late(1600 + 2400);
+    assert_eq!(said.lines().count(), 1, "only the summary: {said}");
+    assert!(rms(&samples(&apart)[..4 * len / 5]) < 0.02 * rms(&echo));
+    let said = late(1600 + 3600);
+    assert!(said.contains("too early to be removed"), "{said}");
+    let short = write("short.wav", 1, &played[..3 * len / 5]);
+    let empty = write("empty.wav", 1, &[]);
+    for (file, remark) in [(&short, "ends 2.0 s before"), (&empty, "is empty")] {
+        let result = quell(&["denoise", "-l", file, &microphone, &apart]);
+        assert!(result.status.success());
+        let said = text(&result.stderr);
+        assert!(said.contains(remark), "{said}");
+        let result = quell(&["denoise", "-q", "-l", file, &microphone, &apart]);
+        assert!(result.status.success() && result.stderr.is_empty());
+    }
+
+    // In a stream the loudspeaker must come first.
+    let swapped: Vec<u8> = echo[1600..]
+        .iter()
+        .zip(std::iter::repeat_n(&0.0, 400).chain(&played))
+        .flat_map(|(e, p)| [*e, *p])
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let warned = with_input(&args, &swapped);
+    assert!(warned.status.success());
+    let said = text(&warned.stderr);
+    assert!(
+        said.contains("hold the microphone back") && said.lines().count() == 1,
+        "{said}"
+    );
+
+    // What does not go together is refused.
+    let wide = dir.path("wide.wav");
+    ok(&["synth", "--rate", "48000", "--seconds", "1", "-o", &wide]);
+    for args in [
+        &["denoise", "-l", &wide, &microphone, &apart][..],
+        &["denoise", "-l", &loudspeaker, "-e", &call, &apart],
+        &["denoise", "-e", &microphone, &apart],
+        &["denoise", "-l", &microphone, &microphone, &apart],
+        &["stream", "-r", "16000", "-e"],
+    ] {
+        let refused = quell(args);
+        assert_eq!(refused.status.code(), Some(1), "{args:?}");
+        assert!(!refused.stderr.is_empty());
+    }
+    assert_eq!(layout(&apart), (rate, 1, len));
+}
+
+#[test]
 fn a_run_that_is_refused_leaves_the_output_alone() {
     let dir = Workspace::new("refused");
     let (input, output) = (dir.path("in.wav"), dir.path("precious.wav"));
@@ -391,6 +498,60 @@ fn a_run_that_is_refused_leaves_the_output_alone() {
         );
         assert_eq!(std::fs::read(&noisy).unwrap(), before);
     }
+}
+
+#[test]
+fn nothing_that_is_read_is_written_over() {
+    let dir = Workspace::new("spared");
+    let make = |name: &str, seed: &str| {
+        let path = dir.path(name);
+        ok(&["synth", "--seconds", "1", "--seed", seed, "-o", &path]);
+        path
+    };
+    let (near, far) = (make("near.wav", "1"), make("far.wav", "2"));
+    let before = [&near, &far].map(|path| std::fs::read(path).unwrap());
+    let mut names = vec![far.clone(), dir.path("./far.wav")];
+    #[cfg(unix)]
+    {
+        let (hard, soft) = (dir.path("hard.wav"), dir.path("soft.wav"));
+        std::fs::hard_link(&far, &hard).unwrap();
+        std::os::unix::fs::symlink(&far, &soft).unwrap();
+        names.extend([hard, soft]);
+    }
+    for name in &names {
+        for args in [
+            &["denoise", "-l", &far, &near, name][..],
+            &["denoise", "-l", name, &near, "-o", &far],
+            &["denoise", "-l", &far, "-", name],
+            &["mix", "--speech", &near, "--noise", &far, "-o", name],
+            &["mix", "--speech", name, "--noise", &near, "-o", &far],
+            &[
+                "mix",
+                "--speech",
+                &near,
+                "--noise",
+                &far,
+                "-o",
+                &dir.path("new.wav"),
+                "--clean",
+                name,
+            ],
+        ] {
+            let refused = with_input(args, &before[0]);
+            assert_eq!(refused.status.code(), Some(1), "{args:?}");
+            let said = text(&refused.stderr);
+            assert!(said.contains("same file"), "{args:?}: {said}");
+        }
+    }
+    // The name that is made up when none is given counts as well.
+    let made_up = dir.path("near.denoised.wav");
+    std::fs::copy(&far, &made_up).unwrap();
+    let refused = quell(&["denoise", "-l", &made_up, &near]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(std::fs::read(&made_up).unwrap(), before[1]);
+    let after = [&near, &far].map(|path| std::fs::read(path).unwrap());
+    assert!(before == after);
+    assert!(!std::path::Path::new(&dir.path("new.wav")).exists());
 }
 
 #[test]

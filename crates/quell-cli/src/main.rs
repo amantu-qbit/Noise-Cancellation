@@ -7,6 +7,7 @@ mod args;
 mod bench;
 mod denoise;
 mod eval;
+mod files;
 mod memory;
 mod metrics;
 mod mix;

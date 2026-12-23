@@ -1,5 +1,7 @@
 //! Request parameters, taken from the query string.
 
+use quell::{Alignment, MultiChannelDenoiser};
+
 use crate::error::ApiError;
 use crate::ServerConfig;
 
@@ -113,6 +115,9 @@ pub struct EngineParams {
     pub attenuation_db: f32,
     /// Cut rumble below 50 Hz and most of a constant offset.
     pub high_pass: bool,
+    /// The last channel is what a loudspeaker plays: take its echo out of
+    /// the others, which are all that comes back.
+    pub echo: bool,
 }
 
 impl EngineParams {
@@ -131,19 +136,43 @@ impl EngineParams {
             .unwrap_or(model.default_attenuation_limit_db());
         check_attenuation(attenuation_db)?;
         let high_pass = query.flag(&["high_pass"])?.unwrap_or(true);
+        let echo = query.flag(&["echo"])?.unwrap_or(false);
         Ok(Self {
             model,
             attenuation_db,
             high_pass,
+            echo,
         })
     }
 
-    /// Engine configuration for a stream at `sample_rate`.
-    pub fn config(&self, sample_rate: u32) -> quell::Config {
-        quell::Config::new(sample_rate)
+    /// Check that audio with so many channels is what these settings need.
+    pub fn check_channels(&self, channels: usize) -> Result<(), ApiError> {
+        if self.echo && channels < 2 {
+            return Err(ApiError::bad_request(
+                "bad_channels",
+                "echo needs at least two channels: a microphone, and last what the loudspeaker \
+                 plays",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The suppressor for interleaved audio of so many channels.
+    pub fn denoiser(
+        &self,
+        sample_rate: u32,
+        channels: usize,
+        alignment: Alignment,
+    ) -> Result<MultiChannelDenoiser, quell::Error> {
+        let config = quell::Config::new(sample_rate)
             .model(self.model)
             .attenuation_limit_db(self.attenuation_db)
-            .high_pass(self.high_pass)
+            .high_pass(self.high_pass);
+        if self.echo {
+            MultiChannelDenoiser::with_loudspeaker(config, channels, alignment)
+        } else {
+            MultiChannelDenoiser::new(config, channels, alignment)
+        }
     }
 }
 
@@ -301,6 +330,7 @@ impl StreamParams {
             )
         })?;
         let engine = EngineParams::take(&mut query, limits)?;
+        engine.check_channels(layout.channels)?;
         let vad_ms = query.number::<u32>(&["vad"])?.unwrap_or(0);
         if vad_ms != 0 && !(10..=60_000).contains(&vad_ms) {
             return Err(ApiError::bad_request(
@@ -314,6 +344,19 @@ impl StreamParams {
             engine,
             vad_frames: vad_ms.div_ceil(10),
         })
+    }
+
+    /// How many of the `most` streams at once this one counts for: one for
+    /// each channel that comes back, two if an echo is taken out of it, which
+    /// costs about as much again.
+    pub fn slots(&self, most: usize) -> u32 {
+        let slots = if self.engine.echo {
+            2 * self.layout.channels.saturating_sub(1)
+        } else {
+            self.layout.channels
+        };
+        // An idle server takes any stream.
+        slots.min(most).max(1) as u32
     }
 }
 
@@ -341,6 +384,9 @@ impl BatchParams {
         query.take(&["api_key"]);
         let layout = take_layout(&mut query, limits)?;
         let engine = EngineParams::take(&mut query, limits)?;
+        if let Some(layout) = layout {
+            engine.check_channels(layout.channels)?;
+        }
         let prime_seconds = query
             .number::<f32>(&["prime"])?
             .unwrap_or(DEFAULT_PRIME_SECONDS);
@@ -384,6 +430,7 @@ mod tests {
         assert_eq!(p.layout.block(), 2);
         assert_eq!(p.engine.attenuation_db, 60.0);
         assert!(p.engine.high_pass);
+        assert!(!p.engine.echo);
         assert_eq!(p.vad_frames, 0);
 
         let query = "sample_rate=16000&model=statistical";
@@ -406,7 +453,13 @@ mod tests {
         assert!(!p.engine.high_pass);
         assert_eq!(p.vad_frames, 10);
 
+        let query = "sample_rate=16000&channels=2&echo=true";
+        let p = StreamParams::parse(Some(query), &limits()).unwrap();
+        assert!(p.engine.echo);
+
         let code = |q: &str| StreamParams::parse(Some(q), &limits()).unwrap_err().code;
+        assert_eq!(code("sample_rate=16000&echo=true"), "bad_channels");
+        assert_eq!(code("sample_rate=16000&echo=loud"), "bad_parameter");
         assert_eq!(code(""), "missing_parameter");
         assert_eq!(code("channels=2"), "missing_parameter");
         assert_eq!(code("sample_rate=22050"), "unsupported_sample_rate");
@@ -420,6 +473,16 @@ mod tests {
             "bad_parameter"
         );
         assert_eq!(code("sample_rate=16000&high_pass=maybe"), "bad_parameter");
+        let slots = |query: &str, most| {
+            let params = StreamParams::parse(Some(query), &limits()).unwrap();
+            params.slots(most)
+        };
+        assert_eq!(slots("sample_rate=16000", 100), 1);
+        assert_eq!(slots("sample_rate=16000&channels=2", 100), 2);
+        assert_eq!(slots("sample_rate=16000&channels=2&echo=true", 100), 2);
+        assert_eq!(slots("sample_rate=16000&channels=4&echo=true", 100), 6);
+        assert_eq!(slots("sample_rate=16000&channels=4&echo=true", 4), 4);
+        assert_eq!(slots("sample_rate=16000", 0), 1);
         assert_eq!(code("sample_rate=16000&vad=5"), "bad_parameter");
         assert_eq!(
             code("sample_rate=16000&sampleRate=8000"),
@@ -453,6 +516,14 @@ mod tests {
         assert_eq!(p.engine.attenuation_db, 30.0);
         let p = BatchParams::parse(Some("sample_rate=8000&format=s16le"), &limits()).unwrap();
         assert_eq!(p.raw.unwrap().sample_rate, 8000);
+        // How many channels a WAV file has is not known yet.
+        assert!(BatchParams::parse(Some("echo=1"), &limits()).is_ok());
+        assert_eq!(
+            BatchParams::parse(Some("sample_rate=8000&echo=1"), &limits())
+                .unwrap_err()
+                .code,
+            "bad_channels"
+        );
         assert_eq!(
             BatchParams::parse(Some("format=s16le"), &limits())
                 .unwrap_err()

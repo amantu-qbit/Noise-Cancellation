@@ -23,6 +23,8 @@ Options:
   -a, --attenuation <dB>    Most that noise is attenuated [default: 60 with
                             the neural model, 24 with the statistical one]
       --no-high-pass        Keep rumble below 50 Hz and constant offsets
+  -e, --echo                Also remove the echo of a loudspeaker that plays
+                            somebody talking all the time
       --portable            Do not use SIMD variants picked at run time
   -h, --help                Show this help
 ";
@@ -44,7 +46,13 @@ fn percentile(sorted: &[u64], p: f64) -> f64 {
     sorted[idx] as f64
 }
 
-fn worker(config: &Config, audio: &[f32], frames: usize, streams: usize, portable: bool) -> Stats {
+/// What a loudspeaker plays, and what the microphone hears meanwhile.
+struct Sound {
+    played: Vec<f32>,
+    heard: Vec<f32>,
+}
+
+fn worker(config: &Config, sound: &Sound, frames: usize, streams: usize, portable: bool) -> Stats {
     let mut denoisers: Vec<Denoiser> = (0..streams)
         .map(|_| {
             let mut d = Denoiser::new(config.clone()).expect("configuration was validated");
@@ -55,17 +63,22 @@ fn worker(config: &Config, audio: &[f32], frames: usize, streams: usize, portabl
         })
         .collect();
     let hop = denoisers[0].frame_size();
-    let available = audio.len() / hop;
+    let available = sound.heard.len() / hop;
     let mut out = vec![0.0f32; hop];
-    let frame_at = |i: usize| {
-        let i = i % available;
-        &audio[i * hop..(i + 1) * hop]
+    let echo = config.echo_cancellation;
+    let mut process = |d: &mut Denoiser, i: usize| {
+        let frame = i % available * hop..(i % available + 1) * hop;
+        if echo {
+            d.play(black_box(&sound.played[frame.clone()]));
+        }
+        d.process_frame(black_box(&sound.heard[frame]), &mut out);
+        black_box(&mut out);
     };
 
     // Warm up caches, branch predictors and the noise estimate.
     for f in 0..100 {
         for (s, d) in denoisers.iter_mut().enumerate() {
-            d.process_frame(frame_at(f + s * 37), &mut out);
+            process(d, f + s * 37);
         }
     }
 
@@ -74,8 +87,7 @@ fn worker(config: &Config, audio: &[f32], frames: usize, streams: usize, portabl
     for f in 0..frames {
         let t0 = Instant::now();
         for (s, d) in denoisers.iter_mut().enumerate() {
-            d.process_frame(black_box(frame_at(100 + f + s * 37)), &mut out);
-            black_box(&mut out);
+            process(d, 100 + f + s * 37);
         }
         ticks.push(t0.elapsed().as_nanos() as u64);
     }
@@ -101,6 +113,7 @@ pub fn run(mut args: Args) -> Result<()> {
             "-s" | "--seconds" => seconds = args.parse(&arg)?,
             "-n" | "--streams" => streams = args.parse(&arg)?,
             "-t" | "--threads" => threads = args.parse(&arg)?,
+            "-e" | "--echo" => options.echo = true,
             "--portable" => portable = true,
             "-h" | "--help" => {
                 out!("{HELP}");
@@ -132,12 +145,23 @@ pub fn run(mut args: Args) -> Result<()> {
     let len = rate as usize * 20;
     let speech = speech_like(&mut rng, rate, len);
     let noise = pink_noise(&mut rng, len, 0.1);
-    let audio = mix_at_snr(&speech, &noise, 10.0);
+    let mut sound = Sound {
+        heard: mix_at_snr(&speech, &noise, 10.0),
+        played: Vec::new(),
+    };
+    if options.echo {
+        // The loudspeaker is heard 50 ms later, half as loud.
+        sound.played = speech_like(&mut rng, rate, len);
+        let later = &mut sound.heard[rate as usize / 20..];
+        for (heard, played) in later.iter_mut().zip(&sound.played) {
+            *heard += 0.5 * played;
+        }
+    }
     let frames = (seconds * 100.0).round().max(1.0) as usize;
 
     let results: Vec<Stats> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
-            .map(|_| scope.spawn(|| worker(&config, &audio, frames, streams, portable)))
+            .map(|_| scope.spawn(|| worker(&config, &sound, frames, streams, portable)))
             .collect();
         handles
             .into_iter()
@@ -166,9 +190,14 @@ pub fn run(mut args: Args) -> Result<()> {
         (name, _) => name,
     };
     outln!(
-        "quell {} - {backend} - {} model - {rate} Hz, {hop} samples per 10 ms frame",
+        "quell {} - {backend} - {} model{} - {rate} Hz, {hop} samples per 10 ms frame",
         quell::VERSION,
         options.model,
+        if options.echo {
+            " and echo cancellation"
+        } else {
+            ""
+        },
     );
     outln!(
         "workload        : {threads} thread{} x {streams} stream{} x {} s of audio",

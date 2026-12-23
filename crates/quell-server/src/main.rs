@@ -27,9 +27,10 @@ OPTIONS:
                                     for much less work [QUELL_MODEL, default neural]
         --max-connections <N>       Connections with an ordinary request at once; a stream
                                     is not counted [QUELL_MAX_CONNECTIONS, default 1024]
-        --max-streams <N>           Concurrent WebSocket streams; further ones get a 503
-                                    [QUELL_MAX_STREAMS, default: 200 per worker thread,
-                                    100 on processors without AVX2]
+        --max-streams <N>           Concurrent WebSocket streams of one channel; further ones
+                                    get a 503. Every channel counts, with echo=true every
+                                    microphone twice [QUELL_MAX_STREAMS, default: 200 per
+                                    worker thread, 100 on processors without AVX2]
         --max-batch <N>             Concurrent batch requests [QUELL_MAX_BATCH, default 8]
         --max-channels <N>          Channels per stream or file [QUELL_MAX_CHANNELS, default 8]
         --max-message-bytes <SIZE>  Largest WebSocket message [QUELL_MAX_MESSAGE_BYTES, default 1m]
@@ -59,11 +60,15 @@ ENDPOINTS:
     GET  /v1/stream?sample_rate=16000[&channels=1]
                    [&format=s16le|f32le|mulaw|alaw]
                    [&model=neural|statistical][&attenuation_db=60]
-                   [&high_pass=true][&vad=100]
+                   [&high_pass=true][&vad=100][&echo=false]
          WebSocket. Send raw PCM in binary messages; cleaned PCM comes back
-         20 ms later, or 10 ms with the statistical model.
+         20 ms later, or 10 ms with the statistical model. With echo=true the
+         last channel is what the loudspeaker plays: its echo is removed from
+         the others, and only they come back. The echo may come up to 1.2
+         seconds after what it stems from, but not before it: send what is
+         played no later than the microphone hears it.
     POST /v1/denoise[?model=neural|statistical][&attenuation_db=60]
-                    [&high_pass=true][&prime=3]
+                    [&high_pass=true][&prime=3][&echo=false]
          Upload a WAV file (or raw PCM with sample_rate, channels and format
          in the query); the cleaned audio is the response. The noise is first
          learned from the opening 'prime' seconds, so the response starts
@@ -305,9 +310,12 @@ fn stop_signal() -> impl Future<Output = ()> {
             }
         }
     }
-    #[cfg(not(unix))]
-    async {
-        let _ = tokio::signal::ctrl_c().await;
+    #[cfg(windows)]
+    {
+        let mut int = tokio::signal::windows::ctrl_c().expect("install the Ctrl-C handler");
+        async move {
+            int.recv().await;
+        }
     }
 }
 

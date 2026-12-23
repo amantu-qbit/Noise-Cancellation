@@ -4,7 +4,7 @@
 //! which is what a C program includes; this file must agree with it. The
 //! crate builds a shared library and a static one, both named `quell_ffi`.
 
-use quell::{Config, Denoiser, Model};
+use quell::{Config, Denoiser, FrameInfo, Model};
 use std::ffi::{c_char, c_int, CStr};
 use std::slice;
 
@@ -22,7 +22,19 @@ const NO_RESULT: f32 = -1.0;
 
 /// A denoiser as C sees it: an opaque pointer.
 #[derive(Debug)]
-pub struct QuellDenoiser(Denoiser);
+pub struct QuellDenoiser {
+    denoiser: Denoiser,
+    /// What the last frame said about an echo that comes too early.
+    echo_ahead: usize,
+}
+
+impl QuellDenoiser {
+    /// Remember what cannot be returned.
+    fn done(&mut self, info: FrameInfo) -> f32 {
+        self.echo_ahead = info.echo_ahead;
+        info.speech_probability
+    }
+}
 
 static VERSION: &CStr =
     match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
@@ -65,7 +77,10 @@ pub extern "C" fn quell_create_with_model(sample_rate: u32, model: c_int) -> *mu
         _ => return std::ptr::null_mut(),
     };
     match Denoiser::new(Config::new(sample_rate).model(model)) {
-        Ok(denoiser) => Box::into_raw(Box::new(QuellDenoiser(denoiser))),
+        Ok(denoiser) => Box::into_raw(Box::new(QuellDenoiser {
+            denoiser,
+            echo_ahead: 0,
+        })),
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -87,7 +102,7 @@ pub unsafe extern "C" fn quell_destroy(denoiser: *mut QuellDenoiser) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quell_sample_rate(denoiser: *const QuellDenoiser) -> u32 {
     // SAFETY: null or valid, as the caller promises.
-    unsafe { denoiser.as_ref() }.map_or(0, |d| d.0.sample_rate())
+    unsafe { denoiser.as_ref() }.map_or(0, |d| d.denoiser.sample_rate())
 }
 
 /// # Safety
@@ -95,7 +110,7 @@ pub unsafe extern "C" fn quell_sample_rate(denoiser: *const QuellDenoiser) -> u3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quell_frame_size(denoiser: *const QuellDenoiser) -> usize {
     // SAFETY: null or valid, as the caller promises.
-    unsafe { denoiser.as_ref() }.map_or(0, |d| d.0.frame_size())
+    unsafe { denoiser.as_ref() }.map_or(0, |d| d.denoiser.frame_size())
 }
 
 /// # Safety
@@ -103,7 +118,7 @@ pub unsafe extern "C" fn quell_frame_size(denoiser: *const QuellDenoiser) -> usi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quell_latency(denoiser: *const QuellDenoiser) -> usize {
     // SAFETY: null or valid, as the caller promises.
-    unsafe { denoiser.as_ref() }.map_or(0, |d| d.0.latency_samples())
+    unsafe { denoiser.as_ref() }.map_or(0, |d| d.denoiser.latency_samples())
 }
 
 /// # Safety
@@ -118,7 +133,7 @@ pub unsafe extern "C" fn quell_set_attenuation_limit_db(
     let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
         return QUELL_ERROR_NULL;
     };
-    match denoiser.0.set_attenuation_limit_db(db) {
+    match denoiser.denoiser.set_attenuation_limit_db(db) {
         Ok(()) => QUELL_OK,
         Err(_) => QUELL_ERROR_RANGE,
     }
@@ -133,8 +148,73 @@ pub unsafe extern "C" fn quell_set_high_pass(denoiser: *mut QuellDenoiser, on: c
     let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
         return QUELL_ERROR_NULL;
     };
-    denoiser.0.set_high_pass(on != 0);
+    denoiser.denoiser.set_high_pass(on != 0);
     QUELL_OK
+}
+
+/// # Safety
+/// `denoiser` is null or a live denoiser from [`quell_create`] that no other
+/// thread is using.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quell_set_echo_cancellation(
+    denoiser: *mut QuellDenoiser,
+    on: c_int,
+) -> c_int {
+    // SAFETY: null or valid and not shared, as the caller promises.
+    let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
+        return QUELL_ERROR_NULL;
+    };
+    denoiser.denoiser.set_echo_cancellation(on != 0);
+    denoiser.echo_ahead = 0;
+    QUELL_OK
+}
+
+/// # Safety
+/// `denoiser` is null or a live denoiser from [`quell_create`] that no other
+/// thread is using. `played` is null or points to [`quell_frame_size`]
+/// samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quell_play(denoiser: *mut QuellDenoiser, played: *const f32) -> c_int {
+    // SAFETY: null or valid and not shared, as the caller promises.
+    let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
+        return QUELL_ERROR_NULL;
+    };
+    if played.is_null() {
+        return QUELL_ERROR_NULL;
+    }
+    let frame = denoiser.denoiser.frame_size();
+    // SAFETY: `frame` readable samples, as the caller promises.
+    denoiser
+        .denoiser
+        .play(unsafe { slice::from_raw_parts(played, frame) });
+    QUELL_OK
+}
+
+/// # Safety
+/// As [`quell_play`], with 16-bit samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quell_play_i16(denoiser: *mut QuellDenoiser, played: *const i16) -> c_int {
+    // SAFETY: null or valid and not shared, as the caller promises.
+    let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
+        return QUELL_ERROR_NULL;
+    };
+    if played.is_null() {
+        return QUELL_ERROR_NULL;
+    }
+    let frame = denoiser.denoiser.frame_size();
+    // SAFETY: `frame` readable samples, as the caller promises.
+    denoiser
+        .denoiser
+        .play_i16(unsafe { slice::from_raw_parts(played, frame) });
+    QUELL_OK
+}
+
+/// # Safety
+/// `denoiser` is null or a live denoiser from [`quell_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quell_echo_ahead(denoiser: *const QuellDenoiser) -> usize {
+    // SAFETY: null or valid, as the caller promises.
+    unsafe { denoiser.as_ref() }.map_or(0, |d| d.echo_ahead)
 }
 
 /// # Safety
@@ -155,12 +235,12 @@ pub unsafe extern "C" fn quell_process(
     if input.is_null() || output.is_null() {
         return NO_RESULT;
     }
-    let frame = denoiser.0.frame_size();
+    let frame = denoiser.denoiser.frame_size();
     let info = if std::ptr::eq(input, output) {
         // SAFETY: one buffer of `frame` writable samples, as the caller
         // promises; it is only borrowed once.
         let samples = unsafe { slice::from_raw_parts_mut(output, frame) };
-        denoiser.0.process_frame_in_place(samples)
+        denoiser.denoiser.process_frame_in_place(samples)
     } else {
         // SAFETY: two buffers of `frame` samples that do not overlap, as
         // the caller promises.
@@ -170,9 +250,9 @@ pub unsafe extern "C" fn quell_process(
                 slice::from_raw_parts_mut(output, frame),
             )
         };
-        denoiser.0.process_frame(input, output)
+        denoiser.denoiser.process_frame(input, output)
     };
-    info.speech_probability
+    denoiser.done(info)
 }
 
 /// # Safety
@@ -190,12 +270,12 @@ pub unsafe extern "C" fn quell_process_i16(
     if input.is_null() || output.is_null() {
         return NO_RESULT;
     }
-    let frame = denoiser.0.frame_size();
+    let frame = denoiser.denoiser.frame_size();
     let info = if std::ptr::eq(input, output) {
         // SAFETY: one buffer of `frame` writable samples, as the caller
         // promises; it is only borrowed once.
         let samples = unsafe { slice::from_raw_parts_mut(output, frame) };
-        denoiser.0.process_frame_i16_in_place(samples)
+        denoiser.denoiser.process_frame_i16_in_place(samples)
     } else {
         // SAFETY: two buffers of `frame` samples that do not overlap, as
         // the caller promises.
@@ -205,9 +285,9 @@ pub unsafe extern "C" fn quell_process_i16(
                 slice::from_raw_parts_mut(output, frame),
             )
         };
-        denoiser.0.process_frame_i16(input, output)
+        denoiser.denoiser.process_frame_i16(input, output)
     };
-    info.speech_probability
+    denoiser.done(info)
 }
 
 /// # Safety
@@ -228,7 +308,7 @@ pub unsafe extern "C" fn quell_prime(
     }
     // SAFETY: `samples` readable floats, as the caller promises.
     denoiser
-        .0
+        .denoiser
         .prime(unsafe { slice::from_raw_parts(audio, samples) });
     QUELL_OK
 }
@@ -242,7 +322,8 @@ pub unsafe extern "C" fn quell_reset(denoiser: *mut QuellDenoiser) -> c_int {
     let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
         return QUELL_ERROR_NULL;
     };
-    denoiser.0.reset();
+    denoiser.denoiser.reset();
+    denoiser.echo_ahead = 0;
     QUELL_OK
 }
 
@@ -280,8 +361,12 @@ mod tests {
             assert_eq!(quell_frame_size(null()), 0);
             assert_eq!(quell_sample_rate(null()), 0);
             assert_eq!(quell_latency(null()), 0);
+            assert_eq!(quell_echo_ahead(null()), 0);
             assert_eq!(quell_reset(null_mut()), QUELL_ERROR_NULL);
             assert_eq!(quell_set_high_pass(null_mut(), 1), QUELL_ERROR_NULL);
+            assert_eq!(quell_set_echo_cancellation(null_mut(), 1), QUELL_ERROR_NULL);
+            assert_eq!(quell_play(null_mut(), null()), QUELL_ERROR_NULL);
+            assert_eq!(quell_play_i16(null_mut(), null()), QUELL_ERROR_NULL);
             assert_eq!(
                 quell_set_attenuation_limit_db(null_mut(), 10.0),
                 QUELL_ERROR_NULL
@@ -295,6 +380,8 @@ mod tests {
             assert!(quell_process(d, frame.as_ptr(), null_mut()) < 0.0);
             assert!(quell_process_i16(d, null(), null_mut()) < 0.0);
             assert_eq!(quell_prime(d, null(), 160), QUELL_ERROR_NULL);
+            assert_eq!(quell_play(d, null()), QUELL_ERROR_NULL);
+            assert_eq!(quell_play_i16(d, null()), QUELL_ERROR_NULL);
             assert_eq!(quell_set_attenuation_limit_db(d, -1.0), QUELL_ERROR_RANGE);
             assert_eq!(
                 quell_set_attenuation_limit_db(d, f32::NAN),
@@ -332,6 +419,79 @@ mod tests {
             }
             quell_destroy(separate);
             quell_destroy(in_place);
+        }
+    }
+
+    #[test]
+    fn an_echo_is_removed_as_by_the_rust_interface() {
+        let rate = 16_000;
+        let played = noise(rate as usize, &mut 11);
+        let heard: Vec<f32> = [0.0; 480].iter().chain(&played).map(|x| 0.5 * x).collect();
+        let pcm = |x: &[f32]| -> Vec<i16> { x.iter().map(|v| (v * 32768.0) as i16).collect() };
+        let config = Config::new(rate).model(Model::Statistical);
+        let mut reference = Denoiser::new(config.echo_cancellation(true)).unwrap();
+        let (mut want, mut got, mut narrow) = ([0.0f32; 160], [0.0f32; 160], [0i16; 160]);
+        unsafe {
+            let d = quell_create_with_model(rate, QUELL_MODEL_STATISTICAL);
+            let short = quell_create_with_model(rate, QUELL_MODEL_STATISTICAL);
+            assert_eq!(quell_set_echo_cancellation(d, 1), QUELL_OK);
+            assert_eq!(quell_set_echo_cancellation(short, 1), QUELL_OK);
+            for (p, h) in played
+                .as_chunks::<160>()
+                .0
+                .iter()
+                .zip(heard.as_chunks::<160>().0)
+            {
+                reference.play(p);
+                reference.process_frame(h, &mut want);
+                assert_eq!(quell_play(d, p.as_ptr()), QUELL_OK);
+                quell_process(d, h.as_ptr(), got.as_mut_ptr());
+                assert_eq!(got, want);
+                assert_eq!(quell_play_i16(short, pcm(p).as_ptr()), QUELL_OK);
+                quell_process_i16(short, pcm(h).as_ptr(), narrow.as_mut_ptr());
+            }
+            let level = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+            let before = level(&heard[heard.len() - 640..][..160]);
+            assert!(level(&got) < 1e-3 * before);
+            assert!(level(&narrow.map(|v| v as f32 / 32768.0)) < 1e-3 * before);
+            // Switched off again, it is as if it had never been there.
+            for denoiser in [d, short] {
+                assert_eq!(quell_set_echo_cancellation(denoiser, 0), QUELL_OK);
+                assert_eq!(quell_play(denoiser, played.as_ptr()), QUELL_OK);
+                quell_destroy(denoiser);
+            }
+        }
+    }
+
+    #[test]
+    fn an_echo_that_comes_too_early_is_told() {
+        let rate = 16_000;
+        // It comes 20 ms before the signal of the loudspeaker.
+        let heard = noise(4 * rate as usize, &mut 12);
+        let played: Vec<f32> = [0.0; 320].iter().chain(&heard).copied().collect();
+        let mut out = [0.0f32; 160];
+        unsafe {
+            let d = quell_create(rate);
+            assert_eq!(quell_set_echo_cancellation(d, 1), QUELL_OK);
+            let mut told = 0;
+            for (h, p) in heard
+                .as_chunks::<160>()
+                .0
+                .iter()
+                .zip(played.as_chunks::<160>().0)
+            {
+                assert_eq!(quell_echo_ahead(d), 0);
+                quell_play(d, p.as_ptr());
+                quell_process(d, h.map(|x| 0.5 * x).as_ptr(), out.as_mut_ptr());
+                told = quell_echo_ahead(d);
+                if told > 0 {
+                    break;
+                }
+            }
+            assert!((2..=3).contains(&told), "told to wait for {told} frames");
+            assert_eq!(quell_reset(d), QUELL_OK);
+            assert_eq!(quell_echo_ahead(d), 0);
+            quell_destroy(d);
         }
     }
 

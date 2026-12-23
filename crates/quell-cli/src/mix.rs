@@ -2,6 +2,7 @@
 
 use crate::args::{is_option, Args, Result};
 use crate::eval::load_mono;
+use crate::files;
 use crate::metrics::active_level;
 use quell::synth::{pink_noise, rms, speech_like, white_noise, Rng};
 use quell::wav::{write_file, WavSpec};
@@ -98,6 +99,11 @@ pub fn run_mix(mut args: Args) -> Result<()> {
     let speech_path = speech.ok_or("missing --speech")?;
     let noise_path = noise.ok_or("missing --noise")?;
     let output = output.ok_or("missing --output")?;
+    let read = [("speech", &speech_path[..]), ("noise", &noise_path)];
+    files::spare(&output, &read)?;
+    if let Some(clean) = &clean_out {
+        files::spare(clean, &read)?;
+    }
     let (rate, speech) = load_mono(&speech_path)?;
     let (noise_rate, noise) = load_mono(&noise_path)?;
     if rate != noise_rate {

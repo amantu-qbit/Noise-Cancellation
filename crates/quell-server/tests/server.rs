@@ -295,6 +295,135 @@ async fn a_stream_accepts_any_chunking_channels_and_floats() {
     assert!(received == want, "stream output differs from the library");
 }
 
+/// Somebody talking, the loudspeaker, and the microphone that hears both.
+fn call(sample_rate: u32) -> (Vec<f32>, Vec<f32>) {
+    let (near, played) = (noisy(sample_rate, 21), noisy(sample_rate, 22));
+    let later = sample_rate as usize / 10;
+    let heard = near
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            0.3 * x
+                + if i < later {
+                    0.0
+                } else {
+                    0.5 * played[i - later]
+                }
+        })
+        .collect();
+    (heard, played)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_echo_of_the_last_channel_is_removed_and_it_does_not_come_back() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    let (heard, played) = call(16000);
+    let interleaved: Vec<f32> = heard
+        .iter()
+        .zip(&played)
+        .flat_map(|(h, p)| [*h, *p])
+        .collect();
+    let format = SampleFormat::F32le;
+    let sent = encode(format, &interleaved);
+    let want = |alignment| {
+        let config = Config::new(16000).echo_cancellation(true);
+        let mut denoiser = quell::StreamDenoiser::new(config, alignment).unwrap();
+        let mut out = Vec::new();
+        denoiser.play(&played);
+        denoiser.process(&heard, &mut out);
+        denoiser.finish(&mut out);
+        encode(format, &out)
+    };
+
+    // As a stream, with events, cut at odd places.
+    let query = "sample_rate=16000&channels=2&format=f32le&echo=true&vad=100";
+    let (mut socket, _) = connect_async(&server.ws(query)).await.unwrap();
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["channels"], 2);
+    assert_eq!(ready["output_channels"], 1);
+    let mut received = Vec::new();
+    for chunk in sent.chunks(1003) {
+        socket.send(Message::binary(chunk.to_vec())).await.unwrap();
+    }
+    socket
+        .send(Message::text(r#"{"type":"finish"}"#))
+        .await
+        .unwrap();
+    let mut events = 0;
+    loop {
+        match next(&mut socket).await {
+            Message::Binary(data) => received.extend_from_slice(&data),
+            Message::Text(text) if text.contains("vad") => events += 1,
+            Message::Text(text) => {
+                let done: Value = serde_json::from_str(text.as_str()).unwrap();
+                assert_eq!(done["frames_in"], heard.len());
+                assert_eq!(done["frames_out"], heard.len() + 320);
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(events, 15);
+    assert!(received == want(Alignment::Streaming), "the stream differs");
+
+    // As raw PCM and as a file.
+    let path = "/v1/denoise?sample_rate=16000&channels=2&format=f32le&echo=true&prime=0";
+    let reply = client::request(&server.addr, "POST", path, &[], &sent)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(reply.body == want(Alignment::Aligned), "raw PCM differs");
+    let file = wav::encode(WavSpec::float32(16000, 2), &interleaved).unwrap();
+    let path = "/v1/denoise?echo=true&prime=0";
+    let reply = client::request(&server.addr, "POST", path, &[], &file)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    let (spec, samples) = wav::decode(&reply.body).unwrap();
+    assert_eq!(spec, WavSpec::float32(16000, 1));
+    assert!(
+        encode(format, &samples) == want(Alignment::Aligned),
+        "the file differs"
+    );
+
+    // The loudspeaker comes 30 ms too late, which is said, but not again and
+    // again.
+    let query = "sample_rate=16000&channels=2&format=f32le&echo=true";
+    let mut socket = connect(&server.ws(query)).await;
+    let late: Vec<f32> = heard[1600..]
+        .iter()
+        .zip(std::iter::repeat_n(&0.0, 480).chain(&played))
+        .flat_map(|(h, p)| [*h, *p])
+        .collect();
+    for chunk in encode(format, &late).chunks(1280) {
+        socket.send(Message::binary(chunk.to_vec())).await.unwrap();
+    }
+    let finish = Message::text(r#"{"type":"finish"}"#);
+    socket.send(finish).await.unwrap();
+    let mut told = Vec::new();
+    while let Some(message) = next_or_end(&mut socket).await {
+        if let Message::Text(text) = message {
+            told.push(serde_json::from_str::<Value>(text.as_str()).unwrap());
+        }
+    }
+    let finished = told.pop().unwrap();
+    assert_eq!(finished["type"], "finished");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["type"], "echo");
+    assert!([30, 40].contains(&told[0]["ahead_ms"].as_i64().unwrap()));
+
+    // One channel is not enough.
+    let file = wav::encode(WavSpec::float32(16000, 1), &heard).unwrap();
+    let reply = client::request(&server.addr, "POST", path, &[], &file)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 400);
+    assert!(reply.text().contains("bad_channels"));
+    assert_eq!(
+        refused(&server.ws("sample_rate=16000&echo=true")).await,
+        400
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_telephone_stream_stays_in_its_own_code() {
     let server = TestServer::start(ServerConfig::default()).await;
@@ -613,6 +742,21 @@ async fn streams_beyond_the_limit_are_turned_away() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(third.is_some(), "the slot was never released");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_count_for_the_work_that_they_make() {
+    let server = TestServer::start(ServerConfig {
+        max_streams: 5,
+        ..ServerConfig::default()
+    })
+    .await;
+    let echo = server.ws("sample_rate=16000&channels=2&echo=true");
+    let _two = connect(&echo).await;
+    let _four = connect(&server.ws("sample_rate=16000&channels=2")).await;
+    assert_eq!(refused(&echo).await, 503);
+    let _five = connect(&server.ws("sample_rate=16000")).await;
+    assert_eq!(refused(&server.ws("sample_rate=16000")).await, 503);
 }
 
 async fn next_or_end(socket: &mut Socket) -> Option<Message> {

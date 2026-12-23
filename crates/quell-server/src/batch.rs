@@ -1,7 +1,8 @@
 //! `POST /v1/denoise`: suppress noise in an uploaded recording.
 //!
 //! The body is a WAV file, or raw PCM when the query gives its layout. The
-//! reply has the same layout and length and is produced while the upload is
+//! reply has the same layout and length, but for the channel of a loudspeaker
+//! whose echo was to be removed, and is produced while the upload is
 //! still arriving, so memory use does not grow with the length of the
 //! recording as long as the client reads while it sends.
 //!
@@ -22,7 +23,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use quell::wav::{WavDecoder, WavError, WavSpec, WavWriter};
-use quell::{Alignment, MultiChannelDenoiser};
+use quell::Alignment;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
@@ -284,12 +285,16 @@ async fn job(
             return;
         }
     };
-    if let Err(error) = check_layout(sample_rate, channels, &state.config) {
+    let sound = check_layout(sample_rate, channels, &state.config)
+        .and_then(|()| params.engine.check_channels(channels));
+    if let Err(error) = sound {
         let _ = head.send(Err(error));
         return;
     }
-    let config = params.engine.config(sample_rate);
-    let mut denoiser = match MultiChannelDenoiser::new(config, channels, Alignment::Aligned) {
+    let made = params
+        .engine
+        .denoiser(sample_rate, channels, Alignment::Aligned);
+    let mut denoiser = match made {
         Ok(denoiser) => denoiser,
         Err(error) => {
             let _ = head.send(Err(ApiError::bad_request(
@@ -311,11 +316,14 @@ async fn job(
             Vec::new(),
         ),
         Source::Wav(decoder) => {
-            let spec: WavSpec = decoder.spec().expect("layout is known").writable();
+            let spec = WavSpec {
+                channels: denoiser.channels() as u16,
+                ..decoder.spec().expect("layout is known").writable()
+            };
             // Whole sample frames only, as the decoder delivers them.
             promised = decoder
                 .declared_samples()
-                .map(|total| total - total % channels as u64);
+                .map(|total| total / channels as u64 * denoiser.channels() as u64);
             let writer = match promised {
                 Some(total) => WavWriter::with_length(Vec::new(), spec, total),
                 None => WavWriter::new_streaming(Vec::new(), spec),

@@ -22,9 +22,11 @@ pub struct ServerConfig {
     /// request at once; further ones wait to be accepted. A connection that
     /// has become a stream no longer counts.
     pub max_connections: usize,
-    /// Most WebSocket streams served at once; further ones get a 503. The
-    /// default is [`streams_per_thread`] for every core: more than a machine
-    /// can carry would all be late together.
+    /// Most WebSocket streams served at once; further ones get a 503. A
+    /// stream of several channels counts once for each, and one with echo
+    /// cancellation twice for each microphone. The default is
+    /// [`streams_per_thread`] for every core: more than a machine can carry
+    /// would all be late together.
     pub max_streams: usize,
     /// Most batch requests processed at once; further ones get a 503.
     pub max_batch: usize,

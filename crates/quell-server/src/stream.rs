@@ -3,9 +3,10 @@
 //! The client sends binary messages of raw interleaved PCM and receives
 //! binary messages of the same layout, delayed by 20 ms, or by 10 ms with the
 //! statistical model. A message of whole 10 ms frames is answered by one
-//! message of the same size. Text messages carry JSON: the server announces
-//! `ready`, may send `vad` and `error` events, and understands `configure`,
-//! `reset` and `finish`.
+//! message of the same size, or of a smaller one if one of the channels is
+//! that of a loudspeaker, which does not come back. Text messages carry
+//! JSON: the server announces `ready`, may send `vad`, `echo` and `error`
+//! events, and understands `configure`, `reset` and `finish`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use quell::{Alignment, MultiChannelDenoiser};
+use quell::Alignment;
 use serde_json::{json, Value};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
@@ -33,6 +34,9 @@ const READ_BUFFER_BYTES: usize = 4096;
 /// Audio is fed to the suppressor in pieces of at most this many sample
 /// frames, yielding to other tasks in between when a message is large.
 const SLICE_FRAMES: usize = 4800;
+/// Seconds of audio before a client is told again that the echo comes too
+/// early.
+const ECHO_EVENT_SECONDS: u64 = 5;
 /// How long to wait for the other side to complete a closing handshake.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
@@ -74,7 +78,8 @@ pub(crate) async fn handle(
         }
         .into_response();
     };
-    let Ok(permit) = state.stream_slots.clone().try_acquire_owned() else {
+    let slots = params.slots(state.config.max_streams);
+    let Ok(permit) = state.stream_slots.clone().try_acquire_many_owned(slots) else {
         state.metrics.rejected(Rejection::AtCapacity);
         return ApiError::at_capacity("streams").into_response();
     };
@@ -128,18 +133,20 @@ async fn serve(
 ) {
     let _active = state.metrics.begin(Endpoint::Stream);
     let layout = params.layout;
-    let config = params.engine.config(layout.sample_rate);
-    let mut denoiser =
-        match MultiChannelDenoiser::new(config, layout.channels, Alignment::Streaming) {
-            Ok(denoiser) => denoiser,
-            Err(error) => {
-                // The parameters were checked before the upgrade, so this is
-                // not expected; report it rather than drop the connection.
-                state.metrics.failed();
-                close(&mut socket, close::INTERNAL_ERROR, &error.to_string()).await;
-                return;
-            }
-        };
+    let made = params
+        .engine
+        .denoiser(layout.sample_rate, layout.channels, Alignment::Streaming);
+    let mut denoiser = match made {
+        Ok(denoiser) => denoiser,
+        Err(error) => {
+            // The parameters were checked before the upgrade, so this is not
+            // expected; report it rather than drop the connection.
+            state.metrics.failed();
+            close(&mut socket, close::INTERNAL_ERROR, &error.to_string()).await;
+            return;
+        }
+    };
+    let channels_out = denoiser.channels();
     let frame_samples = layout.sample_rate as usize / 100;
     let idle = state.config.idle_timeout;
     let mut shutdown = state.shutdown.clone();
@@ -149,6 +156,7 @@ async fn serve(
         "version": quell::VERSION,
         "sample_rate": layout.sample_rate,
         "channels": layout.channels,
+        "output_channels": channels_out,
         "format": layout.format.name(),
         "frame_samples": frame_samples,
         "model": params.engine.model.name(),
@@ -169,6 +177,8 @@ async fn serve(
     let mut vad_peak = 0.0f32;
     let mut vad_frames_seen: u64 = 0;
     let mut vad_due = params.vad_frames as u64;
+    // When the client may next be told that the echo comes too early.
+    let mut echo_due: u64 = 0;
 
     loop {
         let received = tokio::select! {
@@ -223,13 +233,15 @@ async fn serve(
                 let mut since_yield = 0;
                 // Events that fell due in this message: frame count and peak.
                 let mut events: Vec<(u64, f32)> = Vec::new();
+                let mut echo_ahead = 0;
                 while let Some(slice) = slices.next() {
                     let before = cleaned.len();
                     denoiser.process(slice, &mut cleaned);
+                    echo_ahead = echo_ahead.max(denoiser.echo_ahead());
                     if params.vad_frames > 0 && cleaned.len() > before {
                         vad_peak = vad_peak.max(denoiser.speech_probability());
                         vad_frames_seen +=
-                            ((cleaned.len() - before) / (frame_samples * layout.channels)) as u64;
+                            ((cleaned.len() - before) / (frame_samples * channels_out)) as u64;
                         while vad_frames_seen >= vad_due {
                             events.push((vad_due, vad_peak));
                             vad_peak = 0.0;
@@ -248,7 +260,7 @@ async fn serve(
                 busy += clock.elapsed();
                 let frames = (samples.len() / layout.channels) as u64;
                 frames_in += frames;
-                frames_out += (cleaned.len() / layout.channels) as u64;
+                frames_out += (cleaned.len() / channels_out) as u64;
                 state
                     .metrics
                     .audio(Endpoint::Stream, frames, layout.sample_rate, busy);
@@ -278,6 +290,14 @@ async fn serve(
                         return;
                     }
                 }
+                if echo_ahead > 0 && frames_in >= echo_due {
+                    echo_due = frames_in + ECHO_EVENT_SECONDS * layout.sample_rate as u64;
+                    let event = json!({ "type": "echo", "ahead_ms": 10 * echo_ahead });
+                    if !send(&mut socket, Message::Text(event.to_string().into()), idle).await {
+                        state.metrics.failed();
+                        return;
+                    }
+                }
 
                 // Do not keep the memory of an unusually large message.
                 const KEEP: usize = 1 << 16;
@@ -293,7 +313,7 @@ async fn serve(
                     Ok(Control::Finish) => {
                         cleaned.clear();
                         denoiser.finish(&mut cleaned);
-                        frames_out += (cleaned.len() / layout.channels) as u64;
+                        frames_out += (cleaned.len() / channels_out) as u64;
                         if !cleaned.is_empty() {
                             let mut encoded =
                                 Vec::with_capacity(cleaned.len() * layout.format.bytes());
@@ -325,6 +345,7 @@ async fn serve(
                         vad_peak = 0.0;
                         vad_frames_seen = 0;
                         vad_due = params.vad_frames as u64;
+                        echo_due = 0;
                         json!({ "type": "reset" })
                     }
                     Ok(Control::Configure { attenuation_db }) => {

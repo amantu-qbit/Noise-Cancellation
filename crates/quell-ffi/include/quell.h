@@ -1,5 +1,5 @@
 /*
- * Quell: real-time noise cancellation.
+ * Quell: real-time noise and echo cancellation.
  *
  * One QuellDenoiser cleans one mono stream. Audio goes through it in frames
  * of exactly 10 ms (quell_frame_size() samples), and comes out 20 ms late,
@@ -14,10 +14,13 @@
  *     }
  *     quell_destroy(denoiser);
  *
+ * To take out the echo of a loudspeaker as well, turn that on with
+ * quell_set_echo_cancellation(), and say with quell_play() what is played.
+ *
  * Processing a frame takes some microseconds and never allocates memory,
  * takes a lock or calls into the operating system, so it may be done on a
  * real-time audio thread. In an optimised build of the library it uses up
- * to 64 KiB of stack, with the statistical model up to 32 KiB.
+ * to 64 KiB of stack, with the statistical model up to 48 KiB.
  *
  * A denoiser must not be used from two threads at the same time; different
  * denoisers are independent. Link with libquell_ffi.
@@ -89,12 +92,49 @@ int quell_set_attenuation_limit_db(QuellDenoiser *denoiser, float db);
 /* Turn the cut of rumble below 50 Hz on (non-zero) or off (0). */
 int quell_set_high_pass(QuellDenoiser *denoiser, int on);
 
+/* Turn echo cancellation on (non-zero) or off (0). It is off at first. It
+ * takes the echo of a loudspeaker out of the microphone, provided that
+ * quell_play() is told what the loudspeaker plays. Turning it on allocates
+ * about 200 KiB, turning it off frees them, so do neither on a real-time
+ * audio thread.
+ *
+ * Decide before the first frame if you can: with the neural model a voice is
+ * a little softer in the second after a change. A headset has no echo; leave
+ * it off there. */
+int quell_set_echo_cancellation(QuellDenoiser *denoiser, int on);
+
+/* Say what the loudspeaker plays during the next frame of the microphone:
+ *
+ *     quell_play(denoiser, from_far_end);
+ *     quell_process(denoiser, microphone, to_far_end);
+ *
+ * `played` holds quell_frame_size() float samples; mix several loudspeaker
+ * channels to one. Without this call before a frame, the loudspeaker counts
+ * as silent during it. The sound may reach the microphone up to 1.2 seconds
+ * later, the canceller finds out when, but it must not reach it earlier:
+ * hand it over at the latest when it is played; see quell_echo_ahead(). Both
+ * signals have to run on the same clock. Does nothing while echo
+ * cancellation is off. */
+int quell_play(QuellDenoiser *denoiser, const float *played);
+
+/* The same for 16-bit samples. */
+int quell_play_i16(QuellDenoiser *denoiser, const int16_t *played);
+
+/* How many frames the echo has turned out to come before the signal given to
+ * quell_play() that it stems from, up to 4, if that became clear in the last
+ * call of quell_process(); 0 otherwise, and for NULL. Such an echo is not
+ * removed. Hold the microphone back by so many frames more, and it is. As
+ * long as nobody does, this is said again several times a second. */
+size_t quell_echo_ahead(const QuellDenoiser *denoiser);
+
 /* Clean one frame of float samples in the range -1 to 1.
  *
  * `input` and `output` each hold quell_frame_size() samples. They may be the
  * same buffer; otherwise they must not overlap. Returns the probability,
  * from 0 to 1, that the frame holds speech, or a negative number if an
- * argument is NULL. */
+ * argument is NULL. With echo cancellation, only the neural model tells the
+ * voice at the microphone from one that comes out of the loudspeaker: with
+ * the statistical one both count, even though the echo is removed. */
 float quell_process(QuellDenoiser *denoiser, const float *input, float *output);
 
 /* The same for 16-bit samples. */
@@ -111,6 +151,8 @@ float quell_process_i16(QuellDenoiser *denoiser, const int16_t *input, int16_t *
  * frames (a multiple of quell_frame_size() samples): what is left over at
  * the end of a piece is dropped, so a piece shorter than one frame teaches
  * nothing although the call returns QUELL_OK.
+ * With echo cancellation, pass one frame at a time, each after the
+ * quell_play() with what was played during it.
  * Call this before the first frame or right after quell_reset(). */
 int quell_prime(QuellDenoiser *denoiser, const float *audio, size_t samples);
 

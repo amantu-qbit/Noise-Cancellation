@@ -35,6 +35,8 @@ OPTIONS:
                             uses unless asked]
     -r, --rate <HZ>         Sample rate [default 16000]
         --channels <N>      Channels [default 1]
+    -e, --echo              One more channel, that of a loudspeaker whose echo
+                            the server is to remove
         --format <FORMAT>   s16le, f32le, mulaw or alaw [default s16le]
         --chunk-ms <MS>     Audio per message in milliseconds; whole multiples
                             of 10 are answered at once [default 20]
@@ -55,12 +57,20 @@ struct Options {
     model: Option<quell::Model>,
     sample_rate: u32,
     channels: usize,
+    echo: bool,
     format: SampleFormat,
     chunk_ms: u64,
     ramp: Option<f64>,
     flood: bool,
     api_key: Option<String>,
     json: bool,
+}
+
+impl Options {
+    /// Channels that are sent.
+    fn sent_channels(&self) -> usize {
+        self.channels + self.echo as usize
+    }
 }
 
 impl Default for Options {
@@ -72,6 +82,7 @@ impl Default for Options {
             model: None,
             sample_rate: 16_000,
             channels: 1,
+            echo: false,
             format: SampleFormat::S16le,
             chunk_ms: 20,
             ramp: None,
@@ -100,6 +111,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>,
             "-m" | "--model" => options.model = Some(number(&arg, args.next())?),
             "-r" | "--rate" => options.sample_rate = number(&arg, args.next())?,
             "--channels" => options.channels = number(&arg, args.next())?,
+            "-e" | "--echo" => options.echo = true,
             "--format" => options.format = number(&arg, args.next())?,
             "--chunk-ms" => options.chunk_ms = number(&arg, args.next())?,
             "--ramp" => options.ramp = Some(number(&arg, args.next())?),
@@ -225,6 +237,8 @@ struct Shared {
     /// A clip of noisy speech, a whole number of messages long.
     clip: Bytes,
     message_bytes: usize,
+    /// Bytes of a message that comes back.
+    reply_bytes: usize,
     /// Messages sent on each stream.
     messages: usize,
     round_trip: Histogram,
@@ -270,7 +284,7 @@ async fn stream(shared: &Shared, index: usize) -> Result<(), String> {
             }
             let at = (offset + i) % clip_messages * shared.message_bytes;
             let piece = shared.clip.slice(at..at + shared.message_bytes);
-            position += piece.len() as u64;
+            position += shared.reply_bytes as u64;
             pending
                 .lock()
                 .unwrap()
@@ -396,12 +410,25 @@ fn clip(options: &Options, message_frames: usize) -> Bytes {
     let mut rng = Rng::new(2024);
     let speech = speech_like(&mut rng, options.sample_rate, frames);
     let noise = pink_noise(&mut rng, frames, 0.1);
-    let mono = mix_at_snr(&speech, &noise, 10.0);
-    let peak = mono.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-6);
-    let interleaved: Vec<f32> = mono
+    let mut mono = mix_at_snr(&speech, &noise, 10.0);
+    // The loudspeaker is heard 50 ms later, half as loud.
+    let mut played = Vec::new();
+    if options.echo {
+        played = speech_like(&mut rng, options.sample_rate, frames);
+        let later = &mut mono[options.sample_rate as usize / 20..];
+        for (heard, played) in later.iter_mut().zip(&played) {
+            *heard += 0.5 * played;
+        }
+    }
+    let peak = mono
         .iter()
-        .flat_map(|&s| std::iter::repeat_n(0.5 * s / peak, options.channels))
-        .collect();
+        .chain(&played)
+        .fold(1e-6f32, |m, s| m.max(s.abs()));
+    let mut interleaved = Vec::with_capacity(frames * options.sent_channels());
+    for (i, &s) in mono.iter().enumerate() {
+        interleaved.extend(std::iter::repeat_n(0.5 * s / peak, options.channels));
+        interleaved.extend(played.get(i).map(|&s| 0.5 * s / peak));
+    }
     let mut bytes = Vec::new();
     options.format.encode(&interleaved, &mut bytes);
     Bytes::from(bytes)
@@ -416,15 +443,18 @@ async fn run(options: Options) -> Result<bool, String> {
     if message_frames == 0 {
         return Err("--chunk-ms is shorter than one sample".into());
     }
-    let message_bytes = message_frames * options.channels * options.format.bytes();
+    let message_bytes = message_frames * options.sent_channels() * options.format.bytes();
     let messages = ((options.seconds * 1000.0 / options.chunk_ms as f64).round() as usize).max(1);
     let mut url = format!(
         "ws://{}/v1/stream?sample_rate={}&channels={}&format={}",
         options.addr,
         options.sample_rate,
-        options.channels,
+        options.sent_channels(),
         options.format.name()
     );
+    if options.echo {
+        url.push_str("&echo=true");
+    }
     if let Some(model) = options.model {
         url.push_str(&format!("&model={model}"));
     }
@@ -443,6 +473,7 @@ async fn run(options: Options) -> Result<bool, String> {
         clip: clip(&options, message_frames),
         url,
         message_bytes,
+        reply_bytes: message_frames * options.channels * options.format.bytes(),
         messages,
         round_trip: Histogram::new(),
         lag: Histogram::new(),
@@ -532,7 +563,7 @@ async fn run(options: Options) -> Result<bool, String> {
         };
         let mut out = format!(
             "{{\"connections\":{},\"completed\":{completed},\"failed\":{failed},\"model\":{},\
-             \"sample_rate\":{},\"channels\":{},\"format\":\"{}\",\"chunk_ms\":{},\
+             \"sample_rate\":{},\"channels\":{},\"echo\":{},\"format\":\"{}\",\"chunk_ms\":{},\
              \"flood\":{},\"elapsed_seconds\":{:.3},\"audio_seconds\":{audio_seconds:.3}",
             options.connections,
             options
@@ -540,6 +571,7 @@ async fn run(options: Options) -> Result<bool, String> {
                 .map_or("null".to_string(), |m| format!("\"{m}\"")),
             options.sample_rate,
             options.channels,
+            options.echo,
             options.format.name(),
             options.chunk_ms,
             options.flood,
@@ -574,7 +606,7 @@ async fn run(options: Options) -> Result<bool, String> {
         outln!("{out}");
     } else {
         outln!(
-            "{} stream{} to {}, {} s each: {}{} Hz, {} channel{}, {}, {} ms per message, {}",
+            "{} stream{} to {}, {} s each: {}{} Hz, {} channel{}{}, {}, {} ms per message, {}",
             options.connections,
             if options.connections == 1 { "" } else { "s" },
             options.addr,
@@ -585,6 +617,11 @@ async fn run(options: Options) -> Result<bool, String> {
             options.sample_rate,
             options.channels,
             if options.channels == 1 { "" } else { "s" },
+            if options.echo {
+                " and a loudspeaker"
+            } else {
+                ""
+            },
             options.format.name(),
             options.chunk_ms,
             if options.flood {
@@ -750,6 +787,9 @@ mod tests {
         assert_eq!(o.model, None);
         let o = parse("--model statistical").unwrap().unwrap();
         assert_eq!(o.model, Some(quell::Model::Statistical));
+        assert_eq!((o.echo, o.sent_channels()), (false, 1));
+        let o = parse("--echo --channels 2").unwrap().unwrap();
+        assert_eq!((o.echo, o.sent_channels()), (true, 3));
         assert_eq!(parse("").unwrap().unwrap().addr, "127.0.0.1:8080");
         for bad in [
             "-c 0",
