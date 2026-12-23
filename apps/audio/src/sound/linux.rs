@@ -3,42 +3,27 @@
 use super::{busy, denied, gone, mute};
 use super::{Begin, Capture, Format, Lost, Sound, Source, Stream, Supply};
 use crate::clock;
-use crate::pulse::{self, text, Connection, End, Layout};
+use crate::pulse::{self, text, Connection, End, Layout, Line, SINK};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
 use pulseaudio::protocol::{self, Command, Prop, ProtocolError, PulseError};
 use std::ffi::CStr;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// The sound server of the person who uses the computer.
 #[derive(Default)]
 pub struct Server {
-    /// The line for questions, which is kept from one to the next.
-    line: Mutex<Option<Connection>>,
-}
-
-impl Server {
-    /// Have `ask` put questions to the server.
-    fn ask<T>(&self, ask: impl Fn(&mut Connection) -> pulse::Result<T>) -> pulse::Result<T> {
-        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
-        match line.as_mut().map(&ask) {
-            // An answer, even if it is that there is no such thing.
-            Some(answer @ (Ok(_) | Err(ProtocolError::ServerError(_)))) => return answer,
-            // The server may have been started anew.
-            _ => *line = None,
-        }
-        ask(line.insert(Connection::open()?))
-    }
+    line: Line,
 }
 
 impl Sound for Server {
     fn scan(&self) -> Result<Devices, Problem> {
-        self.ask(scan).map_err(|_| mute())
+        self.line.ask(scan).map_err(|_| mute())
     }
 
     fn is_recorded(&self, input: &str) -> bool {
-        self.ask(|server| is_recorded(server, input))
+        self.line
+            .ask(|server| is_recorded(server, input))
             .unwrap_or(true)
     }
 
@@ -131,8 +116,13 @@ impl Sound for Server {
             }
         };
         let ended = move |end| lost(why(end));
+        // What people see in the mixer.
+        let name = match output {
+            SINK => c"Clean sound for calls",
+            _ => c"Clean sound",
+        };
         let stream = server
-            .play(&sink.name, c"Clean sound", layout, fill, ended)
+            .play(&sink.name, name, layout, fill, ended)
             .map_err(told)?;
         Ok(Box::new(stream))
     }

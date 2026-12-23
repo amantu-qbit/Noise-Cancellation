@@ -217,6 +217,12 @@ impl Listener {
     pub fn heard(&self) -> Heard {
         self.heard.lock().unwrap().clone()
     }
+
+    /// Whether there is something in the last half second that is as loud as it was played.
+    fn hears(&self) -> bool {
+        let samples = &self.heard.lock().unwrap().samples;
+        samples.len() > RATE / 2 && rms(&samples[samples.len() - RATE / 2..]) > 0.01
+    }
 }
 
 impl Drop for Listener {
@@ -270,6 +276,7 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     others_hear_the_voice_without_the_noise(&app, "mic", "quell_microphone");
     app.wait("the loudspeakers are heard", |state| state.live.echo_active);
     a_browser_can_record_it();
+    let app = what_was_muted_once_is_heard_the_next_time(app);
     drop(player);
     assert_eq!(server.defaults(), defaults);
     the_server_is_started_anew(&mut server, &app);
@@ -359,6 +366,64 @@ fn the_server_is_started_anew(server: &mut Server, app: &App) {
     let state = app.wait("it runs again", running);
     assert_eq!(state.microphone.state, MicrophoneState::Ready);
     assert_eq!(server.ours(), 2);
+}
+
+/// The numbers of whatever `pactl` lists as `kind` and has `line` in its description.
+fn numbers(kind: &str, line: &str) -> Vec<String> {
+    let list = pactl(&["list", kind]);
+    let found = list
+        .split("\n\n")
+        .filter(|part| part.lines().any(|is| is.trim() == line));
+    let number = |part: &str| Some(part.lines().next()?.split_once('#')?.1.into());
+    found.filter_map(number).collect()
+}
+
+/// Somebody has once muted and turned down in the mixer all that has to do with the app.
+fn what_was_muted_once_is_heard_the_next_time(app: App) -> App {
+    let ours = "application.name = \"Quell\"";
+    let check = "media.name = \"Clean sound\"";
+    let begin = |app: &App| {
+        app.engine.set_listening(true);
+        until("the person hears himself", || {
+            !numbers("sink-inputs", check).is_empty()
+        });
+        let call = Listener::start("quell_microphone", Instant::now());
+        until("the call hears him", || call.hears());
+        call
+    };
+    let hush = |kind: &str, name: &str| {
+        pactl(&[&format!("set-{kind}-mute"), name, "1"]);
+        pactl(&[&format!("set-{kind}-volume"), name, "30%"]);
+    };
+    let call = begin(&app);
+    hush("sink", "quell_sink");
+    hush("source", "quell_sink.monitor");
+    for stream in numbers("sink-inputs", ours) {
+        hush("sink-input", &stream);
+    }
+    // The module of the microphone has a recording as well.
+    let monitor = numbers("sources", "Name: quell_sink.monitor").remove(0);
+    let inner = numbers("source-outputs", &format!("Source: {monitor}"));
+    for stream in [numbers("source-outputs", ours), inner].concat() {
+        hush("source-output", &stream);
+    }
+    until("the call hears nothing", || !call.hears());
+    drop(call);
+    drop(app);
+
+    let app = App::new();
+    app.engine.set_live(true);
+    app.wait("it runs again", running);
+    drop(begin(&app));
+    let streams = pactl(&["list", "sink-inputs"]);
+    let check = streams.split("\n\n").find(|part| part.contains(check));
+    let check = check.unwrap();
+    assert!(
+        check.contains(" 30% "),
+        "it is as loud as he likes: {check}"
+    );
+    app.engine.set_listening(false);
+    app
 }
 
 fn a_microphone_comes_and_goes(server: &Server, app: &App) {

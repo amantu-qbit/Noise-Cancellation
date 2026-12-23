@@ -14,11 +14,14 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
+
+/// The name of the output that the Quell microphone listens to.
+pub const SINK: &str = "quell_sink";
 
 /// The longest that a healthy server takes to answer.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -111,6 +114,24 @@ impl Connection {
                 _ => {}
             }
         }
+    }
+}
+
+/// A line for questions, which is kept from one to the next.
+#[derive(Default)]
+pub struct Line(Mutex<Option<Connection>>);
+
+impl Line {
+    /// Have `ask` put questions to the server.
+    pub fn ask<T>(&self, ask: impl Fn(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut line = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match line.as_mut().map(&ask) {
+            // An answer, even if it is that there is no such thing.
+            Some(answer @ (Ok(_) | Err(ProtocolError::ServerError(_)))) => return answer,
+            // The server may have been started anew.
+            _ => *line = None,
+        }
+        ask(line.insert(Connection::open()?))
     }
 }
 
@@ -225,13 +246,21 @@ impl Drop for Stream {
     }
 }
 
+/// The server remembers under the id what a person does to a stream in the mixer, and without one
+/// under our name. Then all streams would have the same memory: who turns down what he hears of
+/// himself would be turned down in every call as well.
 fn properties(name: &CStr) -> protocol::Props {
     let mut properties = protocol::Props::new();
     properties.set(protocol::Prop::MediaName, name);
+    let id = format!("quell: {}", name.to_string_lossy());
+    properties.set(protocol::Prop::ApplicationId, text(&id));
     properties
 }
 
 /// Never moved to another device behind our back, which knows better what to do when one is gone.
+/// Never muted in the beginning, even if somebody has done that once: nobody would think of it in
+/// the next call. The volume is a part of the one that the device has, or some servers would turn
+/// that up as well.
 const FLAGS: protocol::stream::StreamFlags = protocol::stream::StreamFlags {
     start_corked: false,
     no_remap_channels: false,
@@ -242,12 +271,12 @@ const FLAGS: protocol::stream::StreamFlags = protocol::stream::StreamFlags {
     no_move: true,
     variable_rate: false,
     peak_detect: false,
-    start_muted: None,
+    start_muted: Some(false),
     adjust_latency: true,
     early_requests: false,
     no_inhibit_auto_suspend: false,
     fail_on_suspend: false,
-    relative_volume: false,
+    relative_volume: true,
     passthrough: false,
 };
 
@@ -311,7 +340,8 @@ impl Connection {
                 ..Default::default()
             },
             flags: FLAGS,
-            cvolume: Some(layout.volume()),
+            // Who turns down what he hears of himself wants it like that the next time as well.
+            cvolume: (sink.to_bytes() == SINK.as_bytes()).then(|| layout.volume()),
             props: properties(name),
             ..Default::default()
         });
@@ -433,9 +463,32 @@ fn listen(
     }
 }
 
+/// A line to a server that exists only in tests. `answer` gets every question with its number, and
+/// writes the reply.
+#[cfg(test)]
+pub fn pretend(
+    mut answer: impl FnMut(Command, u32, &mut UnixStream) + Send + 'static,
+) -> Connection {
+    let (socket, server) = UnixStream::pair().unwrap();
+    let version = protocol::MAX_VERSION;
+    thread::spawn(move || {
+        let mut server = BufReader::new(server);
+        while let Ok((question, command)) = protocol::read_command_message(&mut server, version) {
+            answer(command, question, server.get_mut());
+        }
+    });
+    Connection {
+        socket: BufReader::with_capacity(ROOM, socket),
+        version,
+        questions: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::sync::mpsc::channel;
 
     #[test]
     fn the_server_is_looked_for_where_it_may_be() {
@@ -461,6 +514,46 @@ mod tests {
             paths(&[folder, ("PULSE_SERVER", servers)]),
             ["/b/native", "/c/native", "/run/user/7/pulse/native"].map(Path::new)
         );
+    }
+
+    #[test]
+    fn a_stream_begins_to_be_heard_whatever_the_server_remembers() {
+        let layout = Layout {
+            rate: 48_000,
+            channels: protocol::ChannelMap::stereo(),
+            period: Duration::from_millis(10),
+        };
+        let (asked, questions) = channel();
+        let server = || {
+            let asked = asked.clone();
+            pretend(move |command, question, server| {
+                asked.send(command).unwrap();
+                let refused = Command::Error(protocol::PulseError::NoEntity);
+                let version = protocol::MAX_VERSION;
+                protocol::write_command_message(server, question, &refused, version).unwrap();
+            })
+        };
+        let recording = server().record(c"mic", c"Microphone", layout, |_| {}, |_| {});
+        assert!(recording.is_err());
+        for (sink, name) in [(c"quell_sink", c"For calls"), (c"headset", c"For oneself")] {
+            assert!(server().play(sink, name, layout, |_| {}, |_| {}).is_err());
+        }
+        let mut memories = HashSet::new();
+        // Only what a person hears of himself is as loud as he has made it.
+        for full in [true, true, false] {
+            let (flags, volume, properties) = match questions.recv().unwrap() {
+                Command::CreateRecordStream(asked) => (asked.flags, asked.cvolume, asked.props),
+                Command::CreatePlaybackStream(asked) => (asked.flags, asked.cvolume, asked.props),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(flags.start_muted, Some(false));
+            assert!(flags.relative_volume, "the device is not touched");
+            let volume = volume.map(|volume| volume.channels().to_vec());
+            assert_eq!(volume, full.then(|| vec![protocol::Volume::NORM; 2]));
+            let id = properties.get(protocol::Prop::ApplicationId);
+            memories.insert(id.unwrap().to_vec());
+        }
+        assert_eq!(memories.len(), 3, "each has its own");
     }
 
     #[test]
