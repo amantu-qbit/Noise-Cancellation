@@ -103,6 +103,37 @@ fn the_network_removes_typing_from_a_sentence() {
     }
 }
 
+/// On a telephone line on which nobody talks the last bit flickers, or stays
+/// at the smallest value that the code has. Whoever says something then is not
+/// to be taken for a sudden noise, because it is so much louder than before.
+#[test]
+fn an_idle_line_does_not_make_the_next_words_quiet() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/typing_clean.wav");
+    let (spec, sentence) = wav::read_file(file).unwrap();
+    let rate = spec.sample_rate;
+    let mut rng = Rng::new(23);
+    let bit = 1.0 / 32768.0;
+    let flicker: Vec<f32> = (0..rate * 10)
+        .map(|_| (rng.range(-1.5, 1.5)).round() * bit)
+        .collect();
+    for (what, idle) in [
+        ("flicker", flicker),
+        ("a constant", vec![8.0 * bit; rate as usize * 10]),
+    ] {
+        let mut call = sentence.clone();
+        call.extend(idle);
+        let again = call.len();
+        call.extend(&sentence);
+        let out = denoise(rate, Config::new(rate), &call);
+        let loud = sentence.iter().position(|x| x.abs() > 0.05).unwrap();
+        let words = loud..loud + rate as usize / 2;
+        let change = rms(&out[again..][words.clone()]) / rms(&sentence[words]);
+        let change = 20.0 * change.log10();
+        println!("after {what}: {change:.1} dB");
+        assert!(change > -2.0, "after {what}: {change:.1} dB");
+    }
+}
+
 #[test]
 fn noise_alone_is_attenuated_by_the_configured_amount() {
     let rate = 16_000;

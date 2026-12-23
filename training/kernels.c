@@ -162,7 +162,7 @@ static void add(long n, const float *RESTRICT x, float *RESTRICT sum) {
 /* The names are those of model.py. */
 struct sizes {
     long examples, frames, bins, bands, reach, widest, dim, blocks, hidden, groups, zones, taps, age, ahead;
-    float silence, level_rate;
+    float silence, level_rate, quiet;
 };
 
 /* The weights in the order in which PyTorch lists them. */
@@ -263,8 +263,11 @@ static void features(const struct sizes *z, const float *RESTRICT spectrum, floa
             out[i] = sqrtf(sqrtf(sqrtf((re * re + im * im) / hop + z->silence)));
             sum += out[i];
         }
-        float step = 1.0f / (carry[1] += 1.0f);
-        level += (sum / (float)z->bins - level) * (step > z->level_rate ? step : z->level_rate);
+        float now = sum / (float)z->bins;
+        if (carry[1] == 0.0f || now > z->quiet) {
+            float step = 1.0f / (carry[1] += 1.0f);
+            level += (now - level) * (step > z->level_rate ? step : z->level_rate);
+        }
         float all = 1.0f / level, turn = all * sqrtf(1.0f / hop);
 #pragma GCC ivdep
         for (long i = 0; i < z->bins; i++) {

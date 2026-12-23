@@ -3,8 +3,8 @@
 It works on the frames of the engine: 20 ms windows, one every 10 ms, 161
 frequencies up to 8 kHz. Those are gathered into 32 bands of `dim` numbers.
 Each block first lets the bands talk to each other, then gives every band a
-memory (a gated recurrence whose matrix all bands share). At the end every
-frequency gets a short complex filter over its last few frames.
+memory (a gated recurrence whose matrix eight neighbouring bands share). At the
+end every frequency gets a short complex filter over the last few frames.
 
 What follows is the definition of the network. For training on a CPU
 `Suppressor.forward` hands over to kernels.c, which computes the same.
@@ -26,8 +26,11 @@ WIDTHS = [2] * 10 + [3] * 4 + [4] * 4 + [5] * 3 + [6] * 3 + [8] * 3 + [10] * 3 +
 BANDS = len(WIDTHS)
 # Power below this counts as silence (full scale is 1).
 SILENCE = 1e-9
-# The level is a mean over about two seconds.
+# The level is a mean over about two seconds, of all frames but those that are
+# on average quieter than this, noise at -78 dB: an idle line says nothing about
+# how loud somebody is who talks next.
 LEVEL_RATE = 0.005
+QUIET = 0.1
 
 
 def window(size=2 * HOP, device=None):
@@ -53,14 +56,15 @@ def synthesise(spectrum, hop=HOP):
 def loudness(spectrum, carry):
     """|X| ** 0.25 for every frequency, and the running mean of that. The mean
     starts as the plain one of what there was so far. `carry` holds the mean
-    and the number of frames before these, and is brought up to date."""
+    and the number of frames that it is of, and is brought up to date."""
     real, imag = spectrum.real, spectrum.imag
     power = (real * real + imag * imag) / HOP + SILENCE
     root = power.sqrt().sqrt().sqrt()
     (mean, frames), means = carry.clone().unbind(-1), []
     for now in root.mean(-1).unbind(1):
-        frames = frames + 1
-        mean = mean + (now - mean) * (1 / frames).clamp(min=LEVEL_RATE)
+        counts = (frames == 0) | (now > QUIET)
+        frames = frames + counts
+        mean = mean + counts * (now - mean) * (1 / frames).clamp(min=LEVEL_RATE)
         means.append(mean)
     carry[:] = torch.stack([mean, frames], -1).detach()
     return root, torch.stack(means, 1).unsqueeze(-1)
@@ -189,11 +193,12 @@ class Suppressor(nn.Module):
         self.voice_bias = nn.Parameter(torch.zeros(()))
         self.sizes = dict(
             bands=BANDS, reach=reach, widest=max(WIDTHS), dim=dim, blocks=blocks, hidden=hidden,
-            groups=groups, zones=zones, taps=taps, age=self.age, ahead=ahead, silence=SILENCE, level_rate=LEVEL_RATE)
+            groups=groups, zones=zones, taps=taps, age=self.age, ahead=ahead, silence=SILENCE, level_rate=LEVEL_RATE,
+            quiet=QUIET)
 
     def nothing(self, examples):
         """What the audio before has left behind when there was none: the usual
-        level, the number of frames so far, and the memory of every block."""
+        level, the number of frames it is of, and the memory of every block."""
         return torch.zeros(examples, 2 + self.options["blocks"] * BANDS * self.dim, device=self.voice.device)
 
     def understand(self, spectrum, carry=None):

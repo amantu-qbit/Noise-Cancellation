@@ -44,7 +44,8 @@ class Sizes(ctypes.Structure):
 
     _fields_ = [(name, ctypes.c_long) for name in (
         "examples", "frames", "bins", "bands", "reach", "widest", "dim", "blocks", "hidden",
-        "groups", "zones", "taps", "age", "ahead")] + [("silence", ctypes.c_float), ("level_rate", ctypes.c_float)]
+        "groups", "zones", "taps", "age", "ahead")] + [("silence", ctypes.c_float), ("level_rate", ctypes.c_float),
+                       ("quiet", ctypes.c_float)]
 
 
 def _run(function, *arguments):

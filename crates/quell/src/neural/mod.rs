@@ -32,8 +32,8 @@ use kernels::{apply, multiply, Onto, View};
 use lanes::{sigmoids, Lanes};
 pub(crate) use weights::Weights;
 
-/// Frequencies the network reads and filters: 50 Hz to 8 kHz. Bin 0 is
-/// dropped.
+/// Frequencies the network filters: 50 Hz to 8 kHz. Bin 0 counts for the
+/// level, and the lowest band reads it, but it does not come out.
 pub(crate) const BINS: usize = 160;
 /// How many of them each band covers, from low to high.
 const WIDTHS: [usize; BANDS] = [
@@ -61,8 +61,11 @@ const SILENCE: f32 = 1e-9;
 /// Spectra come scaled by `1 / hop`; the network knows them scaled by
 /// `1 / sqrt(160)` at 160 samples per hop.
 const INPUT_SCALE: f32 = 160.0;
-/// The level is a mean over about two seconds.
+/// The level is a mean over about two seconds, of all frames but those that
+/// are on average quieter than this, noise at -78 dBFS: an idle line says
+/// nothing about how loud somebody is who talks next.
 const LEVEL_RATE: f32 = 0.005;
+const QUIET: f32 = 0.1;
 
 /// The complex filters come as separate runs of real and imaginary parts,
 /// one of each per tap.
@@ -320,8 +323,10 @@ impl NeuralSuppressor {
             power.sqrt().sqrt().sqrt().store(root.as_mut_ptr().add(k));
         }
         let mean = crate::spectral::sum(&root[..BINS + 1]) / (BINS + 1) as f32;
-        self.frames = self.frames.saturating_add(1);
-        self.level += (mean - self.level) * (1.0 / self.frames as f32).max(LEVEL_RATE);
+        if self.frames == 0 || mean > QUIET {
+            self.frames = self.frames.saturating_add(1);
+            self.level += (mean - self.level) * (1.0 / self.frames as f32).max(LEVEL_RATE);
+        }
         let level = S::splat(1.0 / self.level);
         let turn = S::splat(INPUT_SCALE.sqrt());
         for k in (0..SPAN).step_by(S::N) {

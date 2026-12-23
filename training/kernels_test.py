@@ -28,7 +28,7 @@ def after(function, spectrum, carry):
 
 def main():
     torch.manual_seed(1)
-    sound = torch.randn(3, 60 * model.HOP) * torch.logspace(-3, -1, 60 * model.HOP)
+    sound = torch.randn(3, 60 * model.HOP) * torch.logspace(-5, -1, 60 * model.HOP)
     spectrum = model.analyse(sound)
     for options in ({}, dict(dim=64, blocks=1, groups=1, taps=2, ahead=2),
                     dict(blocks=2, hidden=16, zones=1, taps=5, ahead=0)):
