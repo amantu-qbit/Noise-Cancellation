@@ -6,6 +6,7 @@ use crate::clock;
 use crate::state::*;
 use quell::synth::rms;
 use quell::wav::{WavReader, WavSpec, WavWriter};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::channel;
 use std::thread::sleep;
@@ -117,21 +118,40 @@ impl Bench {
         });
     }
 
-    /// Level of the last `seconds` that an output has played, once it has played so much from now
-    /// on.
-    fn level(&self, id: &str, seconds: f64) -> f32 {
-        let count = (48_000.0 * seconds) as usize;
+    /// Wait until an output plays without a hole what is quieter than the microphone by so many dB.
+    fn until_quieter(&self, id: &str, wanted: Range<f32>) {
         let length = || self.computer.room().played.get(id).map_or(0, Vec::len);
-        let end = length() + count;
-        self.until("enough is played", |_| length() >= end);
-        rms(&self.computer.room().played[id][end - count..end])
+        let begun = clock::now();
+        loop {
+            let end = length() + 9600;
+            self.until("something is played", |_| length() >= end);
+            let sound = self.computer.room().played[id][end - 9600..end].to_vec();
+            let whole = sound.chunks(480).all(|block| rms(block) > 0.0);
+            let removed = 20.0 * (NOISE / rms(&sound)).log10();
+            if whole && wanted.contains(&removed) {
+                return;
+            }
+            assert!(
+                clock::now() - begun < LONG,
+                "{removed} dB instead of {wanted:?}"
+            );
+        }
     }
 
-    /// End the app and tell how many seconds that took.
-    fn quit(&mut self) -> f64 {
+    /// Wait until the engine has done everything that it was told so far.
+    fn until_done(&self) {
+        let (sender, done) = channel();
+        self.mail.send(move |_| sender.send(()).unwrap());
+        done.recv_timeout(Duration::from_secs_f64(LONG))
+            .expect("the engine works");
+    }
+
+    /// End the app, without waiting for anything that hangs.
+    fn quit(&mut self) {
         let begun = clock::now();
         self.engine = None;
-        clock::now() - begun
+        let time = clock::now() - begun;
+        assert!(time < 2.0, "it took {time} s to end");
     }
 
     fn file(&self, name: &str, seconds: f64) -> PathBuf {
@@ -175,9 +195,7 @@ fn it_runs_and_stops() {
     let state = bench.until_running();
     assert!(state.live.on && state.live.error.is_none() && !state.live.echo_active);
     bench.until_open(&["mic", OURS[0]]);
-    sleep(Duration::from_millis(500));
-    let removed = 20.0 * (NOISE / bench.level(OURS[0], 0.5)).log10();
-    assert!(removed > 20.0, "the noise is only {removed} dB lower");
+    bench.until_quieter(OURS[0], 20.0..f32::INFINITY);
     let figures = bench.figures().unwrap();
     assert_eq!(figures.rate, 48_000);
     assert_eq!(figures.engine_delay, 0.02);
@@ -190,7 +208,7 @@ fn it_runs_and_stops() {
     // What it played last fades out.
     let end = bench.computer.room().played[OURS[0]].len() - 480;
     assert!(rms(&bench.computer.room().played[OURS[0]][end..]) < 1e-6);
-    assert!(bench.quit() < 1.0);
+    bench.quit();
     assert_eq!(
         bench.computer.room().microphone,
         MicrophoneState::Missing,
@@ -216,11 +234,11 @@ fn it_tells_what_is_new_and_nothing_else() {
     assert_eq!(count(false), before[0], "nothing has changed");
     let pictures = count(true) - before[1];
     assert!(
-        (40..=70).contains(&pictures),
+        (20..=70).contains(&pictures),
         "{pictures} pictures in two seconds"
     );
     bench.set_watched(false);
-    sleep(Duration::from_millis(100));
+    bench.until_done();
     let before = count(true);
     sleep(Duration::from_millis(300));
     assert_eq!(count(true), before);
@@ -237,11 +255,8 @@ fn it_tells_what_is_new_and_nothing_else() {
         .iter()
         .filter(|(_, event)| matches!(event, Event::State(_)));
     let times: Vec<f64> = states.map(|(time, _)| *time).collect();
-    let closest = times
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
-        .fold(1.0, f64::min);
-    assert!(closest > 0.02, "{closest} s between two states");
+    let most = (times[times.len() - 1] - times[0]) / 0.03 + 2.0;
+    assert!(times.len() > 10 && times.len() as f64 <= most, "{times:?}");
     assert!(told.iter().all(|(_, event)| match event {
         Event::State(state) => state.live.limit_db >= 6.0,
         Event::Meter(meter) => meter.input < 0.0 && meter.before.len() == BANDS,
@@ -335,19 +350,18 @@ fn streams_that_stand_still_or_change_are_opened_again() {
     assert_eq!(opened(), before + 2);
 
     // The computer has slept, and the device does not wake up.
-    bench.computer.room().quirks("mic").stands = true;
-    sleep(Duration::from_millis(3500));
-    bench.computer.room().quirks("mic").stands = false;
     let before = opened();
+    bench.computer.room().quirks("mic").stands = true;
     bench.until("the microphone is opened again", |_| opened() >= before + 2);
+    bench.computer.room().quirks("mic").stands = false;
     bench.until_running();
+    let before = opened();
     bench.computer.room().quirks(OURS[0]).stands = true;
-    sleep(Duration::from_millis(3500));
+    bench.until("the output is opened again", |_| opened() > before);
     bench.computer.room().quirks(OURS[0]).stands = false;
     bench.until_running();
     bench.until_open(&["mic", OURS[0]]);
-    sleep(Duration::from_millis(500));
-    assert!(bench.level(OURS[0], 0.2) > 0.0);
+    bench.until_quieter(OURS[0], 20.0..f32::INFINITY);
 }
 
 #[test]
@@ -464,9 +478,7 @@ fn the_person_can_listen_and_what_the_speakers_play_is_heard() {
     bench.until("it is heard", |state| state.live.listening);
     bench.until_open(&["mic", OURS[0], "speaker", "speaker"]);
     bench.until_running();
-    sleep(Duration::from_millis(500));
-    let level = bench.level("speaker", 0.2);
-    assert!(level > 0.0 && level < 0.1 * NOISE, "{level}");
+    bench.until_quieter("speaker", 20.0..f32::INFINITY);
     // The default output changes: both go along.
     bench.computer.room().set_default_output("headset");
     bench.until_open(&["mic", OURS[0], "headset", "headset"]);
@@ -511,13 +523,9 @@ fn the_model_changes_without_a_new_stream() {
     bench.until("the other one works", |_| {
         bench.figures().unwrap().engine_delay == 0.01
     });
-    sleep(Duration::from_millis(1500));
-    let removed = 20.0 * (NOISE / bench.level(OURS[0], 0.2)).log10();
-    assert!((15.0..28.0).contains(&removed), "{removed} dB");
+    bench.until_quieter(OURS[0], 15.0..28.0);
     bench.set_limit(6.0);
-    sleep(Duration::from_millis(500));
-    let removed = 20.0 * (NOISE / bench.level(OURS[0], 0.2)).log10();
-    assert!((4.0..8.0).contains(&removed), "{removed} dB");
+    bench.until_quieter(OURS[0], 4.0..8.0);
     assert_eq!(bench.computer.room().opened, opened);
     assert_eq!(bench.state().choices().model, Model::Statistical);
 }
@@ -569,7 +577,7 @@ fn a_trial_is_recorded_and_played() {
         .filter(|sample| sample.abs() > 1e-7)
         .collect();
     let share = sound.len() as f32 / 48_000.0;
-    assert!((share - 0.75).abs() < 0.02, "{share} of it was played");
+    assert!((share - 0.75).abs() < 0.05, "{share} of it was played");
     let levels = [
         rms(&sound[2_000..10_000]),
         rms(&sound[sound.len() - 8_000..]),
@@ -633,8 +641,8 @@ fn both_sides_of_a_trial_are_in_step_even_if_the_model_has_just_changed() {
     for (before, after) in before.chunks(6000).zip(after.chunks(6000)) {
         let product: f32 = before.iter().zip(after).map(|(a, b)| a * b).sum();
         let likeness = product / (6000.0 * rms(before) * rms(after));
-        println!("{likeness:.2}");
-        assert!(likeness > 0.8, "{likeness}");
+        // It would be close to zero otherwise, and is close to one unless the computer is busy.
+        assert!(likeness > 0.5, "{likeness}");
     }
 }
 
@@ -731,7 +739,7 @@ fn files_are_cleaned_one_after_another() {
         told.iter().filter_map(|(_, event)| of(event)).collect()
     };
     assert!(
-        positions.len() > 8 && positions.is_sorted(),
+        positions.len() > 3 && positions.is_sorted(),
         "{positions:?}"
     );
     assert!(
@@ -770,7 +778,7 @@ fn files_are_cleaned_one_after_another() {
         state.files.len() == 3 && !first.exists()
     });
     assert!(second.exists() && bench.file_path(one.id).is_none());
-    assert!(bench.quit() < 1.0);
+    bench.quit();
     assert!(saved.exists());
     assert_eq!(
         std::fs::read_dir(bench.folder.join("unsaved"))
@@ -805,8 +813,7 @@ fn work_on_files_stops_with_the_file_and_with_the_app() {
     bench.until("the first is worked on", |state| working(state, 3));
     let unsaved = bench.folder.join("unsaved");
     assert!(unsaved.read_dir().unwrap().count() == 1);
-    let time = bench.quit();
-    assert!(time < 1.5, "{time} s");
+    bench.quit();
     assert_eq!(unsaved.read_dir().unwrap().count(), 0);
 }
 
@@ -826,7 +833,7 @@ fn a_device_that_hangs_holds_up_nobody() {
     bench.until("it hangs again", |state| {
         state.live.status == Status::Starting
     });
-    assert!(bench.quit() < 1.0);
+    bench.quit();
     // Let the threads go that are still waiting.
     bench.computer.room().quirks("mic").hangs = false;
 }

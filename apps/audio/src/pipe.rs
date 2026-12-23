@@ -79,7 +79,7 @@ impl Progress {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Gauge {
     /// Seconds from the moment that a sound has been recorded to the moment that it has been
-    /// handed to the output.
+    /// handed to the output. 0 while nothing is played.
     pub delay: f64,
     /// By how much the clock of the recording is faster than that of the output, as a ratio.
     pub drift: f64,
@@ -122,8 +122,10 @@ pub struct Watch(Arc<Shared>);
 
 impl Watch {
     pub fn gauge(&self) -> Gauge {
+        let delay = self.0.delay(self.0.exit.get());
+        let playing = self.0.playing.load(Relaxed);
         Gauge {
-            delay: self.0.delay(self.0.exit.get()),
+            delay: if playing { delay } else { 0.0 },
             drift: self.0.drift.get(),
             gaps: self.0.gaps.load(Relaxed),
         }

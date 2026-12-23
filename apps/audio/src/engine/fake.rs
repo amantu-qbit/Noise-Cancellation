@@ -168,11 +168,12 @@ impl Computer {
             let ended = loop {
                 next += 0.01;
                 let pause = next - clock::now();
+                // If the tests keep the real computer busy, everything happens late, but all of it.
                 if pause > 0.0 {
+                    if stopped.load(Relaxed) {
+                        break false;
+                    }
                     thread::sleep(Duration::from_secs_f64(pause));
-                }
-                if stopped.load(Relaxed) {
-                    break false;
                 }
                 let mut room = computer.room();
                 if !room.there(&id) || room.quirks(&id).rate != quirks.rate {

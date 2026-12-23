@@ -74,7 +74,7 @@ pub struct Figures {
     /// The part of the time that the work takes, from 0 to 1.
     pub load: f64,
     /// Seconds from the callback of the microphone to that of the output, without the delay of
-    /// the engine.
+    /// the engine. 0 while nothing is played.
     pub delay: f64,
     /// Seconds that the engine adds.
     pub engine_delay: f64,

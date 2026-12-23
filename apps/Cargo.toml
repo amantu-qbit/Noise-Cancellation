@@ -26,5 +26,5 @@ opt-level = 2
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true
+# Not `panic = "abort"`: a decoder that stumbles over a damaged file is not to end a call.
