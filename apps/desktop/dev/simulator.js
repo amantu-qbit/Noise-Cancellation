@@ -284,6 +284,7 @@ const commands = {
   file_reveal: () => {},
 
   set_setting: ({ name, value }) => void (state.settings[name] = value),
+  quit: () => console.info("would quit"),
   open_link: ({ what }) => console.info("would open", what),
 };
 

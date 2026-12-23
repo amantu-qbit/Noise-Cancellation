@@ -34,11 +34,12 @@ And run its tests, which on Linux start private sound servers and never touch yo
 cargo test
 ```
 
-The interface can be worked on in an ordinary browser, with a simulated engine. Serve `desktop/ui`
-and open it; `desktop/ui/dev/simulator.js` lists what can be put into the address.
+The interface can be worked on in an ordinary browser, with a simulated engine. Serve the folder
+`desktop` and open <http://localhost:8000/ui/>. The head of `desktop/dev/simulator.js` lists what can
+be put into the address to see every state.
 
 ```bash
-python3 -m http.server -d desktop/ui 8000
+python3 -m http.server -d desktop 8000
 ```
 
 ## Build an installer

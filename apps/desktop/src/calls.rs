@@ -55,6 +55,7 @@ pub fn all() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         file_save,
         file_reveal,
         set_setting,
+        quit,
         open_link,
     ]
 }
@@ -288,6 +289,12 @@ fn file_reveal(id: u32, app: AppHandle, quell: Quell) -> Result<(), String> {
 #[tauri::command]
 fn set_setting(name: String, value: Value, quell: Quell) -> Result<(), String> {
     quell.set(&name, value)
+}
+
+/// For desktops that have no place for the icon with the menu.
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]

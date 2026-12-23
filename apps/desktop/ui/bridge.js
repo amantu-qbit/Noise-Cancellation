@@ -2,11 +2,11 @@
 // described in ../README.md.
 //
 // Inside the app every call goes to the Rust side. In an ordinary browser a
-// simulated engine takes its place (dev/simulator.js), so that the interface
-// can be worked on without building the app: serve this folder and open it.
+// simulated engine takes its place (../dev/simulator.js), so that the interface
+// can be worked on without building the app.
 
 const tauri = globalThis.__TAURI__;
-const backend = tauri ? app() : (await import("./dev/simulator.js")).default;
+const backend = tauri ? app() : (await import("../dev/simulator.js")).default;
 
 function app() {
   // This is an app and no page: it has no menu with "back" and "reload".

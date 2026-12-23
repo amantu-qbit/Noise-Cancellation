@@ -2,7 +2,7 @@
 
 The window (`ui`: HTML, CSS and plain JavaScript modules) talks to the Rust side through
 `ui/bridge.js`: `call(name, args)` returns a promise, `on(name, handler)` listens. In a browser
-`ui/dev/simulator.js` takes the place of the engine.
+`dev/simulator.js` takes the place of the engine.
 
 The window decides nothing and remembers nothing but what is on the screen, such as which page is
 open. It draws the state that it is told, and asks for changes. When a change has come about, the
@@ -73,4 +73,5 @@ sentence for the person.
 | `files_save()` | Asks for a folder, and saves all clean files that are not saved yet. Resolves to their number |
 | `file_reveal({ id })` | Shows a saved file in its folder |
 | `set_setting({ name, value })` | |
+| `quit()` | Ends the app, for desktops that have no place for its icon |
 | `open_link({ what })` | `cable`, `source`, `releases`, `help`, `sound_settings`, `privacy_settings` |
