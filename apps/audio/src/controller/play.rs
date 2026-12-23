@@ -3,6 +3,7 @@
 use super::{default, Controller};
 use crate::files::Pair;
 use crate::player::{Player, Tape};
+use crate::slot::{Moving, Slot};
 use crate::state::{Code, Event, Playback, Playing, Problem, Side, TrialState};
 use crate::trial::Recording;
 use std::path::PathBuf;
@@ -49,6 +50,7 @@ impl Controller {
     }
 
     pub fn trial_side(&mut self, side: Side) {
+        self.complaint = None;
         self.state.trial.side = side;
     }
 
@@ -65,6 +67,7 @@ impl Controller {
     }
 
     pub fn trial_clear(&mut self) {
+        self.complaint = None;
         if self.state.trial.state == TrialState::Playing {
             self.play = None;
         }
@@ -92,6 +95,7 @@ impl Controller {
     }
 
     pub fn file_side(&mut self, side: Side) {
+        self.complaint = None;
         if let Some(playing) = &mut self.state.playing {
             playing.side = side;
         }
@@ -162,7 +166,7 @@ impl Controller {
             }
             None if problem.is_some() => {
                 self.trial_clear();
-                // Otherwise the state of the engine says it.
+                // While the engine is on, it needs the microphone as well and says so itself.
                 self.complaint = problem.filter(|_| !self.state.live.on);
             }
             None => trial.position = 0.0,
@@ -172,12 +176,11 @@ impl Controller {
     /// Open what is to be played, and say how far it has come.
     pub fn advance_player(&mut self, now: f64) {
         let ears = default(&self.state.devices.outputs);
-        if self.play.is_some() && (ears.is_none() || self.player.problem().is_some()) {
-            let none = Problem::new(Code::NoOutput, "There is nothing to play the sound with.");
-            let problem = self.player.problem().cloned().unwrap_or(none);
-            self.complaint = (!self.state.live.on).then_some(problem);
+        let request = self.play.as_ref();
+        if let Some(problem) = request.and_then(|_| self.silence(&self.player)) {
             self.trial_stop();
             self.file_stop();
+            self.complaint = Some(problem);
         }
         let key = self
             .play
@@ -239,6 +242,25 @@ impl Controller {
                 }
             }
         }
+    }
+
+    /// Listening ends when there is nothing to listen with.
+    pub fn advance_listening(&mut self) {
+        // While the sound system does not say what there is, that may still come back.
+        if !self.state.live.listening || !matches!(self.seen, Some(Ok(()))) {
+            return;
+        }
+        if let Some(problem) = self.silence(&self.listening) {
+            self.state.live.listening = false;
+            self.complaint = Some(problem);
+        }
+    }
+
+    /// What keeps the person from hearing what is to be played in `slot`, if anything does.
+    fn silence<T: Moving>(&self, slot: &Slot<T>) -> Option<Problem> {
+        let none = || Problem::new(Code::NoOutput, "There is nothing to play the sound with.");
+        let has_ears = default(&self.state.devices.outputs).is_some();
+        slot.problem().cloned().or((!has_ears).then(none))
     }
 
     /// What makes the tape that is to be played, on a thread that may wait for a disk.

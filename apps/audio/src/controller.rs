@@ -124,7 +124,7 @@ pub struct Controller {
     player: Slot<Player>,
     /// Why the wish of the person cannot be fulfilled even before any stream is opened.
     obstacle: Option<Problem>,
-    /// What has gone wrong while the engine was off.
+    /// Why nothing has come of what the person did last. Whatever is done next takes it away.
     complaint: Option<Problem>,
 
     /// The recording that the person wants, as soon as there is a microphone.
@@ -283,6 +283,7 @@ impl Controller {
         self.player.watch(now);
         self.advance_trial(now);
         self.advance_player(now);
+        self.advance_listening();
         self.advance_files();
         if self.state.microphone.in_use {
             self.call_ends = now + LINGER;
@@ -528,17 +529,20 @@ impl Controller {
             let slots = self.input.problem().or(self.main.problem());
             problem = self.obstacle.as_ref().or(slots);
         }
-        if !on {
-            problem = self.complaint.as_ref().or(problem);
+        // Trouble that has just begun matters more than what the person has tried before.
+        if problem.is_some() && self.state.live.status != Status::Error {
+            self.complaint = None;
         }
-        let status = match problem {
+        let complaint = self.complaint.as_ref();
+        // While the engine is on, its status is about the call alone.
+        let status = match problem.or(complaint.filter(|_| !on)) {
             Some(_) => Status::Error,
             None if !on => Status::Off,
             None if !needed => Status::Waiting,
             None if self.input.moves() && self.main.moves() => Status::Running,
             None => Status::Starting,
         };
-        let error = problem.cloned();
+        let error = complaint.or(problem).cloned();
         let live = &mut self.state.live;
         (live.status, live.error) = (status, error);
         live.echo_active = live.on && self.speakers.number().is_some();
@@ -655,13 +659,25 @@ impl Controller {
     }
 
     pub fn set_limit(&mut self, db: f32) {
+        self.complaint = None;
         if db.is_finite() {
             self.state.live.limit_db = db.clamp(LIMITS[0], LIMITS[1]);
         }
     }
 
+    pub fn set_echo(&mut self, on: bool) {
+        self.complaint = None;
+        self.state.live.echo = on;
+    }
+
     pub fn set_model(&mut self, model: Model) {
+        self.complaint = None;
         self.state.live.model = model;
+    }
+
+    pub fn set_listening(&mut self, on: bool) {
+        self.complaint = None;
+        self.state.live.listening = on && self.state.live.on;
     }
 
     /// Install the Quell microphone, or remove it. Nothing is played to it meanwhile.

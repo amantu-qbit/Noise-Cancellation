@@ -78,6 +78,7 @@ impl Files {
 
 impl Controller {
     pub fn files_add(&mut self, paths: Vec<PathBuf>) {
+        self.complaint = None;
         if self.files.folder.is_none() {
             self.files.folder = Folder::new(&self.files.base).ok().map(Arc::new);
         }
@@ -147,6 +148,7 @@ impl Controller {
     }
 
     pub fn file_remove(&mut self, id: u32) {
+        self.complaint = None;
         if self.state.playing.is_some_and(|playing| playing.id == id) {
             self.file_stop();
         }
@@ -161,6 +163,7 @@ impl Controller {
 
     /// Copy the clean version of a file to `path`.
     pub fn file_save(&mut self, id: u32, path: PathBuf, done: Done) {
+        self.complaint = None;
         let Some([_, result]) = self.files.sides(id) else {
             let message = "There is no clean version of this file.";
             return done(Err(Problem::new(Code::Other, message)));

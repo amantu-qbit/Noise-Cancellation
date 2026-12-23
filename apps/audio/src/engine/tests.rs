@@ -592,6 +592,101 @@ fn the_person_can_listen_and_what_the_speakers_play_is_heard() {
 }
 
 #[test]
+fn with_nothing_to_play_the_sound_with_it_runs_and_says_so() {
+    let bench = Bench::with(quiet(), |room| {
+        room.unplug("speaker");
+        room.unplug("headset");
+    });
+    let complaint = |what: &str| {
+        let state = bench.until(what, |state| state.live.error.is_some());
+        let error = state.live.error.clone().unwrap();
+        assert_eq!(error.message, "There is nothing to play the sound with.");
+        assert_eq!(error.code, Code::NoOutput);
+        state
+    };
+    let silence = |what: &str| bench.until(what, |state| state.live.error.is_none());
+    bench.set_live(true);
+    bench.until_running();
+    let begun = clock::now();
+    bench.set_listening(true);
+    assert!(!complaint("nobody can listen").live.listening);
+    // Whatever the person does next takes the complaint away.
+    bench.set_limit(20.0);
+    silence("the limit is changed");
+
+    bench
+        .mail
+        .send(|controller| controller.state.trial.seconds = 0.2);
+    bench.trial_record();
+    bench.until("the trial is ready", |state| {
+        state.trial.state == TrialState::Ready
+    });
+    bench.trial_play(Side::After, 0.0);
+    let state = complaint("the trial is not heard");
+    assert_eq!(state.trial.state, TrialState::Ready);
+    bench.trial_clear();
+    silence("the trial is gone");
+
+    bench.files_add(vec![bench.file("a.wav", 1.0)]);
+    bench.until("the file is done", |state| {
+        let mut files = state.files.iter();
+        files.any(|file| file.state == FileState::Done)
+    });
+    bench.file_play(1, Side::After, 0.0);
+    assert_eq!(complaint("the file is not heard").playing, None);
+    bench.file_remove(1);
+    silence("the file is gone");
+
+    // Nobody in the call has noticed any of it.
+    bench.until_quieter(OURS[0], 15.0..f32::INFINITY);
+    for (at, event) in bench.told.lock().unwrap().iter() {
+        if let (true, Event::State(state)) = (*at > begun, event) {
+            assert_eq!(state.live.status, Status::Running);
+        }
+    }
+}
+
+#[test]
+fn listening_ends_with_its_output_but_trouble_in_the_call_matters_more() {
+    let bench = Bench::new();
+    // Let a stream end that cannot be opened again.
+    let refuse = |id: &str, problem: &Problem| {
+        let refuses = Some(problem.clone());
+        let rate = 44_100;
+        *bench.computer.room().quirks(id) = Quirks {
+            refuses,
+            rate,
+            ..Default::default()
+        };
+    };
+    bench.set_live(true);
+    bench.until_running();
+    bench.set_listening(true);
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    let taken = Problem::new(Code::Busy, "Taken.");
+    refuse("speaker", &taken);
+    let state = bench.until("nobody can listen", |state| state.live.error.is_some());
+    assert_eq!(state.live.error.as_ref(), Some(&taken));
+    assert_eq!(state.live.status, Status::Running);
+    assert!(!state.live.listening);
+
+    // The microphone fails: that is what the person has to know.
+    let denied = Problem::new(Code::Permission, "No.");
+    refuse("mic", &denied);
+    assert_eq!(bench.until_error(Code::Permission), denied);
+    // Who tries to listen all the same is answered, but nobody is to believe that it runs.
+    bench.computer.room().unplug("speaker");
+    bench.computer.room().unplug("headset");
+    bench.until("the outputs are gone", |state| {
+        state.devices.outputs.is_empty()
+    });
+    bench.set_listening(true);
+    bench.until_error(Code::NoOutput);
+    bench.set_listening(false);
+    assert_eq!(bench.until_error(Code::Permission), denied);
+}
+
+#[test]
 fn it_runs_without_what_the_speakers_play() {
     let choices = Choices {
         echo: true,

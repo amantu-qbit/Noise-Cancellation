@@ -89,6 +89,8 @@ pub struct Live {
     pub on: bool,
     /// What is the case.
     pub status: Status,
+    /// What stands in the way, or why nothing has come of what the person did last, whatever the
+    /// status is. The next action takes the latter away.
     pub error: Option<Problem>,
     pub input: Option<String>,
     pub output: Option<String>,
@@ -97,6 +99,7 @@ pub struct Live {
     /// Whether the sound of the loudspeakers is really being recorded for that.
     pub echo_active: bool,
     pub model: Model,
+    /// Ends with `on`, and when there is nothing to listen with.
     pub listening: bool,
 }
 
