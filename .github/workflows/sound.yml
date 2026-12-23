@@ -34,45 +34,29 @@ jobs:
         run: reg add HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /t REG_SZ /d Allow /f
       - name: The cable that people install
         uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
-      - name: What is there
-        run: |
-          Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
-          Get-PnpDevice -Class MEDIA | Format-List Status, FriendlyName, InstanceId, HardwareID | Out-String | Write-Host
-      - name: The same cable again
-        timeout-minutes: 2
-        continue-on-error: true
-        run: |
-          $folder = (Get-ChildItem $env:RUNNER_WORKSPACE\..\_actions\LABSN\sound-ci-helpers -Recurse -Filter devcon.exe)[0].DirectoryName
-          Get-ChildItem $folder -Recurse | Format-Table -AutoSize Length, FullName | Out-String | Write-Host
-          Set-Location $folder
-          .\devcon.exe install vbcable\vbMmeCable64_win10.inf VBAudioVACWDM | Out-Host
-          foreach ($service in "AudioEndpointBuilder", "AudioSrv") { Restart-Service $service -Force }
-          Start-Sleep 3
-          Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
-      - name: The Hi-Fi Cable
+      # Its setup waits for somebody who presses a button when all is done.
+      - name: Another one, which stands in for a microphone
         timeout-minutes: 3
-        continue-on-error: true
         run: |
           curl.exe -sSfL -o $env:RUNNER_TEMP\hifi.zip https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip
           Expand-Archive $env:RUNNER_TEMP\hifi.zip $env:RUNNER_TEMP\hifi
-          Get-ChildItem $env:RUNNER_TEMP\hifi -Recurse | Format-Table -AutoSize Length, FullName | Out-String | Write-Host
-          $setup = (Get-ChildItem $env:RUNNER_TEMP\hifi -Recurse -Filter *.exe)[0].FullName
-          Get-AuthenticodeSignature $setup | Format-List | Out-String | Write-Host
-          $process = Start-Process $setup "-i -h" -PassThru
-          if (-not $process.WaitForExit(60000)) { Write-Host "It waits for somebody"; $process.Kill() }
-          Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
+          $process = Start-Process $env:RUNNER_TEMP\hifi\HiFiCableAsioBridgeSetup.exe "-i -h" -PassThru
+          if (-not $process.WaitForExit(30000)) { $process.Kill() }
+          Get-PnpDevice -Class MEDIA | Format-Table -AutoSize Status, FriendlyName, InstanceId, Problem | Out-String | Write-Host
+          foreach ($service in "AudioEndpointBuilder", "AudioSrv") { Restart-Service $service -Force }
+          Start-Sleep 3
       - name: What is there now
         run: Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
       - run: cargo test -p quell-audio --locked --test cables -- --nocapture
         env:
-          QUELL_ROOM: 2- VB-Audio Virtual Cable
+          QUELL_ROOM: VB-Audio Hi-Fi Cable
 
   mac:
     name: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        os: [macos-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -91,28 +75,27 @@ jobs:
           cargo build --release --locked -p quell-check
           sudo target/release/quell-check install "target/bundle/Quell Microphone.driver"
           target/release/quell-check list | grep "default devices\|^device"
+      # As if the person had answered "Allow" when macOS asked.
+      - name: Allow recording what the loudspeakers play
+        run: |
+          list="Library/Application Support/com.apple.TCC/TCC.db"
+          for file in "/$list" "$HOME/$list"; do
+            sudo sqlite3 "$file" "
+              create temp table new as select * from access where service = 'kTCCServiceMicrophone';
+              update new set service = 'kTCCServiceAudioCapture';
+              insert or replace into access select * from new;
+              select service, client, auth_value from access where service = 'kTCCServiceAudioCapture'"
+          done
+          sudo killall tccd
       - name: Probe
         run: |
-          show() {
-            for file in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
-              echo "== $file"
-              sudo sqlite3 "$file" "select service, client, auth_value from access where service like '%Audio%' or service like '%Screen%' or service like '%Micro%'" || true
-              sudo sqlite3 "$file" ".schema access" | head -40 || true
-            done
-          }
-          show
-          cargo test -p quell-audio --locked --test cables -- --nocapture probe || true
-          show
-          for file in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
-            for client in /bin/bash /usr/local/opt/runner/provisioner/provisioner /opt/hca/hosted-compute-agent $(ls target/debug/build/quell-audio/*/out/cables-* | grep -v '\.d$'); do
-              case $client in /*) ;; *) client=$PWD/$client ;; esac
-              sudo sqlite3 "$file" "insert or replace into access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) values ('kTCCServiceAudioCapture', '$client', 1, 2, 4, 1, 'UNUSED', 0)" || true
-            done
-          done
-          sudo killall tccd || true
-          show
-          cargo test -p quell-audio --locked --test cables -- --nocapture probe || true
-          log show --last 3m --style compact --predicate 'process == "tccd"' | grep -i "audiocapture\|cables" | tail -40 || true
+          cargo test -p quell-audio --locked --test cables --no-run
+          cargo test -p quell-audio --locked --test cables -- --nocapture probe &
+          sleep 20
+          sample "$(pgrep -f 'out/cables-' | head -1)" 2 -file stacks.txt || true
+          wait || true
+          sed -n '1,/Binary Images/p' stacks.txt | cut -c1-200 | head -250
+          sudo log show --last 1m --style compact --predicate 'process == "tccd" OR process == "coreaudiod" OR process CONTAINS "cables"' | grep -i "audiocapture\|cables\|tap\|aggregate" | cut -c1-400 | tail -80 || true
       - run: cargo test -p quell-audio --locked --test cables -- --nocapture everything
         env:
           QUELL_ROOM: BlackHole 2ch
