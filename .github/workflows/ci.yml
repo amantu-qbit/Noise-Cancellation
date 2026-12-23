@@ -19,11 +19,18 @@ jobs:
   style:
     name: Format and lints
     runs-on: ubuntu-latest
+    env:
+      SYSTEMS: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - run: rustup target add $SYSTEMS
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Lints, for every system
+        run: |
+          for system in $SYSTEMS; do
+            cargo clippy --workspace --all-targets --locked --target "$system" -- -D warnings
+          done
 
   test:
     name: Test (${{ matrix.name }})
