@@ -130,8 +130,7 @@ pub fn tour() {
     let listens = || app.engine.figures().is_some();
     nobody_is_recorded_without_a_reason(&app, ours, listens);
     others_hear_the_voice_without_the_noise(&app, &input.name, ours);
-    let live = app.engine.state().live;
-    println!("the loudspeakers are heard: {}", live.echo_active);
+    the_loudspeakers_are_heard(&app);
     if state.devices.outputs.iter().any(|device| device.default) {
         a_trial_is_recorded_and_played(&app);
     }
@@ -142,54 +141,16 @@ pub fn tour() {
     println!("ended within {:.0} ms", 1e3 * begun.elapsed().as_secs_f64());
 }
 
-/// Temporary: what comes of recording each output.
-pub fn probe() {
-    let host = cpal::default_host();
-    for device in host.devices().unwrap() {
-        let name = device.description().unwrap().name().to_string();
-        if !device.supports_output() || device.supports_input() {
-            println!("{name}: not only an output");
-            continue;
-        }
-        let (sender, answer) = std::sync::mpsc::channel();
-        let inside = name.clone();
-        thread::spawn(move || {
-            let device = find(&inside, |device| {
-                device.supports_output() && !device.supports_input()
-            });
-            let config = device.default_output_config().unwrap();
-            println!("{inside}: {config:?}");
-            let clock = Instant::now();
-            let level = Arc::new(Mutex::new((0usize, 0.0f32)));
-            let shared = level.clone();
-            let take = move |samples: &[f32], _: &_| {
-                let mut level = shared.lock().unwrap();
-                level.0 += samples.len();
-                level.1 = samples
-                    .iter()
-                    .fold(level.1, |most, sample| most.max(sample.abs()));
-            };
-            let stream = device.build_input_stream(config.config(), take, complain, None);
-            println!(
-                "{inside}: built after {:?}: {:?}",
-                clock.elapsed(),
-                stream.as_ref().err()
-            );
-            if let Ok(stream) = stream {
-                println!(
-                    "{inside}: play {:?} after {:?}",
-                    stream.play(),
-                    clock.elapsed()
-                );
-                let _player = Player::start(&inside, voice_in_noise());
-                thread::sleep(Duration::from_secs(4));
-                println!("{inside}: samples and loudest {:?}", level.lock().unwrap());
-            }
-            let _ = sender.send(());
-        });
-        let answer = answer.recv_timeout(Duration::from_secs(40));
-        println!("{name}: {answer:?}");
-    }
+/// Unless they are our own cable, or on a Mac in one device with a microphone. A Mac asks somebody
+/// first whether it may.
+fn the_loudspeakers_are_heard(app: &App) {
+    let device = cpal::default_host().default_output_device();
+    let apart = device.is_some_and(|device| cfg!(windows) || !device.supports_input());
+    let possible = apart && !app.engine.state().microphone.plays_system;
+    app.wait("the loudspeakers are heard if that is possible", |state| {
+        state.live.echo_active == possible
+    });
+    println!("the loudspeakers are heard: {possible}");
 }
 
 fn a_trial_is_recorded_and_played(app: &App) {

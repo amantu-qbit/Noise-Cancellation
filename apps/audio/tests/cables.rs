@@ -7,8 +7,3 @@ mod common;
 fn everything_works_with_cables() {
     common::cables::tour();
 }
-
-#[test]
-fn probe() {
-    common::cables::probe();
-}
