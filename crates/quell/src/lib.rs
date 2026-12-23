@@ -2,9 +2,9 @@
 //!
 //! A real-time noise cancellation engine.
 //!
-//! * **Two models** – a neural one that removes any kind of noise, and a
-//!   statistical one that removes steady noise for a fraction of the work;
-//!   see [`Model`].
+//! * **Two models** – a neural one that removes most kinds of noise, though
+//!   not other voices, and a statistical one that removes steady noise for a
+//!   fraction of the work; see [`Model`].
 //! * **Low latency** – 10 ms frames, 20 ms of delay, or 10 ms with the
 //!   statistical model.
 //! * **Cheap** – a frame takes microseconds on one core, with no heap

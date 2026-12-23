@@ -3,11 +3,14 @@
     python evaluate.py ARCHIVES SYSTEM [--every N] [--held-out STORE] [--count N]
 
 SYSTEM is a checkpoint, or a command in which {input} and {output} stand for
-WAV files, for example "quell denoise -q {input} -o {output}".
+WAV files, for example "quell denoise -q --prime 0 {input} -o {output}". The
+output has to line up with the input to be judged by it: if a program is late
+by its own delay, name that with `--delay`.
 
 By default this takes the VoiceBank-DEMAND test set, or every Nth file of it.
 `--held-out` instead mixes speakers and sounds that were kept apart, and
-reports each kind of noise by itself.
+reports each kind of noise by itself. Each of those mixtures comes after half a
+minute of another scene, as in a call that has been going on for a while.
 
 Prints means over the files, for the noisy input and the output: PESQ (wide
 band), STOI, SI-SDR, and by how many dB the pauses of the speech got quieter.
@@ -80,8 +83,6 @@ def si_sdr(clean, heard):
 
 
 def scores(clean, heard):
-    if not heard.any():  # as bad as it gets; SI-SDR says nothing about silence
-        return 1.0, 0.0, np.nan
     return (pesq.pesq(16000, clean, heard, "wb"), pystoi.stoi(clean, heard, 16000),
             si_sdr(clean.astype(np.float64), heard.astype(np.float64)))
 
@@ -96,17 +97,20 @@ def quieter(clean, noisy, heard):
     return 10 * np.log10((noisy[pause].sum() + 1e-9) / (heard[pause].sum() + 1e-9))
 
 
-SYSTEM = None
+SYSTEM = LATE = None
 
 
-def start(system):
-    global SYSTEM
+def start(system, delay):
+    global SYSTEM, LATE
     SYSTEM = Checkpoint(system) if system.endswith(".pt") else Command(shlex.split(system))
+    LATE = round(delay * 16)
 
 
 def judge(example):
-    clean, noisy, rate = example
-    heard = SYSTEM(noisy, rate)
+    """Scores of the input and of the output. What comes before the example in
+    the same stream is heard but not judged."""
+    clean, noisy, rate, first = example
+    heard = SYSTEM(np.concatenate([first, noisy]), rate)[len(first) * 16000 // rate + LATE:]
     clean, noisy = at_16k(clean, rate), at_16k(noisy, rate)
     size = min(len(clean), len(heard))
     clean, noisy, heard = clean[:size], noisy[:size], heard[:size]
@@ -114,7 +118,11 @@ def judge(example):
         before = scores(clean, noisy)
     except pesq.NoUtterancesError:  # there is no speech to judge in this file
         return None
-    return *before, *scores(clean, heard), quieter(clean, noisy, heard)
+    try:
+        after = scores(clean, heard)
+    except pesq.NoUtterancesError:  # none is left: as bad as it gets
+        after = 1.0, 0.0, np.nan
+    return *before, *after, quieter(clean, noisy, heard)
 
 
 def standard(archives, every):
@@ -126,14 +134,21 @@ def standard(archives, every):
         names = sorted(name for name in clean.namelist() if name.endswith(".wav"))[::every]
         for name in names:
             speech, rate = read(clean, name)
-            yield speech, read(noisy, name.replace("clean", "noisy"))[0], rate
+            yield speech, read(noisy, name.replace("clean", "noisy"))[0], rate, speech[:0]
 
 
-def held_out(store, rate, kind, label, count):
-    """Held-out speakers with one kind of held-out noise at 0 to 15 dB."""
+def held_out(store, rate, kind, label, count, after):
+    """Held-out speakers with one kind of held-out noise at 0 to 15 dB, `after`
+    so many seconds of another scene in the same stream."""
     from data import Mixer, level
 
-    mixer = Mixer(store, True, rate)
+    def scene(random):
+        clean = before.talk(random, before.length)
+        noise = before.recorded(random, before.length, random.choice(["place", "sound", "music"]))
+        noise *= np.sqrt(level(clean) / (level(noise) + 1e-12)) * 10 ** (-random.uniform(0, 15) / 20)
+        return (clean + noise) * 0.05 / np.sqrt(level(clean))
+
+    mixer, before = Mixer(store, True, rate), Mixer(store, True, rate, max(after, 1))
     if label:
         mixer.kinds["sound"] = [c for c in mixer.kinds["sound"] if label in c.label.lower()]
     for i in range(count):
@@ -145,14 +160,15 @@ def held_out(store, rate, kind, label, count):
             noise = mixer.recorded(random, mixer.length, kind)
         noise *= np.sqrt(level(clean) / (level(noise) + 1e-12)) * 10 ** (-(i % 4) * 5 / 20)
         gain = 0.05 / np.sqrt(level(clean))
-        yield clean * gain, (clean + noise) * gain, rate
+        first = scene(np.random.default_rng([92, i])) if after else clean[:0]
+        yield clean * gain, (clean + noise) * gain, rate, first
 
 
 def report(name, results):
     results = np.array([r for r in results if r])
     mean = np.nanmean(results, 0)
     print(f"{name:17} {len(results):4} files | noisy PESQ {mean[0]:.3f} STOI {mean[1]:.3f} SI-SDR {mean[2]:5.2f}"
-          f" | output PESQ {mean[3]:.3f} STOI {mean[4]:.3f} SI-SDR {mean[5]:5.2f} pauses -{mean[6]:.1f} dB",
+          f" | output PESQ {mean[3]:.3f} STOI {mean[4]:.3f} SI-SDR {mean[5]:5.2f} pauses {-mean[6]:.1f} dB",
           flush=True)
 
 
@@ -164,12 +180,17 @@ def main():
     parser.add_argument("--held-out", type=pathlib.Path)
     parser.add_argument("--rate", type=int, default=16000, help="sample rate of the held-out store")
     parser.add_argument("--count", type=int, default=40)
+    parser.add_argument("--after", type=int, default=30,
+                        help="seconds of another scene that come before a mixture")
+    parser.add_argument("--delay", type=float, default=0,
+                        help="by how many milliseconds the output trails the input")
     options = parser.parse_args()
-    with multiprocessing.get_context("spawn").Pool(initializer=start, initargs=(options.system,)) as pool:
+    with multiprocessing.get_context("spawn").Pool(initializer=start,
+                                                   initargs=(options.system, options.delay)) as pool:
         if options.held_out:
             for name, kind, label in (("keyboard", "sound", "keyboard"), ("everyday sounds", "sound", None),
                                       ("music", "music", None), ("babble", "babble", None)):
-                pairs = held_out(options.held_out, options.rate, kind, label, options.count)
+                pairs = held_out(options.held_out, options.rate, kind, label, options.count, options.after)
                 report(name, list(pool.imap(judge, pairs, chunksize=2)))
         else:
             report("VoiceBank-DEMAND", list(pool.imap(judge, standard(options.archives, options.every), chunksize=4)))

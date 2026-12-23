@@ -38,7 +38,9 @@ extern "C" {
 #define QUELL_ERROR_RANGE (-2) /* A value was out of range. */
 
 /* How speech is told from noise, for quell_create_with_model(). */
-#define QUELL_MODEL_NEURAL 0      /* Removes any noise, 20 ms of delay. */
+#define QUELL_MODEL_NEURAL 0      /* Removes most noise, typing and music
+                                     included, but not other voices, 20 ms of
+                                     delay. */
 #define QUELL_MODEL_STATISTICAL 1 /* Removes steady noise only, for a fraction
                                      of the work, 10 ms of delay. */
 

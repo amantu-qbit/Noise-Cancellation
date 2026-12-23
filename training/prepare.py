@@ -145,8 +145,10 @@ def voicebank(archives, speakers):
 
 
 def mandarin(archives):
+    """Only the sentences, whose names are numbers: the set also holds noise."""
     def choose(name):
-        return (name.split("/")[0], False) if name.endswith(".wav") else None
+        path = pathlib.PurePath(name)
+        return (path.parts[0], False) if path.suffix == ".wav" and path.stem.isdigit() else None
 
     return rar_members(archives / "mandarin_matrix.rar", choose)
 

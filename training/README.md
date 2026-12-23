@@ -49,7 +49,8 @@ against:
 python export.py runs/one/checkpoint.pt ../crates/quell
 ```
 
-Score them, or any program that turns one WAV file into another:
+Score them, or any program that turns one WAV file into another. If its output
+trails the input, name the delay with `--delay`:
 
 ```bash
 python evaluate.py data/archives runs/one/checkpoint.pt
@@ -65,27 +66,31 @@ Every scene is mixed on the fly (`data.py`): eight seconds of one voice,
 nearly half of them in a room, under one to three kinds of noise that are
 mostly 3 dB louder to 15 dB quieter than the voice. Besides the recordings
 below there is computed noise: murmur made of many voices, hiss and hum of any
-colour, and strings of clicks, which taught the network more about typing than
-the few recordings of keyboards do. Level, colour, speed and pitch vary, and
-every fourth scene is limited to a narrower band, most of those to what a
-telephone carries. A few have no noise, a few no speech.
+colour, that of a voice included, and strings of clicks, because recordings of
+keyboards are few. Level, colour, speed and pitch vary, and every fourth scene
+is limited to a narrower band, most of those to what a telephone carries. In
+every tenth somebody blows into the microphone, or it is off for a while. A few
+have no noise, a few no speech.
 
 A step takes four seconds from each of eight streams, in which one scene
 follows the other. What the network remembers goes on from step to step, and
 only two scenes in five begin a new call. Without that, trained on four seconds
 at a time from an empty memory, it got worse the longer it ran.
 
-| Recordings | Used as | Terms |
-| ---------- | ------- | ----- |
-| [VoiceBank corpus](https://doi.org/10.7488/ds/2117), clean training sets with 28 and 56 speakers | speech, English | CC BY 4.0 |
-| [Latin-American voice anti-spoofing dataset](https://zenodo.org/records/7370805), only its real recordings, which come from OpenSLR [61](https://openslr.org/61), [71](https://openslr.org/71), [72](https://openslr.org/72), [73](https://openslr.org/73) and [75](https://openslr.org/75) | speech, Spanish, 162 speakers | CC BY 4.0; the recordings themselves CC BY-SA 4.0 |
-| [Mandarin matrix sentence test](https://zenodo.org/records/7063030) | speech, Mandarin | CC BY 4.0 |
-| Thorsten-Voice [2022.10](https://zenodo.org/records/7265581) and [2021.06 emotional](https://zenodo.org/records/5525023) | speech, German | CC0 1.0 |
-| [DEMAND](https://zenodo.org/records/1227121), 13 of 18 places | noise | CC BY 4.0 in the record, CC BY-SA 3.0 in its text |
-| [FSDKaggle2018](https://zenodo.org/records/2552860) and [FSDKaggle2019](https://zenodo.org/records/3612637), only clips under CC0 or CC BY | everyday sounds, instruments | CC BY; every clip has its own terms, listed there |
-| [BabySlakh](https://zenodo.org/records/4603870) | music | CC BY 4.0 |
-| [GuitarSet](https://zenodo.org/records/3371780) | music | CC BY 4.0 |
-| [OK5](https://zenodo.org/records/18622201) | responses of 25 rooms, next to 1,500 simulated ones | CC BY 4.0 |
+| Recordings | By | Used as | Terms |
+| ---------- | -- | ------- | ----- |
+| [VoiceBank corpus](https://doi.org/10.7488/ds/2117), clean training sets with 28 and 56 speakers | Cassia Valentini-Botinhao | speech, English | CC BY 4.0 |
+| [Latin-American voice anti-spoofing dataset](https://zenodo.org/records/7370805), only its real recordings, which come from OpenSLR [61](https://openslr.org/61), [71](https://openslr.org/71), [72](https://openslr.org/72), [73](https://openslr.org/73) and [75](https://openslr.org/75) | Pablo Tamayo, Ruben Manrique | speech, Spanish, 162 speakers | CC BY 4.0; the recordings themselves CC BY-SA 4.0 |
+| [Mandarin matrix sentence test](https://zenodo.org/records/7063030) | Hongmei Hu, Anna Warzybok, Maximilian Scharf, Birger Kollmeier, Fei Chen, Sabine Hochmuth | speech, Mandarin, 11 voices | CC BY 4.0 |
+| Thorsten-Voice [2022.10](https://zenodo.org/records/7265581) and [2021.06 emotional](https://zenodo.org/records/5525023) | Thorsten Müller, Dominik Kreutz | speech, German | CC0 1.0 |
+| [DEMAND](https://zenodo.org/records/1227121), 13 of 18 places | Joachim Thiemann, Nobutaka Ito, Emmanuel Vincent | noise | CC BY 4.0 in the record, CC BY-SA 3.0 in its text |
+| [FSDKaggle2018](https://zenodo.org/records/2552860) and [FSDKaggle2019](https://zenodo.org/records/3612637), only clips under CC0 or CC BY | Eduardo Fonseca, Xavier Favory, Jordi Pons, Frederic Font, Manoj Plakal, Daniel P. W. Ellis, Xavier Serra, and those who uploaded the clips to Freesound | everyday sounds, instruments | CC BY; every clip has its own terms and author, listed there |
+| [BabySlakh](https://zenodo.org/records/4603870) | Ethan Manilow, Gordon Wichern, Prem Seetharaman, Jonathan Le Roux | music | CC BY 4.0 |
+| [GuitarSet](https://zenodo.org/records/3371780) | Qingyang Xi, Rachel M. Bittner, Johan Pauwels, Xuzhou Ye, Juan P. Bello | music | CC BY 4.0 |
+| [OK5](https://zenodo.org/records/18622201) | Sergio de las Heras, Nils Meyer-Kahlen, Tapio Lokki, Johannes M. Arend | responses of 25 rooms, next to 1,500 simulated ones | CC BY 4.0 |
+
+Thanks to all of them: without recordings that anybody may use, this could not
+have been made.
 
 None of these recordings is part of this repository, apart from the two public
 domain clips described in `crates/quell/tests/data`. Whether the terms of a

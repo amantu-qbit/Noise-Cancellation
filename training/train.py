@@ -31,7 +31,7 @@ import torch
 from torch import nn
 
 import model as network
-from data import SECONDS, Mixer
+from data import SECONDS, Mixer, level
 from kernels import distance
 
 VALIDATION = 96
@@ -47,7 +47,8 @@ class Stream:
         self.mixer, self.seed, self.place, self.scene = mixer, seed, place, None
 
     def example(self, step):
-        """The noisy signal, the speech, and whether a new call begins."""
+        """The noisy signal, the speech, how strong the speech is in the whole
+        scene, and whether a new call begins."""
         number, second = divmod(step + self.place, 2)
         begins = self.scene is None
         if begins or not second:
@@ -57,8 +58,30 @@ class Stream:
             loudness = float(np.clip(usual + 4 * random.normal(), -48, -14))
             begins = begins or random.random() < 0.4
             self.scene = self.mixer.example([self.seed, number, self.place], loudness)
+            noisy, speech = self.scene
+            self.power = float(np.square(speech).mean() or np.square(noisy).mean())
+            self.disturb(random, noisy, speech)
         part = slice(second * SECONDS * self.mixer.rate, (second + 1) * SECONDS * self.mixer.rate)
-        return self.scene[0][part], self.scene[1][part], begins
+        return self.scene[0][part], self.scene[1][part], self.power, begins
+
+    def disturb(self, random, noisy, speech):
+        """Now and then somebody blows into the microphone or bumps against
+        it, or it is off for a while. Either way what the network takes for the
+        usual loudness is far off afterwards, and it has to get over that."""
+        chance = random.random()
+        if chance > 0.1:
+            return
+        length = int(self.mixer.rate * np.exp(random.uniform(np.log(0.05), np.log(4))))
+        first = random.integers(len(noisy) - length)
+        part = slice(first, first + length)
+        if chance < 0.03:  # these pull harder at the weights than any other scene
+            blow = self.mixer.synthetic(random, length)
+            blow *= 10 ** (random.uniform(-20, 3) / 20) / np.sqrt(level(blow))
+            noisy[part] = np.clip(noisy[part] + blow, -1, 1)
+        else:
+            off = 10 ** (-random.uniform(40, 100) / 20)
+            noisy[part] *= off
+            speech[part] *= off
 
 
 def hearing(bins, strength, device=None, top=8000):
@@ -76,11 +99,15 @@ def long_spectrum(x, size):
                       normalized=False).transpose(1, 2) * math.sqrt(1 / window.square().sum())
 
 
-def objective(net, noisy, speech, ear=0.0, carry=None):
-    """Loss per example, and the parts of it worth watching."""
+def objective(net, noisy, speech, ear=0.0, carry=None, power=None):
+    """Loss per example, and the parts of it worth watching. `power` is that
+    of the speech, if the examples are parts of something longer: somebody may
+    be silent in one of them."""
     # Loudness is not part of the task: compare at a common level.
-    power = speech.square().mean(1, keepdim=True)
-    power = torch.where(power > 0, power, noisy.square().mean(1, keepdim=True)) + 1e-12
+    if power is None:
+        power = speech.square().mean(1)
+        power = torch.where(power > 0, power, noisy.square().mean(1))
+    power = power.unsqueeze(1) + 1e-12
     spectrum = network.analyse(noisy)
     estimate, voice = net(spectrum, carry)
     frames = estimate.shape[1]
@@ -230,13 +257,14 @@ def run(rank, options):
         for optimiser in optimisers:
             for group in optimiser.param_groups:
                 group["lr"] = lr
-        noisy, speech, begins = zip(*(stream.example(step) for stream in streams))
+        noisy, speech, power, begins = zip(*(stream.example(step) for stream in streams))
         noisy, speech = (torch.from_numpy(np.stack(part)) for part in (noisy, speech))
         carry[torch.tensor(begins)] = 0
         net.zero_grad(set_to_none=False)
         # In pieces, which fit the cache of a processor better.
-        for part in zip(noisy.split(options.piece), speech.split(options.piece), carry.split(options.piece)):
-            loss, plain, _ = objective(net, *part[:2], options.ear, part[2])
+        for noise, voice, memory, level in zip(*(whole.split(options.piece) for whole in (
+                noisy, speech, carry, torch.tensor(power)))):
+            loss, plain, _ = objective(net, noise, voice, options.ear, memory, level)
             (loss.sum() / options.batch).backward()
             total += plain.sum() / options.batch
         average([p.grad for p in parameters], workers)

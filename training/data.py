@@ -141,7 +141,8 @@ class Mixer:
         return out
 
     def synthetic(self, random, length):
-        """Steady noise of any colour, hum, or the whine of a machine."""
+        """Steady noise of any colour, that of a voice included, hum, or the
+        whine of a machine."""
         bins = length // 2 + 1
         hertz = np.arange(bins, dtype=np.float32) * (self.rate / length)
         slope = random.uniform(-2.2, 0.4) / 2
@@ -150,6 +151,8 @@ class Mixer:
             centre, width = np.exp(random.uniform(np.log(80), np.log(7000))), random.uniform(0.1, 1)
             octave = np.log2(np.maximum(hertz, 20) / centre) / width
             shape *= 10 ** (random.uniform(-15, 15) / 20 * np.exp(-octave * octave))
+        if random.random() < 0.3:
+            shape = np.abs(scipy.fft.rfft(self.talk(random, length, dense=True)))
         noise = random.normal(size=(2, bins)).astype(np.float32)
         spectrum = (noise[0] + 1j * noise[1]) * shape
         if random.random() < 0.35:

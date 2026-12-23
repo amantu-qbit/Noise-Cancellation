@@ -3,7 +3,8 @@
     pip install websockets
     python ws_client.py noisy.wav clean.wav [ws://127.0.0.1:8080/v1/stream]
 
-The output trails the input by 20 ms, the delay of the engine.
+The output trails the input by the delay of the engine: 20 ms, or 10 ms if
+the server uses the statistical model.
 """
 import asyncio, json, sys, wave
 import websockets

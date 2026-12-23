@@ -18,9 +18,10 @@ Without an output name, 'name.wav' is written to 'name.denoised.wav'.
 
 Options:
   -o, --output <file>       Output file
-  -m, --model <name>        neural: removes any noise, typing and music
-                            included; statistical: removes steady noise only,
-                            for much less work [default: neural]
+  -m, --model <name>        neural: removes most noise, typing and music
+                            included, but not other voices; statistical:
+                            removes steady noise only, for much less work
+                            [default: neural]
   -a, --attenuation <dB>    Most that noise is attenuated [default: 60 with
                             the neural model, 24 with the statistical one]
       --no-high-pass        Keep rumble below 50 Hz and constant offsets

@@ -54,12 +54,13 @@ struct OnStack<const LEN: usize>([f32; LEN]);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Model {
     /// A small neural network that has learned what speech sounds like. It
-    /// removes any kind of noise, sudden and changing ones such as typing,
-    /// music or a dog included. Output is delayed by 20 ms.
+    /// removes most kinds of noise, sudden and changing ones such as typing,
+    /// music or a dog included, but not other voices. Output is delayed by
+    /// 20 ms.
     #[default]
     Neural,
     /// Signal statistics: whatever is steadier than speech is noise. This
-    /// removes hum, hiss, fans, engines and wind, not typing or music, at a
+    /// removes hum, hiss, fans and engines, not typing or music, at a
     /// fraction of the cost. Output is delayed by 10 ms.
     Statistical,
 }
