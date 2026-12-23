@@ -47,6 +47,10 @@ impl VirtualMicrophone for Driver {
         }
     }
 
+    fn is_used(&self) -> bool {
+        feed::is_in_use()
+    }
+
     /// `lost` is of no use here: when Core Audio is started again, the feed just stands still.
     fn play(&self, begin: Begin<u32, Box<dyn Supply>>, _: Lost) -> Result<Stream, Problem> {
         let mut supply = begin(feed::SAMPLE_RATE);

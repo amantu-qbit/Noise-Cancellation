@@ -2,7 +2,7 @@
 
 use crate::shell::Shell;
 use crate::window;
-use quell_audio::{Live, Status};
+use quell_audio::{State, Status};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -29,7 +29,7 @@ pub fn add(app: &mut App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "switch" => {
                 let shell = app.state::<Shell>();
-                let on = shell.live().on;
+                let on = shell.state().live.on;
                 shell.engine(|engine| engine.set_live(!on));
             }
             "open" => window::show(app),
@@ -50,15 +50,16 @@ pub fn add(app: &mut App) -> tauri::Result<()> {
         })
         .build(app)?;
     app.manage(Switch(switch));
-    let live = app.state::<Shell>().live();
-    follow(app.handle(), &live);
+    let state = app.state::<Shell>().state();
+    follow(app.handle(), &state);
     Ok(())
 }
 
 /// Show what is the case. Does not wait until it is shown: the thread that the
 /// icon belongs to may itself be waiting for the engine.
-pub fn follow(app: &AppHandle, live: &Live) {
-    let (on, status) = (live.on, live.status);
+pub fn follow(app: &AppHandle, state: &State) {
+    let (on, status) = (state.live.on, state.live.status);
+    let in_use = state.microphone.in_use;
     let inside = app.clone();
     // An icon that does not follow is no reason to stop.
     let _ = app.run_on_main_thread(move || {
@@ -68,7 +69,9 @@ pub fn follow(app: &AppHandle, live: &Live) {
         };
         let (picture, words) = match status {
             Status::Running => (ON, "Quell: your microphone is clean"),
+            Status::Waiting => (ON, "Quell: ready for your next call"),
             Status::Starting => (ON, "Quell: starting"),
+            Status::Off if in_use => (OFF, "Quell: off, so others hear the noise too"),
             Status::Off => (OFF, "Quell: off"),
             Status::Error => (OFF, "Quell: something is wrong"),
         };

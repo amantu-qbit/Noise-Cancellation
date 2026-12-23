@@ -97,6 +97,10 @@ impl VirtualMicrophone for Modules {
         }
     }
 
+    fn is_used(&self) -> bool {
+        self.sound.is_recorded(SOURCE)
+    }
+
     fn play(&self, begin: Begin<u32, Box<dyn Supply>>, lost: Lost) -> Result<Stream, Problem> {
         self.sound.play(SINK, begin, lost)
     }

@@ -84,7 +84,8 @@ impl Default for Choices {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Live {
-    /// What the person wants.
+    /// Whether the person wants the noise out. If not, the Quell microphone passes on what the
+    /// real one hears: whoever switches Quell off in a call is still heard.
     pub on: bool,
     /// What is the case.
     pub status: Status,
@@ -103,6 +104,8 @@ pub struct Live {
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Off,
+    /// On, but nobody needs the microphone now, and so it is closed.
+    Waiting,
     Starting,
     Running,
     Error,
@@ -197,6 +200,8 @@ pub struct Microphone {
     /// The name to look for in the other app.
     pub name: String,
     pub method: Method,
+    /// Whether an app records from it right now.
+    pub in_use: bool,
     /// Whether a newer one has come with the app, which [`Engine::microphone_install`] puts in
     /// its place.
     ///
@@ -218,6 +223,7 @@ impl Default for Microphone {
             state: MicrophoneState::Missing,
             name: "Quell Microphone".into(),
             method,
+            in_use: false,
             outdated: false,
             plays_system: false,
         }
@@ -430,7 +436,7 @@ mod tests {
             },
             "microphone": {
                 "state": "needs_restart", "name": "Quell Microphone", "method": method,
-                "outdated": false, "plays_system": false,
+                "in_use": false, "outdated": false, "plays_system": false,
             },
             "trial": { "state": "idle", "seconds": 6.0, "position": 0.0, "side": "after" },
             "files": [{

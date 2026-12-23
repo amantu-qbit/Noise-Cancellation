@@ -2,7 +2,7 @@
 
 use crate::store::{self, Kept, Names, Settings, Theme, Writer};
 use crate::{tray, window};
-use quell_audio::{Engine, Event, Live, State};
+use quell_audio::{Engine, Event, State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::mem;
@@ -107,7 +107,7 @@ impl Shell {
         let name = event.name();
         match event {
             Event::State(state) => {
-                tray::follow(&self.app, &state.live);
+                tray::follow(&self.app, &state);
                 let mut inside = self.inside();
                 let before = inside.follow(state);
                 self.tell(&inside, Some(&before));
@@ -134,9 +134,9 @@ impl Shell {
         let _ = self.app.emit_to(window::LABEL, "state", whole);
     }
 
-    /// What the person wants and what is the case.
-    pub fn live(&self) -> Live {
-        self.inside().state.live.clone()
+    /// What the engine has told last.
+    pub fn state(&self) -> State {
+        self.inside().state.clone()
     }
 
     pub fn settings(&self) -> Settings {

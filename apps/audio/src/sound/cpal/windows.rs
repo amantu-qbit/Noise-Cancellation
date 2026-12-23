@@ -4,6 +4,13 @@ use super::told;
 use crate::state::{Device, Devices, Kind, Problem};
 use ::cpal::traits::{DeviceTrait, HostTrait};
 use ::cpal::{DeviceDescription, DeviceType, InterfaceType};
+use windows::core::{Result as Answer, HSTRING};
+use windows::Win32::Media::Audio::{
+    AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
 
 pub fn scan() -> Result<Devices, Problem> {
     let host = ::cpal::default_host();
@@ -39,6 +46,27 @@ fn kind(description: &DeviceDescription) -> Kind {
         (InterfaceType::Usb, _) => Kind::Usb,
         (InterfaceType::BuiltIn, _) => Kind::Builtin,
         _ => Kind::Other,
+    }
+}
+
+/// Whether an app records from the device with this id right now: one of the sessions that it has
+/// with other programs is active then.
+pub fn is_recorded(id: &str) -> Answer<bool> {
+    // SAFETY: the id outlives the call that reads it, and only sessions that are there are asked
+    // for. A thread that has been set up in the other mode refuses the first call, and everything
+    // works there all the same.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = devices.GetDevice(&HSTRING::from(id))?;
+        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+        let sessions = manager.GetSessionEnumerator()?;
+        for place in 0..sessions.GetCount()? {
+            if sessions.GetSession(place)?.GetState()? == AudioSessionStateActive {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

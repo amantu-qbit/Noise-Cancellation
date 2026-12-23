@@ -42,6 +42,14 @@ pub trait Sound: Send + Sync {
         begin: Begin<u32, Box<dyn Supply>>,
         lost: Lost,
     ) -> Result<Stream, Problem>;
+
+    /// Whether an app records from the input with the id `input` right now. If nobody can tell,
+    /// the answer is yes: it is better to listen for nothing than to leave a call without sound.
+    /// On a Mac the driver of the Quell microphone is asked instead.
+    #[cfg(any(not(target_os = "macos"), test))]
+    fn is_recorded(&self, _input: &str) -> bool {
+        true
+    }
 }
 
 /// Makes our end of a stream, once it is known how the device wants it.

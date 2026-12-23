@@ -4,7 +4,7 @@
 use super::VirtualMicrophone;
 use crate::sound::{Begin, Lost, Sound, Stream, Supply};
 use crate::state::{Code, Device, Devices, Microphone, MicrophoneState, Problem};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// A cable of the kind that people have.
 struct Make {
@@ -65,16 +65,26 @@ impl Make {
 /// The cable that this computer has.
 pub struct Cable {
     sound: Arc<dyn Sound>,
-    /// Id of the end to play into.
-    end: Mutex<Option<String>>,
+    ends: Mutex<Option<Ends>>,
+}
+
+/// The ids of the end to play into, and of the one that others record from.
+#[derive(Clone)]
+struct Ends {
+    play: String,
+    record: String,
 }
 
 impl Cable {
     pub fn new(sound: Arc<dyn Sound>) -> Self {
         Self {
             sound,
-            end: Mutex::new(None),
+            ends: Mutex::new(None),
         }
+    }
+
+    fn ends(&self) -> MutexGuard<'_, Option<Ends>> {
+        self.ends.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -82,12 +92,13 @@ impl VirtualMicrophone for Cable {
     fn check(&self, devices: &mut Devices) -> Microphone {
         let found = MAKES.iter().find_map(|make| {
             let play = make.end(&devices.outputs, make.play)?.id.clone();
-            let record = make.end(&devices.inputs, make.record)?.name.clone();
-            Some((make, play, record))
+            let record = make.end(&devices.inputs, make.record)?;
+            let (record, name) = (record.id.clone(), record.name.clone());
+            Some((make, name, Ends { play, record }))
         });
-        let mut end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((make, play, record)) = found else {
-            *end = None;
+        let mut ends = self.ends();
+        let Some((make, name, found)) = found else {
+            *ends = None;
             return Microphone::default();
         };
         // Windows does this now and then when a cable is installed.
@@ -95,26 +106,27 @@ impl VirtualMicrophone for Cable {
             .outputs
             .iter()
             .any(|device| device.default && make.owns(device));
-        *end = Some(play);
+        *ends = Some(found);
         // Else the clean sound could go round in a circle.
         devices.inputs.retain(|device| !make.owns(device));
         devices.outputs.retain(|device| !make.owns(device));
         Microphone {
             state: MicrophoneState::Ready,
-            name: record,
+            name,
             plays_system,
             ..Default::default()
         }
     }
 
+    fn is_used(&self) -> bool {
+        let ends = self.ends().clone();
+        ends.is_some_and(|ends| self.sound.is_recorded(&ends.record))
+    }
+
     fn play(&self, begin: Begin<u32, Box<dyn Supply>>, lost: Lost) -> Result<Stream, Problem> {
-        let end = self
-            .end
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        match end {
-            Some(end) => self.sound.play(&end, begin, lost),
+        let ends = self.ends().clone();
+        match ends {
+            Some(ends) => self.sound.play(&ends.play, begin, lost),
             None => Err(by_hand()),
         }
     }
@@ -160,9 +172,10 @@ mod tests {
             .chain(devices.inputs)
             .map(|device| device.name);
         let name = (microphone.state == MicrophoneState::Ready).then_some(microphone.name);
-        let end = cable.end.lock().unwrap().clone();
-        assert_eq!(name.is_some(), end.is_some());
-        (left.collect(), name, end)
+        let ends = cable.ends().clone();
+        let record = ends.as_ref().map(|ends| ends.record.clone());
+        assert_eq!(record, name.as_ref().map(|name| format!("id of {name}")));
+        (left.collect(), name, ends.map(|ends| ends.play))
     }
 
     const SPEAKERS: &str = "Speakers (Realtek(R) Audio)";

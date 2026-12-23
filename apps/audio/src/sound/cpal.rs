@@ -25,6 +25,11 @@ impl Sound for Host {
         system::scan()
     }
 
+    #[cfg(target_os = "windows")]
+    fn is_recorded(&self, input: &str) -> bool {
+        system::is_recorded(input).unwrap_or(true)
+    }
+
     fn record(
         &self,
         source: &Source,

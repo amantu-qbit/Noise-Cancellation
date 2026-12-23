@@ -82,7 +82,8 @@ impl Bench {
                 ..
             } = &state;
             let now = (live, microphone.state, trial.state, trial.position, playing);
-            let open = &self.computer.room().open;
+            // A copy, since the devices cannot go on while somebody looks around in the room.
+            let open = self.computer.room().open.clone();
             assert!(
                 clock::now() - begun < LONG,
                 "never: {what}, but {now:?} with {open:?}"
@@ -214,6 +215,104 @@ fn it_runs_and_stops() {
         MicrophoneState::Missing,
         "nothing is left"
     );
+}
+
+#[test]
+fn the_microphone_is_open_only_while_somebody_needs_it() {
+    let bench = Bench::new();
+    let opened = || bench.computer.room().opened;
+    let call = |begins: bool| bench.computer.room().used = begins;
+    let waits = |state: &State| state.live.status == Status::Waiting;
+    bench.set_watched(false);
+    bench.set_live(true);
+    let state = bench.until("it waits", waits);
+    assert!(state.live.on && !state.microphone.in_use);
+    bench.until_open(&[]);
+    assert_eq!(opened(), 0);
+
+    call(true);
+    assert!(bench.until_running().microphone.in_use);
+    bench.until_open(&["mic", OURS[0]]);
+    bench.until_quieter(OURS[0], 20.0..f32::INFINITY);
+    // The app closes the microphone and opens it again.
+    let before = opened();
+    call(false);
+    let state = bench.until("nobody records", |state| !state.microphone.in_use);
+    assert_eq!(state.live.status, Status::Running);
+    call(true);
+    bench.until("it is used again", |state| state.microphone.in_use);
+    assert_eq!(opened(), before);
+    call(false);
+    bench.until("it waits again", waits);
+    bench.until_open(&[]);
+
+    // Whoever looks at the window wants to see what Quell hears.
+    bench.set_watched(true);
+    bench.until_running();
+    // And whoever listens to it, or has it sent elsewhere, wants it whether anybody looks or not.
+    bench.set_listening(true);
+    bench.until("it is heard", |state| state.live.listening);
+    bench.set_watched(false);
+    bench.until_done();
+    assert_eq!(bench.until_running().live.status, Status::Running);
+    bench.set_listening(false);
+    bench.until("it waits", waits);
+    bench.choose_output(Some("headset".into()));
+    bench.until_running();
+    bench.until_open(&["mic", "headset"]);
+    bench.choose_output(None);
+    bench.until("it waits", waits);
+    bench.until_open(&[]);
+}
+
+#[test]
+fn trouble_is_told_when_it_matters() {
+    let bench = Bench::new();
+    let refuse = |problem| bench.computer.room().quirks("mic").refuses = problem;
+    refuse(Some(Problem::new(Code::Permission, "No.")));
+    bench.set_watched(false);
+    bench.set_live(true);
+    let state = bench.until("it waits", |state| state.live.status == Status::Waiting);
+    assert_eq!(state.live.error, None);
+    bench.computer.room().used = true;
+    bench.until_error(Code::Permission);
+    // Whoever switches Quell off is not heard any better.
+    bench.set_live(false);
+    let state = bench.until("it is off", |state| !state.live.on);
+    assert_eq!(state.live.status, Status::Error);
+    refuse(None);
+    bench.until("all is well", |state| state.live.status == Status::Off);
+    bench.until_open(&["mic", OURS[0]]);
+    bench.computer.room().used = false;
+    bench.until_open(&[]);
+    assert_eq!(bench.state().live.error, None);
+}
+
+#[test]
+fn switched_off_it_still_lets_people_be_heard() {
+    let bench = Bench::new();
+    bench.computer.room().used = true;
+    bench.set_live(true);
+    bench.until_running();
+    bench.until_quieter(OURS[0], 20.0..f32::INFINITY);
+    let opened = bench.computer.room().opened;
+    bench.set_live(false);
+    let state = bench.until("it is off", |state| state.live.status == Status::Off);
+    assert!(!state.live.on && state.live.error.is_none());
+    bench.until_quieter(OURS[0], -0.5..0.5);
+    bench.set_live(true);
+    bench.until_quieter(OURS[0], 20.0..f32::INFINITY);
+    assert_eq!(bench.computer.room().opened, opened, "without a break");
+    // Also when the call begins while Quell is off, and only as long as the call lasts.
+    bench.computer.room().used = false;
+    bench.set_live(false);
+    bench.until_open(&[]);
+    bench.computer.room().used = true;
+    bench.until_open(&["mic", OURS[0]]);
+    bench.until_quieter(OURS[0], -0.5..0.5);
+    // Not to an output of the person's own choice.
+    bench.choose_output(Some("headset".into()));
+    bench.until_open(&[]);
 }
 
 #[test]

@@ -55,13 +55,15 @@ impl Engine {
         lock(&self.shared).state.clone()
     }
 
-    /// Whether anybody sees the meter. While nobody does, no work is spent on it. At first
-    /// somebody does.
+    /// Whether anybody sees the meter. While nobody does, no work is spent on it, and the
+    /// microphone is open only for others who need it. At first somebody does.
     pub fn set_watched(&self, watched: bool) {
         self.mail
             .send(move |controller| controller.watched = watched);
     }
 
+    /// Take the noise out, or leave it in: the Quell microphone passes on what the real one hears
+    /// in both cases.
     pub fn set_live(&self, on: bool) {
         self.mail.send(move |controller| controller.set_live(on));
     }

@@ -75,6 +75,7 @@ pub struct Worker {
 #[derive(Default)]
 struct Controls {
     limit_db: Number,
+    raw: AtomicBool,
     watched: AtomicBool,
     stop: AtomicBool,
     /// The part of the time that the work takes.
@@ -138,6 +139,11 @@ impl Worker {
         self.controls.limit_db.set(limit_db as f64);
     }
 
+    /// Whether others get the sound as it was recorded, instead of the clean sound.
+    pub fn set_raw(&self, raw: bool) {
+        self.controls.raw.store(raw, Relaxed);
+    }
+
     /// Whether anybody looks at the pictures. If not, none are drawn.
     pub fn set_watched(&self, watched: bool) {
         self.controls.watched.store(watched, Relaxed);
@@ -185,6 +191,11 @@ struct Core {
     speaker: Vec<f32>,
     clean: Vec<f32>,
     other: Vec<f32>,
+    /// What was recorded last, to pass it on as late as the clean sound, and how much of the
+    /// sound that goes to others is clean, from 0 to 1.
+    past: Vec<f32>,
+    share: f32,
+    main: Vec<f32>,
     meter: Meter,
     controls: Arc<Controls>,
     parts: Receiver<Part>,
@@ -203,12 +214,13 @@ impl Core {
         let rate = engine_rate(device.rate);
         let frame = rate as usize / 100;
         let block = device.rate as usize / 100;
-        // The model with the longest delay sets the reach of the meter.
+        // The model with the longest delay sets how far back anybody has to look.
         let latency = quell::Model::ALL
             .iter()
             .map(|model| model.latency_frames())
             .max();
-        let (meter, pictures) = meter(rate, latency.unwrap_or(0) * frame);
+        let latency = latency.unwrap_or(0) * frame;
+        let (meter, pictures) = meter(rate, latency);
         let converts = rate != device.rate;
         let core = Self {
             block,
@@ -227,6 +239,9 @@ impl Core {
             speaker: vec![0.0; frame],
             clean: vec![0.0; frame],
             other: vec![0.0; frame],
+            past: vec![0.0; latency + frame],
+            share: 1.0,
+            main: vec![0.0; frame],
             meter,
             controls,
             parts,
@@ -330,8 +345,12 @@ impl Core {
             }
         }
 
-        for outlet in self.outlets.iter_mut().flatten() {
-            outlet.push(now, at, &self.clean);
+        self.blend();
+        let [main, listening] = &mut self.outlets;
+        for (outlet, sound) in [(main, &self.main), (listening, &self.clean)] {
+            if let Some(outlet) = outlet {
+                outlet.push(now, at, sound);
+            }
         }
         let microphone = &self.waiting[..self.frame];
         if let Some(recorder) = &mut self.recorder {
@@ -341,6 +360,28 @@ impl Core {
         if self.controls.watched.load(Relaxed) {
             self.meter
                 .take(microphone, &self.clean, self.cleaner.latency(), speech);
+        }
+    }
+
+    /// Put together what others get: the clean sound or the recorded one, or something in between
+    /// for a moment when the person has switched.
+    fn blend(&mut self) {
+        let end = self.past.len() - self.frame;
+        self.past.copy_within(self.frame.., 0);
+        self.past[end..].copy_from_slice(&self.waiting[..self.frame]);
+        self.main.copy_from_slice(&self.clean);
+        let wanted = if self.controls.raw.load(Relaxed) {
+            0.0
+        } else {
+            1.0
+        };
+        if [self.share, wanted] == [1.0; 2] {
+            return;
+        }
+        let step = 1.0 / (BLEND * self.frame) as f32;
+        for (main, raw) in self.main.iter_mut().zip(&self.past) {
+            self.share += (wanted - self.share).clamp(-step, step);
+            *main = raw + self.share * (*main - raw);
         }
     }
 }
@@ -533,6 +574,35 @@ mod tests {
         let clean = bench.clean(&noise);
         let left = 20.0 * (rms(&clean[2 * 48_000..]) / rms(&noise)).log10();
         assert!((left + 12.0).abs() < 1.0, "the noise is {left:.1} dB lower");
+    }
+
+    #[test]
+    fn others_can_have_the_sound_as_it_was_recorded() {
+        let [_, sound] = noisy(48_000, 2);
+        let mut bench = Bench::new(48_000, 1, Model::Neural);
+        bench.controls.raw.store(true, Relaxed);
+        let main = |bench: &mut Bench, sound: &[f32]| -> Vec<f32> {
+            let mut heard = Vec::new();
+            for block in sound.as_chunks::<480>().0 {
+                bench.clean(block);
+                heard.extend_from_slice(&bench.core.main);
+            }
+            heard
+        };
+        let (first, second) = sound.split_at(48_000);
+        let mut heard = main(&mut bench, first);
+        let begin = BLEND * 480;
+        assert_eq!(heard[begin..], sound[begin - 960..first.len() - 960]);
+        // Clean again, without a jolt.
+        bench.controls.raw.store(false, Relaxed);
+        heard.extend(main(&mut bench, second));
+        assert_eq!(bench.core.main, bench.core.clean);
+        let step = |samples: &[f32]| {
+            let steps = samples.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+            steps.fold(0.0, f32::max)
+        };
+        let around = first.len() - 480..first.len() + begin + 480;
+        assert!(step(&heard[around.clone()]) <= step(&sound[around.start - 960..around.end]));
     }
 
     #[test]

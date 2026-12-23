@@ -24,9 +24,9 @@ States come in the order in which things happen, about 30 times a second at the 
 | Field | Meaning |
 |---|---|
 | `version`, `platform` | Of the app; `windows`, `macos` or `linux` |
-| `live.on` | What the person wants |
-| `live.status` | What is the case: `off`, `starting`, `running`, `error` |
-| `live.error` | `null` or `{ code, message }`. Codes: `permission`, `no_microphone`, `microphone_lost`, `no_output`, `busy`, `other`. The message is a sentence for the person, and names the device if there is one. The engine keeps trying: when the reason is gone, the error goes as well. There may be an error while `live.on` is false: the trial or a file could not be recorded or played. The next action takes it away |
+| `live.on` | What the person wants: the noise out, or left in. Apps that use the Quell microphone get sound in both cases, so nobody falls silent who switches it off in the middle of a call |
+| `live.status` | What is the case: `off`, `waiting`, `starting`, `running`, `error`. `waiting`: it is on, but nobody needs the microphone, so it is closed until an app uses the Quell microphone. While the window is on show and `live.on` is true, the microphone is open, because the window shows what Quell hears |
+| `live.error` | `null` or `{ code, message }`. Codes: `permission`, `no_microphone`, `microphone_lost`, `no_output`, `busy`, `other`. The message is a sentence for the person, and names the device if there is one. The engine keeps trying: when the reason is gone, the error goes as well. There may be an error while `live.on` is false: the trial or a file could not be recorded or played, which the next action takes away, or an app uses the Quell microphone and gets no sound |
 | `live.input` | Id of the chosen microphone, or `null` for the one the system uses |
 | `live.output` | `null` for the Quell microphone, or else the id of an output that the clean sound is played to |
 | `live.limit_db` | The most by which noise is lowered, 6 to 60. 60 stands for all of it |
@@ -37,6 +37,7 @@ States come in the order in which things happen, about 30 times a second at the 
 | `devices.inputs[]`, `devices.outputs[]` | `{ id, name, default, kind }`. Kinds: `builtin`, `headset`, `usb`, `bluetooth`, `virtual`, `other`. The Quell microphone is never among them |
 | `microphone.state` | Of the microphone that other apps pick: `ready`, `missing`, `installing`, `needs_restart`, or `refused`: macOS does not load it, not even after a restart, so all that is left is to remove it or to try once more |
 | `microphone.name` | What it is called in other apps |
+| `microphone.in_use` | Whether an app records from it right now |
 | `microphone.method` | `builtin` (Linux: made on the fly, always there), `driver` (macOS: installed once, with a password), `cable` (Windows: the person installs a free cable driver by somebody else) |
 | `microphone.outdated` | macOS: a newer one has come with the app. `microphone_install` puts it in place |
 | `microphone.plays_system` | Windows: the computer plays its own sound into the cable by mistake, so the person does not hear it and everybody in a call does. It has to be put right in the sound settings |
@@ -63,7 +64,7 @@ sentence for the person.
 | `greet()` | The window is there: it is told the state, and from then on whatever is new |
 | `set_live({ on })`, `set_limit({ db })`, `set_echo({ on })`, `set_model({ model })`, `set_listening({ on })` | |
 | `choose_input({ id })`, `choose_output({ id })` | `null` as in the state |
-| `trial_record()` | Records `trial.seconds`, also while Quell is off |
+| `trial_record()` | Records for `trial.seconds`, also while Quell is off |
 | `trial_play({ side, position })`, `trial_side({ side })`, `trial_stop()`, `trial_clear()` | The side changes while it plays, without a gap |
 | `microphone_install()`, `microphone_remove()` | macOS: ask for a password, and resolve when it is there or gone. Reject if nobody types it. Linux: at once. Windows: always reject, since that is up to the installer of the cable |
 | `microphone_check()` | Look now whether it is there. When this resolves, the state says so |

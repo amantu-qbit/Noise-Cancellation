@@ -90,7 +90,9 @@ impl Server {
 
     fn sink(&self, name: &str) -> String {
         let name = format!("sink_name={name}");
-        pactl(&["load-module", "module-null-sink", &name, "rate=48000"])
+        // Without rewinds a block is short, as with a real device, and does not take two seconds.
+        let options = [&name, "rate=48000", "norewinds=1"];
+        pactl(&[&["load-module", "module-null-sink"], &options[..]].concat())
     }
 
     /// A microphone that hears what is played to `sink`. Returns the number of the module.
@@ -349,6 +351,7 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     the_microphone_is_there(&server, &app);
     assert_eq!(server.defaults(), defaults, "the defaults are left alone");
     let player = Player::start("room", voice_in_noise());
+    nobody_is_recorded_without_a_reason(&app);
     others_hear_the_voice_without_the_noise(&app);
     a_browser_can_record_it();
     drop(player);
@@ -387,6 +390,36 @@ fn the_microphone_is_there(server: &Server, app: &App) {
     let ours = ours.expect("other apps see the microphone");
     assert!(ours.contains("Description: Quell Microphone\n"), "{ours}");
     assert!(ours.contains("Monitor of Sink: n/a"), "{ours}");
+}
+
+/// The names under which the programs that record do so, and where from.
+fn recordings() -> Vec<String> {
+    let list = pactl(&["list", "source-outputs"]);
+    let names = list
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("application.name = "));
+    names.map(|name| name.trim_matches('"').into()).collect()
+}
+
+fn nobody_is_recorded_without_a_reason(app: &App) {
+    let listens = || recordings().iter().any(|name| name == "Quell");
+    app.engine.set_watched(false);
+    for (on, idle) in [(true, Status::Waiting), (false, Status::Off)] {
+        app.engine.set_live(on);
+        app.wait("nobody needs it", |state| state.live.status == idle);
+        until("it is closed", || !listens());
+        // What was played last fades out.
+        thread::sleep(Duration::from_millis(300));
+        let clock = Instant::now();
+        let call = Listener::start("quell_microphone", clock);
+        until("a call has sound", || rms(&call.heard().samples) > 1e-6);
+        let time = 1e3 * clock.elapsed().as_secs_f64();
+        println!("on: {on}, and a call has sound after {time:.0} ms");
+        assert!(app.engine.state().microphone.in_use && listens());
+        drop(call);
+        app.wait("the call is over", |state| !state.microphone.in_use);
+    }
+    app.engine.set_watched(true);
 }
 
 /// Ten seconds of a voice, and one of nothing but the noise that is in all of it.

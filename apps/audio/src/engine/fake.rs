@@ -25,6 +25,8 @@ pub struct Room {
     /// Why nobody can say which devices there are.
     pub silent: Option<Problem>,
     pub microphone: MicrophoneState,
+    /// Whether an app records from Quell's microphone.
+    pub used: bool,
     /// How the devices behave that do not behave well.
     pub quirks: HashMap<String, Quirks>,
     /// The devices of the streams that are open.
@@ -82,6 +84,7 @@ impl Default for Room {
             },
             silent: None,
             microphone: MicrophoneState::Ready,
+            used: false,
             quirks: HashMap::new(),
             open: Vec::new(),
             opened: 0,
@@ -268,6 +271,10 @@ impl VirtualMicrophone for Computer {
             state: self.room().microphone,
             ..Default::default()
         }
+    }
+
+    fn is_used(&self) -> bool {
+        self.room().used
     }
 
     fn play(&self, begin: Begin<u32, Box<dyn Supply>>, lost: Lost) -> Result<Stream, Problem> {

@@ -38,6 +38,9 @@ const PACE: f64 = 0.25;
 const EAGER: f64 = 0.02;
 /// Seconds until the first list of devices should be there.
 const SILENCE: f64 = 10.0;
+/// Seconds for which an app still counts as recording from the Quell microphone after it has
+/// stopped. When a call begins, many apps close the microphone and open it again at once.
+const LINGER: f64 = 3.0;
 /// The longest that closing everything may take at the end.
 const FAREWELL: Duration = Duration::from_secs(2);
 
@@ -133,6 +136,8 @@ pub struct Controller {
 
     /// Whether anybody looks at the pictures.
     pub watched: bool,
+    /// Until when an app counts as recording from the Quell microphone.
+    call_ends: f64,
     began: f64,
     /// When to look for the next picture, to tell the next state, and to look at the streams.
     picture_due: f64,
@@ -186,6 +191,7 @@ impl Controller {
             requests: 0,
             files: files::Files::new(base),
             watched: true,
+            call_ends: 0.0,
             began: clock::now(),
             picture_due: 0.0,
             state_due: 0.0,
@@ -278,8 +284,11 @@ impl Controller {
         self.advance_trial(now);
         self.advance_player(now);
         self.advance_files();
+        if self.state.microphone.in_use {
+            self.call_ends = now + LINGER;
+        }
         self.arrange(now);
-        self.judge();
+        self.judge(now);
         let state = self.tell(now);
 
         let paces = [
@@ -292,19 +301,36 @@ impl Controller {
         let playing = self.player.number().map(|_| STATE_PERIOD);
         let recording = self.recording.as_ref().map(|_| 0.05);
         let waiting = self.seen.is_none().then_some(PACE);
+        let over = self.is_called(now) && !self.state.microphone.in_use;
+        let lingering = over.then_some(self.call_ends - now);
         let pauses = paces
             .into_iter()
-            .chain([state, playing, recording, waiting]);
+            .chain([state, playing, recording, waiting, lingering]);
         pauses.flatten().min_by(f64::total_cmp)
+    }
+
+    /// Whether an app records from the Quell microphone, or has done so a moment ago.
+    fn is_called(&self, now: f64) -> bool {
+        self.state.live.output.is_none() && now < self.call_ends
+    }
+
+    /// Whether anybody needs the microphone. It is not open otherwise: the computer shows that it
+    /// is, and people are right to ask what for.
+    fn is_needed(&self, now: f64) -> bool {
+        let live = &self.state.live;
+        // Whether somebody listens to an output that the person has chosen, nobody can know.
+        let on = live.on && (self.watched || live.listening || live.output.is_some());
+        on || self.is_called(now) || self.recording.is_some()
     }
 
     /// Compare what should be open with what is.
     fn arrange(&mut self, now: f64) {
         let live = self.state.live.on;
+        let flows = live || self.is_called(now);
         let output = self.wanted_output();
         let mut input = self.wanted_input(now);
         self.obstacle = input.as_ref().err().or(output.as_ref().err()).cloned();
-        if !live && self.recording.is_none() {
+        if !self.is_needed(now) {
             input = Ok(None);
         }
         let input = input.ok().flatten().map(|id| (0, Some(id)));
@@ -321,7 +347,7 @@ impl Controller {
         // Everything else hangs on the microphone, and is opened anew when that is.
         let number = self.input.number();
         let ears = default(&self.state.devices.outputs);
-        let main = number.filter(|_| live).zip(output.ok());
+        let main = number.filter(|_| flows).zip(output.ok());
         let heard = main.as_ref().and_then(|(_, output)| output.clone());
         // Whoever hears the clean sound already does not want to hear it twice.
         let ears_free = ears.clone().filter(|ears| Some(ears) != heard.as_ref());
@@ -372,6 +398,7 @@ impl Controller {
         input.hear(self.speakers.item());
         input.worker.tidy();
         input.worker.set_limit(self.state.live.limit_db);
+        input.worker.set_raw(!live);
         input.worker.set_watched(watched);
         // In the middle of a recording a change would shift one side against the other.
         if input.model != self.state.live.model && self.recording.is_none() {
@@ -493,26 +520,24 @@ impl Controller {
     }
 
     /// Say how things are.
-    fn judge(&mut self) {
-        let problem = self
-            .obstacle
-            .as_ref()
-            .or(self.input.problem())
-            .or(self.main.problem());
-        let (status, error) = if !self.state.live.on {
-            let status = if self.complaint.is_some() {
-                Status::Error
-            } else {
-                Status::Off
-            };
-            (status, self.complaint.clone())
-        } else if let Some(problem) = problem {
-            (Status::Error, Some(problem.clone()))
-        } else if self.input.moves() && self.main.moves() {
-            (Status::Running, None)
-        } else {
-            (Status::Starting, None)
+    fn judge(&mut self, now: f64) {
+        let (on, needed) = (self.state.live.on, self.is_needed(now));
+        let mut problem = None;
+        if (on && needed) || self.is_called(now) {
+            let slots = self.input.problem().or(self.main.problem());
+            problem = self.obstacle.as_ref().or(slots);
+        }
+        if !on {
+            problem = self.complaint.as_ref().or(problem);
+        }
+        let status = match problem {
+            Some(_) => Status::Error,
+            None if !on => Status::Off,
+            None if !needed => Status::Waiting,
+            None if self.input.moves() && self.main.moves() => Status::Running,
+            None => Status::Starting,
         };
+        let error = problem.cloned();
         let live = &mut self.state.live;
         (live.status, live.error) = (status, error);
         live.echo_active = live.on && self.speakers.number().is_some();

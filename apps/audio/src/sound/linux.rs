@@ -3,36 +3,43 @@
 use super::{busy, denied, gone, mute};
 use super::{Begin, Capture, Format, Lost, Sound, Source, Stream, Supply};
 use crate::clock;
-use crate::pulse::{text, Connection, End, Layout};
+use crate::pulse::{self, text, Connection, End, Layout};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
 use pulseaudio::protocol::{self, Command, Prop, ProtocolError, PulseError};
 use std::ffi::CStr;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// The sound server of the person who uses the computer.
 #[derive(Default)]
 pub struct Server {
-    /// The line for the list of devices, which is kept from one time to the next.
+    /// The line for questions, which is kept from one to the next.
     line: Mutex<Option<Connection>>,
+}
+
+impl Server {
+    /// Have `ask` put questions to the server.
+    fn ask<T>(&self, ask: impl Fn(&mut Connection) -> pulse::Result<T>) -> pulse::Result<T> {
+        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
+        match line.as_mut().map(&ask) {
+            // An answer, even if it is that there is no such thing.
+            Some(answer @ (Ok(_) | Err(ProtocolError::ServerError(_)))) => return answer,
+            // The server may have been started anew.
+            _ => *line = None,
+        }
+        ask(line.insert(Connection::open()?))
+    }
 }
 
 impl Sound for Server {
     fn scan(&self) -> Result<Devices, Problem> {
-        let mut line = self
-            .line
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(devices) = line.as_mut().and_then(|line| scan(line).ok()) {
-            return Ok(devices);
-        }
-        // The server may have been started anew.
-        *line = None;
-        let mut fresh = Connection::open().map_err(|_| mute())?;
-        let devices = scan(&mut fresh).map_err(|_| mute())?;
-        *line = Some(fresh);
-        Ok(devices)
+        self.ask(scan).map_err(|_| mute())
+    }
+
+    fn is_recorded(&self, input: &str) -> bool {
+        self.ask(|server| is_recorded(server, input))
+            .unwrap_or(true)
     }
 
     fn record(
@@ -145,7 +152,23 @@ fn period(server: &mut Connection) -> Duration {
     }
 }
 
-fn scan(server: &mut Connection) -> crate::pulse::Result<Devices> {
+/// The state of the source is no help: with PipeWire the one of Quell runs whenever something is
+/// played to it.
+fn is_recorded(server: &mut Connection, input: &str) -> pulse::Result<bool> {
+    let source = protocol::GetSourceInfo {
+        name: Some(text(input)),
+        index: None,
+    };
+    let source: protocol::SourceInfo = server.ask(Command::GetSourceInfo(source))?;
+    let recordings: protocol::SourceOutputInfoList =
+        server.ask(Command::GetSourceOutputInfoList)?;
+    let is_ours = |recording: &protocol::SourceOutputInfo| {
+        recording.source_index == source.index && !recording.corked
+    };
+    Ok(recordings.iter().any(is_ours))
+}
+
+fn scan(server: &mut Connection) -> pulse::Result<Devices> {
     let info: protocol::ServerInfo = server.ask(Command::GetServerInfo)?;
     let sources: protocol::SourceInfoList = server.ask(Command::GetSourceInfoList)?;
     let sinks: protocol::SinkInfoList = server.ask(Command::GetSinkInfoList)?;

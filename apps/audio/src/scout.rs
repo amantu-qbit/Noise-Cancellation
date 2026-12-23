@@ -1,16 +1,21 @@
-//! Looks around for devices, every two seconds and whenever somebody asks.
+//! Looks around: every two seconds for devices, and whenever somebody asks, and several times a
+//! second for apps that record from the Quell microphone.
 
+use crate::clock;
 use crate::controller::Mail;
 use crate::microphone::VirtualMicrophone;
 use crate::sound::Sound;
-use crate::state::{Device, Devices, Kind, Microphone, Problem};
+use crate::state::{Device, Devices, Kind, Microphone, MicrophoneState, Problem};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// Seconds between two looks. A look takes a few milliseconds and disturbs nobody.
-const PERIOD: Duration = Duration::from_secs(2);
+/// Seconds between two looks for devices. A look takes a few milliseconds and disturbs nobody.
+const PERIOD: f64 = 2.0;
+/// The time between two looks for apps that record. It is the longest that a call waits until the
+/// microphone is opened for it.
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// Something to do afterwards.
 pub type Then = Box<dyn FnOnce() + Send>;
@@ -29,21 +34,38 @@ impl Scout {
     ) -> Self {
         let (requests, inbox) = channel::<Option<Then>>();
         let look = move || {
-            let mut last = None;
-            let mut then: Option<Then> = None;
-            loop {
-                let view = sound.scan().map(|mut devices| {
+            let scan = || {
+                sound.scan().map(|mut devices| {
                     let microphone = microphone.check(&mut devices);
                     (devices, microphone)
-                });
+                })
+            };
+            let mut last = None;
+            let mut then: Option<Then> = None;
+            let mut due = 0.0;
+            loop {
+                let now = clock::now();
+                let mut view = match last.clone() {
+                    Some(view) if now < due => view,
+                    _ => {
+                        due = now + PERIOD;
+                        scan()
+                    }
+                };
+                if let Ok((_, ours)) = &mut view {
+                    ours.in_use = ours.state == MicrophoneState::Ready && microphone.is_used();
+                }
                 // Nobody is woken for what he knows.
                 let news = (last.as_ref() != Some(&view)).then(|| view.clone());
                 last = Some(view);
                 if news.is_some() || then.is_some() {
                     mail.send(move |controller| controller.see(news, then));
                 }
-                then = match inbox.recv_timeout(PERIOD) {
-                    Ok(then) => then,
+                then = match inbox.recv_timeout(PAUSE) {
+                    Ok(then) => {
+                        due = 0.0;
+                        then
+                    }
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
