@@ -106,7 +106,8 @@ pub fn install(bundle: &Path) -> Result<(), Error> {
 }
 
 pub fn remove() -> Result<(), Error> {
-    let had_input = Device::default_input().is_some();
+    let defaults: [fn() -> Option<Device>; 2] = [Device::default_input, Device::default_output];
+    let before = defaults.map(|default| default().is_some());
     run_as_root(
         change::REMOVE,
         &[],
@@ -116,7 +117,9 @@ pub fn remove() -> Result<(), Error> {
     // Just after its start, Core Audio does not know any devices yet, so ours has not gone alone.
     // The app is to find the others again. If ours was the only one, there are none.
     let start = Instant::now();
-    while had_input && Device::default_input().is_none() && start.elapsed() < RETURN {
+    let is_missing =
+        |(default, was_there): (fn() -> Option<Device>, bool)| was_there && default().is_none();
+    while defaults.into_iter().zip(before).any(is_missing) && start.elapsed() < RETURN {
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())

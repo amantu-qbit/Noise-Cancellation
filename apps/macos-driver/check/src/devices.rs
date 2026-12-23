@@ -5,7 +5,11 @@ use quell_feed::{State, FEED_UID, MICROPHONE_UID};
 use quell_microphone::abi::{code, device, object, scope, stream, value};
 use quell_microphone::{DELAY, MICROPHONE_NAME};
 use std::path::Path;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long macOS may take to find all devices again.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 pub fn install(bundle: &Path) -> Result<()> {
     let version = quell_feed::version(bundle).ok_or("there is no driver")?;
@@ -41,7 +45,7 @@ pub fn remove() -> Result<()> {
     let (old, start) = (default_devices(), Instant::now());
     quell_feed::remove().map_err(|error| error.to_string())?;
     println!("gone after {:.1} seconds", start.elapsed().as_secs_f32());
-    let new = default_devices();
+    let mut new = default_devices();
     println!("default devices before: {old:?}\ndefault devices now:    {new:?}");
     if quell_feed::is_installed() || device(MICROPHONE_UID).is_ok() {
         return Err("something is still there".into());
@@ -49,9 +53,22 @@ pub fn remove() -> Result<()> {
     let is_missing = |(old, new): (&Option<String>, &Option<String>)| {
         new.is_none() && old.as_deref().is_some_and(|uid| uid != MICROPHONE_UID)
     };
-    if old.iter().zip(&new).any(is_missing) {
+    if old[..2].iter().zip(&new).any(is_missing) {
         return Err("the other devices are not back yet".into());
     }
+    // Nobody waits for the one that plays the sounds of the system, but it has to come back.
+    let start = Instant::now();
+    while old.iter().zip(&new).any(is_missing) {
+        if start.elapsed() > PATIENCE {
+            return Err("the sounds of the system have lost their device".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+        new = default_devices();
+    }
+    println!(
+        "all of them are back {:.1} seconds later",
+        start.elapsed().as_secs_f32()
+    );
     Ok(())
 }
 
