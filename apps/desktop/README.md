@@ -35,7 +35,7 @@ States come in the order in which things happen, about 30 times a second at the 
 | `live.listening` | The person hears the clean sound. Ends with `live.on` |
 | `names.input`, `names.output` | Names of the chosen devices, also while they are not connected. `null` if none was chosen or the name is not known |
 | `devices.inputs[]`, `devices.outputs[]` | `{ id, name, default, kind }`. Kinds: `builtin`, `headset`, `usb`, `bluetooth`, `virtual`, `other`. The Quell microphone is never among them |
-| `microphone.state` | Of the microphone that other apps pick: `ready`, `missing`, `installing`, `needs_restart` |
+| `microphone.state` | Of the microphone that other apps pick: `ready`, `missing`, `installing`, `needs_restart`, or `refused`: macOS does not load it, not even after a restart, so all that is left is to remove it or to try once more |
 | `microphone.name` | What it is called in other apps |
 | `microphone.method` | `builtin` (Linux: made on the fly, always there), `driver` (macOS: installed once, with a password), `cable` (Windows: the person installs a free cable driver by somebody else) |
 | `microphone.outdated` | macOS: a newer one has come with the app. `microphone_install` puts it in place |

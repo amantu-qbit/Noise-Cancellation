@@ -36,6 +36,7 @@ impl VirtualMicrophone for Driver {
         let state = match feed::state() {
             State::Missing => MicrophoneState::Missing,
             State::NeedsRestart => MicrophoneState::NeedsRestart,
+            State::Refused => MicrophoneState::Refused,
             State::Ready => MicrophoneState::Ready,
         };
         let ours = feed::version(&bundle());

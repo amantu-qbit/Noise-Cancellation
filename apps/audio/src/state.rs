@@ -231,6 +231,8 @@ pub enum MicrophoneState {
     Missing,
     Installing,
     NeedsRestart,
+    /// It is installed, but the system does not take it, not even after a restart.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
