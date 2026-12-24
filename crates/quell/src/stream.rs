@@ -2,6 +2,7 @@
 
 use crate::denoiser::{Config, Denoiser, FrameInfo};
 use crate::pcm;
+use crate::voice::Peaks;
 use crate::Error;
 
 /// How output is aligned with input.
@@ -357,23 +358,35 @@ impl StreamDenoiser {
     /// Returns the number of samples appended.
     pub fn finish(&mut self, out: &mut Vec<f32>) -> usize {
         let before = out.len();
-        let target = match self.alignment {
+        while self.flush_frame(out) {}
+        self.end(out, before)
+    }
+
+    /// Samples that have come out when all has.
+    fn target(&self) -> u64 {
+        match self.alignment {
+            _ if self.fed == 0 => 0,
             Alignment::Streaming => self.fed + self.denoiser.latency_samples() as u64,
             Alignment::Aligned => self.fed,
-        };
-        if self.fed > 0 {
-            if !self.pending.is_empty() {
-                self.pending.resize(self.hop, 0.0);
-                self.run_pending(out);
-            }
-            // Silence pushes out what is still inside.
-            while self.emitted < target {
-                self.pending.resize(self.hop, 0.0);
-                self.run_pending(out);
-            }
-            let excess = self.emitted.saturating_sub(target) as usize;
-            out.truncate(out.len() - excess.min(out.len() - before));
         }
+    }
+
+    /// Push out another frame of what is still inside with silence. Returns
+    /// whether there was one.
+    fn flush_frame(&mut self, out: &mut Vec<f32>) -> bool {
+        let some = !self.pending.is_empty() || self.emitted < self.target();
+        if some {
+            self.pending.resize(self.hop, 0.0);
+            self.run_pending(out);
+        }
+        some
+    }
+
+    /// Drop what is too much after all has been pushed out since `out` was
+    /// `before` samples long, and start anew.
+    fn end(&mut self, out: &mut Vec<f32>, before: usize) -> usize {
+        let excess = self.emitted.saturating_sub(self.target()) as usize;
+        out.truncate(out.len() - excess.min(out.len() - before));
         self.reset();
         out.len() - before
     }
@@ -404,7 +417,14 @@ impl StreamDenoiser {
     }
 }
 
-/// Independent suppression of each channel of interleaved audio.
+/// Suppression of the noise in each channel of interleaved audio.
+///
+/// The channels do not know of each other, with one exception. With
+/// [`Config::voice_enhancement`] they are taken for one voice recorded with
+/// several microphones: all get the same gains at the same time, so that
+/// nobody moves between left and right. The channel that is loudest at the
+/// moment decides. Where every channel holds a voice of its own, as in many
+/// recordings of calls, use a [`StreamDenoiser`] for each instead.
 ///
 /// ```
 /// use quell::{Alignment, Config, MultiChannelDenoiser};
@@ -425,6 +445,8 @@ pub struct MultiChannelDenoiser {
     /// Whether the input has one channel more, the last one, which is what
     /// the loudspeaker plays.
     loudspeaker: bool,
+    /// Whether a voice is improved in all channels alike.
+    linked: bool,
     planar_in: Vec<f32>,
     planar_out: Vec<Vec<f32>>,
 }
@@ -437,13 +459,20 @@ impl MultiChannelDenoiser {
                 "channel count must be between 1 and 64",
             ));
         }
-        let channels = (0..channels)
+        let linked = config.voice_enhancement && channels > 1;
+        let mut channels = (0..channels)
             .map(|_| StreamDenoiser::new(config.clone(), alignment))
             .collect::<Result<Vec<_>, _>>()?;
+        if linked {
+            for channel in &mut channels {
+                channel.denoiser.link_voice();
+            }
+        }
         let planar_out = vec![Vec::new(); channels.len()];
         Ok(Self {
             channels,
             loudspeaker: false,
+            linked,
             planar_in: Vec::new(),
             planar_out,
         })
@@ -545,6 +574,34 @@ impl MultiChannelDenoiser {
         n * ch
     }
 
+    /// Improve the voice in the frame that each channel has just added to its
+    /// output, which was `before` samples long, and learn from it.
+    fn link(&mut self, before: usize) {
+        let mut peaks = Peaks::default();
+        for (channel, plane) in self.channels.iter().zip(&self.planar_out) {
+            if plane.len() > before {
+                channel.denoiser.look(&plane[before..], &mut peaks);
+            }
+        }
+        let (first, others) = self.channels.split_first_mut().expect("there is one");
+        let voice = &mut first.denoiser.voice;
+        if let Some(course) = voice.course(&peaks) {
+            for plane in &mut self.planar_out {
+                course.apply(&mut plane[before..]);
+            }
+        }
+        let mut heard = &first.denoiser.heard;
+        for other in &*others {
+            if other.denoiser.heard.louder(heard) {
+                heard = &other.denoiser.heard;
+            }
+        }
+        voice.follow(heard);
+        for other in others {
+            other.denoiser.voice.clone_from(voice);
+        }
+    }
+
     /// Samples per internal frame, for one channel.
     pub fn frame_size(&self) -> usize {
         self.channels[0].frame_size()
@@ -567,10 +624,21 @@ impl MultiChannelDenoiser {
         if inputs == 1 {
             return self.channels[0].prime(audio);
         }
-        self.play_last(audio);
-        for c in 0..self.channels.len() {
-            self.pick(audio, c);
-            self.channels[c].prime(&self.planar_in);
+        let piece = if self.linked {
+            self.frame_size() * inputs
+        } else {
+            audio.len().max(1)
+        };
+        for audio in audio.chunks(piece) {
+            self.play_last(audio);
+            for c in 0..self.channels.len() {
+                self.pick(audio, c);
+                self.channels[c].prime(&self.planar_in);
+                self.planar_out[c].clear();
+            }
+            if self.linked && audio.len() == piece {
+                self.link(0);
+            }
         }
     }
 
@@ -595,7 +663,7 @@ impl MultiChannelDenoiser {
     ///
     /// # Panics
     /// If `input.len()` is not a multiple of the channel count.
-    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) -> usize {
+    pub fn process(&mut self, mut input: &[f32], out: &mut Vec<f32>) -> usize {
         let inputs = self.input_channels();
         assert_eq!(
             input.len() % inputs,
@@ -605,11 +673,31 @@ impl MultiChannelDenoiser {
         if inputs == 1 {
             return self.channels[0].process(input, out);
         }
+        let mut written = 0;
+        if self.linked {
+            // One frame of all channels after the other.
+            loop {
+                let missing = self.frame_size() - self.channels[0].pending.len();
+                if input.len() < missing * inputs {
+                    break;
+                }
+                let (piece, rest) = input.split_at(missing * inputs);
+                written += self.process_all(piece, out);
+                input = rest;
+            }
+        }
+        written + self.process_all(input, out)
+    }
+
+    fn process_all(&mut self, input: &[f32], out: &mut Vec<f32>) -> usize {
         self.play_last(input);
         for c in 0..self.channels.len() {
             self.pick(input, c);
             self.planar_out[c].clear();
             self.channels[c].process(&self.planar_in, &mut self.planar_out[c]);
+        }
+        if self.linked && !self.planar_out[0].is_empty() {
+            self.link(0);
         }
         self.interleave(out)
     }
@@ -619,9 +707,21 @@ impl MultiChannelDenoiser {
         if self.channels.len() == 1 {
             return self.channels[0].finish(out);
         }
-        for (c, channel) in self.channels.iter_mut().enumerate() {
-            self.planar_out[c].clear();
-            channel.finish(&mut self.planar_out[c]);
+        self.planar_out.iter_mut().for_each(Vec::clear);
+        while self.linked {
+            let before = self.planar_out[0].len();
+            let mut some = false;
+            for (channel, plane) in self.channels.iter_mut().zip(&mut self.planar_out) {
+                some |= channel.flush_frame(plane);
+            }
+            if !some {
+                break;
+            }
+            self.link(before);
+        }
+        for (channel, plane) in self.channels.iter_mut().zip(&mut self.planar_out) {
+            while channel.flush_frame(plane) {}
+            channel.end(plane, 0);
         }
         self.interleave(out)
     }
