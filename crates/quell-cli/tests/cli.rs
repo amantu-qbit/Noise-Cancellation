@@ -512,12 +512,12 @@ fn nothing_that_is_read_is_written_over() {
     let before = [&near, &far].map(|path| std::fs::read(path).unwrap());
     let hard = dir.path("hard.wav");
     std::fs::hard_link(&far, &hard).unwrap();
-    let names = [far.clone(), dir.path("./far.wav"), hard];
+    let names = vec![far.clone(), dir.path("./far.wav"), hard];
     #[cfg(unix)]
     let names = {
         let soft = dir.path("soft.wav");
         std::os::unix::fs::symlink(&far, &soft).unwrap();
-        names.into_iter().chain([soft])
+        [names, vec![soft]].concat()
     };
     for name in &names {
         for args in [

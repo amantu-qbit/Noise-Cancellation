@@ -63,6 +63,15 @@ jobs:
       - run: cargo test -p quell-audio --locked --test cables -- --nocapture
         env:
           QUELL_ROOM: VB-Audio Hi-Fi Cable
+          QUELL_KEEP: ${{ runner.temp }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: echo
+          path: |
+            ${{ runner.temp }}/*.wav
+            ${{ runner.temp }}/*.txt
+          retention-days: 3
 
   mac:
     name: ${{ matrix.os }}
