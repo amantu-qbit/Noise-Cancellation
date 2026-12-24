@@ -377,7 +377,7 @@ nav button:active, #first-skip:active { background: color-mix(in srgb, var(--ink
   border: 2px solid var(--ink);
   border-radius: 0.375rem;
 }
-.pick span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pick span { flex: 1; contain: paint; /* or WebKit lets a long name widen the page */ overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .pick select { position: absolute; inset: 0; width: 100%; opacity: 0; }
 
 /* A box or a button to tick, with its words. */
