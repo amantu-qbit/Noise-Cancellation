@@ -3,6 +3,7 @@
 use super::fake::{Computer, Room, NOISE, OURS};
 use super::*;
 use crate::clock;
+use crate::sound::Own;
 use crate::state::*;
 use quell::synth::rms;
 use quell::wav::{WavReader, WavSpec, WavWriter};
@@ -581,10 +582,17 @@ fn the_person_can_listen_and_what_the_speakers_play_is_heard() {
     // The default output changes: both go along.
     bench.computer.room().set_default_output("headset");
     bench.until_open(&["mic", OURS[0], "headset", "headset"]);
+    // The system is told what a call has nothing to do with.
+    let own = std::mem::take(&mut bench.computer.room().own);
+    assert_eq!(
+        own,
+        ["speaker", "headset"].map(|id| (Own::Voice, id.into()))
+    );
     // Who hears it already does not hear it twice.
     bench.choose_output(Some("headset".into()));
     bench.until_open(&["mic", "headset", "headset"]);
     bench.until_running();
+    assert_eq!(bench.computer.room().own, [], "it is for others now");
     bench.set_live(false);
     let state = bench.until("it is off", |state| state.live.status == Status::Off);
     assert!(!state.live.listening && !state.live.echo_active && state.live.echo);
@@ -665,6 +673,8 @@ fn a_trial_is_recorded_and_played() {
         (TrialState::Playing, Side::Before)
     );
     assert_eq!(bench.computer.room().open, ["speaker"]);
+    let own = bench.computer.room().own.clone();
+    assert_eq!(own, [(Own::Recording, "speaker".into())]);
     bench.trial_side(Side::After);
     let state = bench.until("it is over", |state| state.trial.state == TrialState::Ready);
     assert_eq!((state.trial.position, state.trial.side), (0.0, Side::After));

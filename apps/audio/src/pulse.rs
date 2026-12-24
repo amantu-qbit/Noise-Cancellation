@@ -335,12 +335,13 @@ impl Connection {
         })
     }
 
-    /// Play to the sink with the name `sink`. `fill` writes the samples of every block,
-    /// interleaved.
+    /// Play to the sink with the name `sink`, at `full` volume or at the one that the server
+    /// remembers. `fill` writes the samples of every block, interleaved.
     pub fn play(
         mut self,
         sink: &CStr,
         name: &CStr,
+        full: bool,
         layout: Layout,
         mut fill: impl FnMut(&mut [f32]) + Send + 'static,
         ended: impl FnOnce(End) + Send + 'static,
@@ -360,8 +361,7 @@ impl Connection {
                 ..Default::default()
             },
             flags: FLAGS,
-            // Who turns down what he hears of himself wants it like that the next time as well.
-            cvolume: (sink.to_bytes() == SINK.as_bytes()).then(|| layout.volume()),
+            cvolume: full.then(|| layout.volume()),
             props: properties(name),
             ..Default::default()
         });
@@ -577,11 +577,12 @@ mod tests {
         };
         let recording = server().record(c"mic", c"Microphone", layout, |_| {}, |_| {});
         assert!(recording.is_err());
-        for (sink, name) in [(c"quell_sink", c"For calls"), (c"headset", c"For oneself")] {
-            assert!(server().play(sink, name, layout, |_| {}, |_| {}).is_err());
+        for (name, full) in [(c"For calls", true), (c"For oneself", false)] {
+            let stream = server().play(c"cable", name, full, layout, |_| {}, |_| {});
+            assert!(stream.is_err());
         }
         let mut memories = HashSet::new();
-        // Only what a person hears of himself is as loud as he has made it.
+        // Only what a person hears himself is as loud as he has made it.
         for full in [true, true, false] {
             let (flags, volume, properties) = match questions.recv().unwrap() {
                 Command::CreateRecordStream(asked) => (asked.flags, asked.cvolume, asked.props),

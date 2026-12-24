@@ -293,7 +293,7 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     others_hear_the_voice_without_the_noise(&app, "mic", "quell_microphone");
     app.wait("the loudspeakers are heard", |state| state.live.echo_active);
     a_browser_can_record_it();
-    let app = what_was_muted_once_is_heard_the_next_time(app);
+    let app = what_was_muted_once_is_heard_the_next_time(&server, app);
     drop(player);
     assert_eq!(server.defaults(), defaults);
     the_server_is_started_anew(&mut server, &app);
@@ -399,7 +399,7 @@ fn numbers(kind: &str, line: &str) -> Vec<String> {
 }
 
 /// Somebody has once muted and turned down in the mixer all that has to do with the app.
-fn what_was_muted_once_is_heard_the_next_time(app: App) -> App {
+fn what_was_muted_once_is_heard_the_next_time(server: &Server, app: App) -> App {
     let ours = "application.name = \"Quell\"";
     let check = "media.name = \"Clean sound\"";
     let begin = |app: &App| {
@@ -435,6 +435,20 @@ fn what_was_muted_once_is_heard_the_next_time(app: App) -> App {
     app.engine.set_live(true);
     app.wait("it runs again", running);
     drop(begin(&app));
+    // An app that has no microphone to choose may listen to an output instead.
+    let cable = server.sink("cable");
+    app.wait("there is another output", |state| {
+        state
+            .devices
+            .outputs
+            .iter()
+            .any(|output| output.id == "cable")
+    });
+    app.engine.choose_output(Some("cable".into()));
+    let call = Listener::start("cable.monitor", Instant::now());
+    until("a call hears him there as well", || call.hears());
+    drop(call);
+    app.engine.choose_output(None);
     let streams = pactl(&["list", "sink-inputs"]);
     let check = streams.split("\n\n").find(|part| part.contains(check));
     let check = check.unwrap();
@@ -443,6 +457,7 @@ fn what_was_muted_once_is_heard_the_next_time(app: App) -> App {
         "it is as loud as he likes: {check}"
     );
     app.engine.set_listening(false);
+    pactl(&["unload-module", &cable]);
     app
 }
 

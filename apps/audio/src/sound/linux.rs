@@ -1,9 +1,9 @@
 //! PulseAudio, and PipeWire, which speaks the same language.
 
 use super::{busy, denied, gone, mute};
-use super::{Begin, Capture, Format, Lost, Sound, Source, Stream, Supply};
+use super::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::clock;
-use crate::pulse::{self, text, Connection, End, Layout, Line, SINK};
+use crate::pulse::{self, text, Connection, End, Layout, Line};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
 use pulseaudio::protocol::{self, Command, Prop, ProtocolError, PulseError};
@@ -83,49 +83,72 @@ impl Sound for Server {
         begin: Begin<u32, Box<dyn Supply>>,
         lost: Lost,
     ) -> Result<Stream, Problem> {
-        let mut server = Connection::open().map_err(|_| mute())?;
-        let question = protocol::GetSinkInfo {
-            name: Some(text(output)),
-            index: None,
-        };
-        let sink: protocol::SinkInfo = server.ask(Command::GetSinkInfo(question)).map_err(told)?;
-        let rate = sink.sample_spec.sample_rate;
-        let mono = sink.channel_map.num_channels() == 1;
-        let channels = if mono {
-            protocol::ChannelMap::mono()
-        } else {
-            protocol::ChannelMap::stereo()
-        };
-        let layout = Layout {
-            rate,
-            channels,
-            period: period(&mut server),
-        };
-        let mut supply = begin(rate);
-        let mut frames = vec![[0.0; 2]; rate as usize];
-        let fill = move |samples: &mut [f32]| {
-            let count = samples.len() / if mono { 1 } else { 2 };
-            let frames = &mut frames[..count];
-            supply.fill(clock::now(), frames);
-            if mono {
-                for (sample, [left, right]) in samples.iter_mut().zip(frames) {
-                    *sample = 0.5 * (*left + *right);
-                }
-            } else {
-                samples.copy_from_slice(frames.as_flattened());
-            }
-        };
-        let ended = move |end| lost(why(end));
-        // What people see in the mixer.
-        let name = match output {
-            SINK => c"Clean sound for calls",
-            _ => c"Clean sound",
-        };
-        let stream = server
-            .play(&sink.name, name, layout, fill, ended)
-            .map_err(told)?;
-        Ok(Box::new(stream))
+        play(None, output, begin, lost)
     }
+
+    fn play_own(
+        &self,
+        own: Own,
+        output: &str,
+        begin: Begin<u32, Box<dyn Supply>>,
+        lost: Lost,
+    ) -> Result<Stream, Problem> {
+        play(Some(own), output, begin, lost)
+    }
+}
+
+/// Play for a call, or something that the person alone hears.
+fn play(
+    own: Option<Own>,
+    output: &str,
+    begin: Begin<u32, Box<dyn Supply>>,
+    lost: Lost,
+) -> Result<Stream, Problem> {
+    let mut server = Connection::open().map_err(|_| mute())?;
+    let question = protocol::GetSinkInfo {
+        name: Some(text(output)),
+        index: None,
+    };
+    let sink: protocol::SinkInfo = server.ask(Command::GetSinkInfo(question)).map_err(told)?;
+    let rate = sink.sample_spec.sample_rate;
+    let mono = sink.channel_map.num_channels() == 1;
+    let channels = if mono {
+        protocol::ChannelMap::mono()
+    } else {
+        protocol::ChannelMap::stereo()
+    };
+    let layout = Layout {
+        rate,
+        channels,
+        period: period(&mut server),
+    };
+    let mut supply = begin(rate);
+    let mut frames = vec![[0.0; 2]; rate as usize];
+    let fill = move |samples: &mut [f32]| {
+        let count = samples.len() / if mono { 1 } else { 2 };
+        let frames = &mut frames[..count];
+        supply.fill(clock::now(), frames);
+        if mono {
+            for (sample, [left, right]) in samples.iter_mut().zip(frames) {
+                *sample = 0.5 * (*left + *right);
+            }
+        } else {
+            samples.copy_from_slice(frames.as_flattened());
+        }
+    };
+    let ended = move |end| lost(why(end));
+    // What people see in the mixer.
+    let name = match own {
+        None => c"Clean sound for calls",
+        Some(Own::Voice) => c"Clean sound",
+        Some(Own::Recording) => c"Played recording",
+    };
+    // Who turns down what he hears himself wants it like that the next time as well.
+    let full = own.is_none();
+    let stream = server
+        .play(&sink.name, name, full, layout, fill, ended)
+        .map_err(told)?;
+    Ok(Box::new(stream))
 }
 
 /// The time between two blocks. PipeWire works in blocks of a power of two and would add another
