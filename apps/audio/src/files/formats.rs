@@ -199,9 +199,9 @@ fn name(codec: AudioCodecId) -> Option<&'static str> {
     })
 }
 
-/// Why a file cannot be read of which not even the kind is known.
-pub fn foreign(path: &Path) -> Failure {
-    let begin = Window::open(path).and_then(|mut file| Ok(file.at(0, 64)?.to_vec()));
+/// Why the file that begins at `begin` cannot be read, of which not even the kind is known.
+pub fn foreign(path: &Path, begin: u64) -> Failure {
+    let begin = Window::open(path).and_then(|mut file| Ok(file.at(begin, 64)?.to_vec()));
     let begin = match begin {
         Ok(begin) => begin,
         Err(error) => return Failure::Closed(error),

@@ -21,6 +21,7 @@ mod peaks;
 mod pieces;
 mod sizes;
 mod source;
+mod tags;
 mod trail;
 
 pub use clean::{clean, Report, Settings, Trouble};

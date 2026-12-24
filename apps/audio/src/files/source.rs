@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -33,6 +34,8 @@ pub struct View {
     pub end: Option<u64>,
     /// In the order of their places. No two of them overlap.
     pub patches: Vec<Patch>,
+    /// Bytes that are nothing but zeros to the reader, in the order of their places.
+    pub blanks: Vec<Range<u64>>,
     /// In the order of their stamps.
     pub delays: Vec<Delay>,
     /// Whether some of the sound is missing. The reader need not say so.
@@ -101,6 +104,12 @@ impl Read for Source {
             let to = end.min(patch.place + patch.bytes.len() as u64);
             let new = &patch.bytes[(from - patch.place) as usize..(to - patch.place) as usize];
             bytes[(from - begin) as usize..(to - begin) as usize].copy_from_slice(new);
+        }
+        let blanks = &self.view.blanks;
+        let first = blanks.partition_point(|blank| blank.end <= begin);
+        for blank in blanks[first..].iter().take_while(|blank| blank.start < end) {
+            let (from, to) = (begin.max(blank.start), end.min(blank.end));
+            bytes[(from - begin) as usize..(to - begin) as usize].fill(0);
         }
         self.place += count as u64;
         self.read.store(end, Relaxed);

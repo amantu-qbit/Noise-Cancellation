@@ -1,9 +1,9 @@
 //! The packets of the sound in a file, one after the other, also behind damaged places.
 
 use super::formats::{careful, foreign, Failure};
-use super::source::{Delay, Source, View};
+use super::source::{Delay, Source, View, Window};
 use super::trail::Trail;
-use super::{chunks, flac, matroska, ogg};
+use super::{chunks, flac, matroska, ogg, tags};
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
@@ -479,7 +479,7 @@ impl Packets {
             FORMAT_ID_FLAC => flac::packets(&self.path, &view)?,
             _ => return Ok(None),
         };
-        Trail::open(&self.path, begin, longest).map(Some)
+        Trail::open(&self.path, begin, longest, view.blanks).map(Some)
     }
 
     /// The page in an Ogg file with which the next recording begins, if the reader has met it.
@@ -524,12 +524,17 @@ impl Packets {
         let Some((begin, head)) = next else {
             return Ok((Event::End, hurt));
         };
-        match open(&self.path, begin, head, &self.read) {
+        let mut file = Window::open(&self.path)?;
+        let behind = tags::skip(&mut file, begin)?;
+        if file.is_blank(behind)? {
+            return Ok((Event::End, hurt));
+        }
+        match open(&self.path, behind, head, &self.read) {
             Ok((view, reader)) => {
                 self.views.push(view);
                 self.reader = reader;
                 (self.part, self.searched) = (0, false);
-                Ok((Event::Part(self.begin(Some(begin))?), hurt))
+                Ok((Event::Part(self.begin(Some(behind))?), hurt))
             }
             Err(Failure::Closed(error)) => Err(error),
             Err(_) => Ok((Event::End, true)),
@@ -656,6 +661,9 @@ fn open(
     if !path.metadata().map_err(Failure::Closed)?.is_file() {
         return Err(Failure::Unknown);
     }
+    let mut file = Window::open(path).map_err(Failure::Closed)?;
+    // A picture may be larger than what is searched for the beginning of the sound.
+    let begin = tags::skip(&mut file, begin).map_err(Failure::Closed)?;
     let mut view = match ogg::beginning(path, begin).map_err(Failure::Closed)? {
         Some(beginning) => beginning.view,
         None => chunks::view(path, begin).map_err(Failure::Closed)?,
@@ -666,11 +674,21 @@ fn open(
         // If a part is missing in a Matroska file, it need not even open.
         view = matroska::view(path, begin, None).map_err(Failure::Closed)?;
         found = match view.patches.is_empty() {
-            true => Err(foreign(path)),
+            true => Err(foreign(path, begin)),
             false => reader(path, view.clone(), read),
         };
     }
-    Ok((view, found?))
+    let mut reader = found?;
+    // Their packets have so little to tell them from anything else that some are found in pictures.
+    if [FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3, FORMAT_ID_ADTS]
+        .contains(&reader.format_info().format)
+    {
+        view.blanks = tags::all(&mut file, begin).map_err(Failure::Closed)?;
+        if !view.blanks.is_empty() {
+            reader = self::reader(path, view.clone(), read)?;
+        }
+    }
+    Ok((view, reader))
 }
 
 /// A reader for what `view` shows of a file.

@@ -4,7 +4,7 @@
 //! the readers of Symphonia give up. Here they are corrected.
 
 use super::source::{Patch, View, Window};
-use super::{pieces, sizes};
+use super::{pieces, sizes, tags};
 use std::io;
 use std::path::Path;
 
@@ -50,7 +50,15 @@ pub fn view(path: &Path, begin: u64) -> io::Result<View> {
         };
     // Where MP4 files tell of their packets, and where these are.
     let (mut tables, mut sounds) = (None, Vec::new());
-    while let Some(chunk) = kind.chunk(&mut file, place)? {
+    loop {
+        if place > begin && tags::skip(&mut file, place)? > place {
+            // Another file may follow behind that.
+            view.end = Some(place);
+            break;
+        }
+        let Some(chunk) = kind.chunk(&mut file, place)? else {
+            break;
+        };
         if place > begin && Kind::at(&mut file, place)? == Some(kind) {
             view.end = Some(place);
             break;
@@ -97,7 +105,7 @@ pub fn view(path: &Path, begin: u64) -> io::Result<View> {
         view.patches.sort_by_key(|patch| patch.place);
     }
     let is_more = file.size().saturating_sub(place) > SLACK && !file.is_blank(place)?;
-    view.has_more = view.end.is_none() && is_more;
+    view.has_more = view.end.is_none() && is_more && !kind.ends(&mut file, begin, place)?;
     if matches!(kind, Kind::Wave | Kind::Aiff) {
         // They also say how long they are as a whole.
         let size = place.min(file.size()) - begin - 8;
@@ -130,6 +138,27 @@ impl Kind {
         } else {
             is_at(4, b"ftyp").then_some(Kind::Mp4)
         })
+    }
+
+    /// Whether the file that begins at `begin` says itself that it ends at `place`, and what is
+    /// behind that does not look like another one, the beginning of which is damaged.
+    fn ends(self, file: &mut Window, begin: u64, place: u64) -> io::Result<bool> {
+        let names: [&[u8]; 2] = match self {
+            Kind::Wave => [b"fmt ", b"data"],
+            Kind::Aiff => [b"COMM", b"SSND"],
+            // These do not say it.
+            Kind::Caf | Kind::Mp4 => return Ok(false),
+        };
+        let written = file.at(begin + 4, 4)?.try_into().unwrap_or_default();
+        let size = match self {
+            Kind::Wave => u32::from_le_bytes(written),
+            _ => u32::from_be_bytes(written),
+        };
+        // Some programs do not count the byte that makes the last chunk even.
+        let is_end = (begin + 8 + size as u64).abs_diff(place) <= 1;
+        let next = file.at(place, SLACK as usize)?;
+        let is_other = |name: &[u8]| next.windows(name.len()).any(|there| there == name);
+        Ok(is_end && !names.into_iter().any(is_other))
     }
 
     /// The chunk at `place`, if there is one.

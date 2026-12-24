@@ -666,6 +666,14 @@ fn files_that_nobody_has_finished_are_read() {
     std::fs::write(&path, bytes).unwrap();
     let (decoder, sides) = decode(&path);
     assert_eq!((sides[0].len(), decoder.harm()), (10_000, GONE));
+    // Something else behind a whole file is no sound, unless it is another file that has lost the
+    // name with which it begins.
+    let other = [&[0; 4], &whole[4..]].concat();
+    for (more, told) in [(vec![0x91; 30_000], None), (other, GONE)] {
+        std::fs::write(&path, [&whole[..], &more].concat()).unwrap();
+        let (decoder, sides) = decode(&path);
+        assert_eq!((sides[0].len(), decoder.harm()), (20_000, told));
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }
 

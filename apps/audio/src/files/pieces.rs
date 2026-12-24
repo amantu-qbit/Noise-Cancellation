@@ -8,6 +8,7 @@ use super::boxes::{boxes, inside, is_new, known, number, place, range, sound};
 use super::chunks::{Kind, SLACK};
 use super::sizes::{self, Row};
 use super::source::{Delay, Patch, View, Window};
+use super::tags;
 use std::io;
 use std::ops::Range;
 
@@ -107,7 +108,7 @@ pub fn view(file: &mut Window, begin: u64, places: Range<u64>) -> io::Result<Opt
     while place < file.size() {
         let chunk = Kind::Mp4.chunk(file, place)?;
         let name = chunk.as_ref().map_or([0; 4], |chunk| chunk.name);
-        if name == *b"ftyp" {
+        if name == *b"ftyp" || tags::skip(file, place)? > place {
             view.end = Some(place);
             break;
         }

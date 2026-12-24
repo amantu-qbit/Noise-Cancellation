@@ -30,28 +30,21 @@ pub struct Trail {
     mean: f64,
     /// Bytes that no packet has more of.
     longest: u64,
+    /// Places without any packets, in their order.
+    blanks: Vec<Range<u64>>,
 }
 
 impl Trail {
-    /// The trail of the file that begins at `end`, or behind the tags that are there. No packet has
-    /// more than `longest` bytes.
-    pub fn open(path: &Path, mut end: u64, longest: u64) -> io::Result<Self> {
-        let mut file = Window::open(path)?;
-        while let &[b'I', b'D', b'3', _, _, _, ref size @ ..] = file.at(end, 10)? {
-            // Seven bits of every byte count.
-            let size = size.iter().fold(0, |sum, &byte| sum << 7 | byte as u64);
-            let behind = end + 10 + size;
-            if behind >= file.size() {
-                break;
-            }
-            end = behind;
-        }
+    /// The trail of the file that begins at `end`. No packet has more than `longest` bytes, and
+    /// there are none in `blanks`.
+    pub fn open(path: &Path, end: u64, longest: u64, blanks: Vec<Range<u64>>) -> io::Result<Self> {
         Ok(Self {
-            file,
+            file: Window::open(path)?,
             end,
             head: 0,
             mean: 0.0,
             longest,
+            blanks,
         })
     }
 
@@ -76,7 +69,10 @@ impl Trail {
             size => size,
         };
         // If the reader has got this one from somewhere else, none of the others will be found.
-        self.end = place.map_or(u64::MAX, |place| place + size);
+        let end = place.map_or(u64::MAX, |place| place + size);
+        let first = self.blanks.partition_point(|blank| blank.end <= end);
+        let blank = self.blanks.get(first).filter(|blank| blank.start <= end);
+        self.end = blank.map_or(end, |blank| blank.end);
         Ok(place.map(|place| from..place))
     }
 
@@ -92,7 +88,10 @@ impl Trail {
     /// How many packets there must have been in `gap`, right before the latest one, which has
     /// `size` bytes. Nothing if there is no sign of any.
     pub fn missing(&mut self, gap: Range<u64>, size: usize) -> io::Result<Option<u64>> {
-        let between = gap.end - gap.start;
+        let blanks = self.blanks.iter();
+        let blanks = blanks.filter(|blank| blank.start >= gap.start && blank.end <= gap.end);
+        let blank: u64 = blanks.map(|blank| blank.end - blank.start).sum();
+        let between = gap.end - gap.start - blank;
         let is_first = self.mean == 0.0;
         let is_whole = size as u64 <= self.longest;
         if is_first {
