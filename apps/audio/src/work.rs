@@ -807,14 +807,14 @@ mod tests {
         let (_, recorded) = capture(format, Alarm::default());
         let mut speakers = Speakers::new(recorded, 48_000, 0);
         let echo = speakers.echo();
-        speakers.hold(3);
-        assert_eq!((echo.held(), echo.is_missed()), (3, false));
+        speakers.hold(4);
+        assert_eq!((echo.held(), echo.is_missed()), (4, false));
         speakers.hold(2);
-        assert_eq!((echo.held(), echo.is_missed()), (4, true));
+        assert_eq!((echo.held(), echo.is_missed()), (HELD as u32, true));
         (1..GONE).for_each(|_| speakers.hold(0));
         assert!(echo.is_missed());
         speakers.hold(0);
-        assert_eq!((echo.held(), echo.is_missed()), (4, false));
+        assert_eq!((echo.held(), echo.is_missed()), (HELD as u32, false));
     }
 
     #[test]
@@ -836,7 +836,10 @@ mod tests {
         }
         assert!(steepest(&heard) <= steepest(&voice));
         assert_eq!(heard[..150 * 480], voice[..150 * 480]);
-        assert_eq!(heard[151 * 480..], voice[147 * 480..296 * 480]);
+        assert_eq!(
+            heard[151 * 480..],
+            voice[(151 - HELD) * 480..(300 - HELD) * 480]
+        );
         // Without loudspeakers there is no reason for it.
         bench.parts.send(Part::Speakers(None)).unwrap();
         for i in 300..302 {
@@ -892,8 +895,9 @@ mod tests {
         );
         assert!(rough < 1e-3, "a jolt of {rough}");
         assert_eq!(watch.gauge().gaps, 0);
-        assert!((delays[1] - delays[0] - 0.04).abs() < 0.005, "{delays:?}");
-        assert!((delays[2] - delays[1] + 0.04).abs() < 0.005, "{delays:?}");
+        let more = HELD as f64 * FRAME;
+        assert!((delays[1] - delays[0] - more).abs() < 0.005, "{delays:?}");
+        assert!((delays[2] - delays[1] + more).abs() < 0.005, "{delays:?}");
     }
 
     #[test]
