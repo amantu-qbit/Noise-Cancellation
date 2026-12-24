@@ -53,21 +53,59 @@ struct Wish {
     open: bool,
     /// The output that is the default, or was it before one of ours.
     usual: Option<String>,
+    /// The output that was it before, if that is gone and Quell has set the usual one instead. The
+    /// server takes that for the choice of the person, and would not turn back by itself.
+    earlier: Option<String>,
     /// Since when one of ours has been it although there is another.
     taken: Option<f64>,
 }
 
 impl Wish {
-    /// The output that should be the default instead of ours, if there are any `outputs` and none
-    /// of them has become it.
-    fn successor(&mut self, outputs: &[Device], now: f64) -> Option<String> {
-        let mut outputs = outputs.to_vec();
+    /// `default` is the default, and none of ours.
+    fn follow(&mut self, default: String) {
+        self.taken = None;
+        if self.usual.as_ref() != Some(&default) {
+            self.usual = Some(default);
+            self.earlier = None;
+        }
+    }
+
+    /// The output that should be the default instead of ours, if there are any `outputs`: `at_once`,
+    /// or if none of them has become it for a while.
+    fn successor(&mut self, mut outputs: Vec<Device>, at_once: bool, now: f64) -> Option<String> {
         let taken = !outputs.is_empty() && outputs.iter().all(|device| !device.default);
         self.taken = self.taken.or(Some(now)).filter(|_| taken);
-        let late = self.taken.is_some_and(|since| now - since >= PATIENCE);
+        if !at_once && now - self.taken? < PATIENCE {
+            return None;
+        }
+        self.taken.take()?;
+        let first = self.earlier.take().or_else(|| self.usual.clone());
+        if outputs
+            .iter()
+            .any(|device| Some(&device.id) == first.as_ref())
+        {
+            self.usual = first.clone();
+        }
         settle(&mut outputs, &mut self.usual);
-        let usual = outputs.into_iter().find(|device| device.default && late);
-        usual.map(|device| device.id)
+        self.usual = outputs
+            .into_iter()
+            .find(|device| device.default)
+            .map(|device| device.id);
+        self.earlier = first.filter(|first| Some(first) != self.usual.as_ref());
+        self.usual.clone()
+    }
+
+    /// The output that was the default before Quell has set another, if it is there again.
+    fn returned(&mut self, outputs: &[Device]) -> Option<String> {
+        let place = |id: &Option<String>| {
+            outputs
+                .iter()
+                .find(|device| Some(&device.id) == id.as_ref())
+        };
+        place(&self.earlier)?;
+        place(&self.usual).filter(|device| device.default)?;
+        self.usual = self.earlier.take();
+        self.usual.clone()
     }
 }
 
@@ -93,24 +131,45 @@ impl Modules {
         wish.known = false;
         self.line.ask(if wanted { make } else { clear })
     }
+
+    /// See to it that ours are not the default if there is another output, and that nobody else
+    /// plays to the one that the microphone listens to.
+    fn give_way(&self, wish: &mut Wish) -> pulse::Result<()> {
+        let default = self.line.ask(send_others_away)?;
+        if !is_ours(&default) {
+            wish.follow(default);
+            return Ok(());
+        }
+        let Ok(Devices { mut outputs, .. }) = self.sound.scan() else {
+            return Ok(());
+        };
+        outputs.retain(|device| !is_ours(&device.id));
+        // The server does not turn away by itself from what somebody has picked by hand.
+        let picked = default == SINK;
+        let other = wish.successor(outputs, picked, clock::now());
+        if picked || other.is_some() {
+            self.line.renew();
+            self.line.ask(|server| give_way(server, other.as_deref()))?;
+        }
+        Ok(())
+    }
 }
 
 impl VirtualMicrophone for Modules {
     fn check(&self, devices: &mut Devices) -> Microphone {
         let count = devices.inputs.len() + devices.outputs.len();
         devices.inputs.retain(|device| device.id != SOURCE);
-        devices
-            .outputs
-            .retain(|device| device.id != NOWHERE && device.id != SINK);
+        devices.outputs.retain(|device| !is_ours(&device.id));
         let complete = count - devices.inputs.len() - devices.outputs.len() == MODULES.len();
         let mut wish = self.lock();
         if !(wish.known && complete) {
             wish.known = wish.wanted && self.line.ask(make).is_ok();
             wish.open = false;
         }
-        let other = wish.successor(&devices.outputs, clock::now());
-        if let Some(other) = other.filter(|_| wish.known) {
-            let _ = self.line.ask(|server| give_way(server, &other));
+        if wish.known {
+            if let Some(earlier) = wish.returned(&devices.outputs) {
+                let _ = self.line.ask(|server| set_default(server, &earlier));
+            }
         }
         let state = if wish.known {
             MicrophoneState::Ready
@@ -128,7 +187,7 @@ impl VirtualMicrophone for Modules {
         if wish.known {
             // What cannot be done now is done at the next look.
             wish.open = wish.open || self.line.ask(unmute).is_ok_and(|done| done);
-            let _ = self.line.ask(send_others_away);
+            let _ = self.give_way(&mut wish);
         }
         drop(wish);
         self.sound.is_recorded(SOURCE)
@@ -267,21 +326,28 @@ fn sink(server: &mut Connection) -> pulse::Result<protocol::SinkInfo> {
     }))
 }
 
-/// Send whatever others play to the output that the microphone listens to away to the default.
-/// Somebody has picked ours for it by hand, perhaps long ago: the server remembers that until the
-/// stream goes back to the default.
-fn send_others_away(server: &mut Connection) -> pulse::Result<()> {
+/// Whether the output with this id is one of ours.
+fn is_ours(output: &str) -> bool {
+    [NOWHERE, SINK].contains(&output)
+}
+
+/// Send whatever others play to the output that the microphone listens to away to the default, and
+/// return which one that is. Somebody has picked ours for it by hand, perhaps long ago: the server
+/// remembers that until the stream goes back to the default. If a program itself remembers it,
+/// each of its streams begins at ours, and is heard in calls until the next look.
+fn send_others_away(server: &mut Connection) -> pulse::Result<String> {
     let info: protocol::ServerInfo = server.ask(Command::GetServerInfo)?;
     let is_pipewire = pulse::is_pipewire(&info);
     let default = info.default_sink_name.unwrap_or_else(|| text(NOWHERE));
-    if default == text(SINK) {
+    let name = default.to_string_lossy().into_owned();
+    if name == SINK {
         // Most of them follow the default by themselves.
-        return server.tell(Command::SetDefaultSink(text(NOWHERE)));
+        return Ok(name);
     }
     let streams: protocol::SinkInputInfoList = server.ask(Command::GetSinkInputInfoList)?;
     let others: Vec<_> = streams.iter().filter(|stream| !is_own(stream)).collect();
     if others.is_empty() {
-        return Ok(());
+        return Ok(name);
     }
     let sink = sink(server)?.index;
     for stream in others {
@@ -305,7 +371,7 @@ fn send_others_away(server: &mut Connection) -> pulse::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(name)
 }
 
 fn is_own(stream: &protocol::SinkInputInfo) -> bool {
@@ -313,14 +379,24 @@ fn is_own(stream: &protocol::SinkInputInfo) -> bool {
     app.is_some_and(|app| app.strip_suffix(b"\0").unwrap_or(app) == NAME.to_bytes())
 }
 
-/// Let `other` be the default if the output that nobody hears is. The server does so by itself,
-/// except if somebody has picked ours by hand, or if it knows nothing to rank the other one by.
-fn give_way(server: &mut Connection, other: &str) -> pulse::Result<()> {
+/// Let `other` be the default if one of ours is. The server does so by itself, except if somebody
+/// has picked ours by hand, or if it knows nothing to rank the other one by.
+fn give_way(server: &mut Connection, other: Option<&str>) -> pulse::Result<()> {
     let info: protocol::ServerInfo = server.ask(Command::GetServerInfo)?;
-    if info.default_sink_name == Some(text(NOWHERE)) {
-        server.tell(Command::SetDefaultSink(text(other)))?;
+    let is = |name| info.default_sink_name == Some(text(name));
+    if is(SINK) {
+        // PipeWire goes back to what was chosen last as soon as the other one is gone, so that has
+        // to be the output that nobody hears.
+        set_default(server, NOWHERE)?;
     }
-    Ok(())
+    match other {
+        Some(other) if is(SINK) || is(NOWHERE) => set_default(server, other),
+        _ => Ok(()),
+    }
+}
+
+fn set_default(server: &mut Connection, output: &str) -> pulse::Result<()> {
+    server.tell(Command::SetDefaultSink(text(output)))
 }
 
 /// Remove everything that Quell has ever made. Numbers of modules are not remembered: after a
@@ -555,46 +631,87 @@ mod tests {
 
     #[test]
     fn our_outputs_are_the_default_only_without_another() {
-        let told = |default| Fake {
-            default,
-            ..Default::default()
+        let told = |now, other| {
+            let server = Fake {
+                default: now,
+                ..Default::default()
+            };
+            server.told(|server| give_way(server, other))
         };
-        assert_eq!(told(SINK).told(send_others_away), [default(NOWHERE)]);
-        assert_eq!(told(NOWHERE).told(send_others_away), []);
-        let give_way = |server: &mut Connection| give_way(server, "headset");
-        assert_eq!(told(NOWHERE).told(give_way), [default("headset")]);
-        assert_eq!(told("speaker").told(give_way), []);
+        let headset = Some("headset");
+        // PipeWire goes back through all that was ever set, so ours must not be the last.
+        assert_eq!(told(SINK, headset), [default(NOWHERE), default("headset")]);
+        assert_eq!(told(SINK, None), [default(NOWHERE)]);
+        assert_eq!(told(NOWHERE, headset), [default("headset")]);
+        assert_eq!(told(NOWHERE, None), []);
+        assert_eq!(told("speaker", headset), []);
     }
 
-    #[test]
-    fn the_output_that_was_the_default_becomes_it_again() {
-        let output = |id: &str, kind, default| Device {
+    fn output(id: &str, kind: Kind, default: bool) -> Device {
+        Device {
             id: id.into(),
             name: id.into(),
             default,
             kind,
-        };
-        let outputs = |default| {
-            [
+        }
+    }
+
+    #[test]
+    fn the_output_that_was_the_default_becomes_it_again() {
+        let both = |default| {
+            vec![
                 output("speaker", Kind::Builtin, default),
                 output("headset", Kind::Headset, false),
             ]
         };
-        let ours = outputs(false);
+        let ours = || both(false);
         let mut wish = Wish::default();
-        assert_eq!(wish.successor(&ours, 0.0), None, "the server is given time");
-        assert_eq!(
-            wish.successor(&ours, 0.1),
-            None,
-            "also if somebody looks twice"
-        );
+        let mut successor = |outputs, now| wish.successor(outputs, false, now);
+        assert_eq!(successor(ours(), 0.0), None, "the server is given time");
+        assert_eq!(successor(ours(), 0.2), None, "also if somebody looks twice");
         // Nothing is known about them, so the kind decides.
-        assert_eq!(wish.successor(&ours, 2.0), Some("headset".into()));
-        assert_eq!(wish.successor(&outputs(true), 4.0), None, "all is well");
-        assert_eq!(wish.successor(&ours, 6.0), None);
-        assert_eq!(wish.successor(&ours, 8.0), Some("speaker".into()));
-        assert_eq!(wish.successor(&[], 10.0), None, "there is none but ours");
-        assert_eq!(wish.successor(&ours, 12.0), None, "time begins anew");
+        assert_eq!(successor(ours(), 2.0), Some("headset".into()));
+        assert_eq!(successor(both(true), 4.0), None, "all is well");
+        assert_eq!(successor(vec![], 10.0), None, "there is none but ours");
+        assert_eq!(successor(ours(), 12.0), None, "time begins anew");
+        wish.follow("speaker".into());
+        let picked = wish.successor(ours(), true, 14.0);
+        assert_eq!(picked, Some("speaker".into()), "ours were picked by hand");
+        assert_eq!(wish.successor(vec![], true, 16.0), None);
+    }
+
+    #[test]
+    fn what_quell_has_set_lasts_until_the_one_before_is_there_again() {
+        let speaker = |default| output("speaker", Kind::Builtin, default);
+        let screen = || output("screen", Kind::Other, false);
+        let headset = || output("headset", Kind::Headset, false);
+        let gone = || {
+            let mut wish = Wish::default();
+            wish.follow("headset".into());
+            let other = wish.successor(vec![speaker(false), screen()], true, 0.0);
+            assert_eq!(other, Some("speaker".into()));
+            wish
+        };
+        let mut wish = gone();
+        wish.follow("speaker".into());
+        assert_eq!(wish.returned(&[speaker(true), screen()]), None);
+        let all = [speaker(true), headset()];
+        assert_eq!(wish.returned(&all), Some("headset".into()));
+        assert_eq!(wish.returned(&all), None, "the person may choose again");
+
+        // The other one goes as well.
+        let mut wish = gone();
+        let other = wish.successor(vec![screen()], true, 2.0);
+        assert_eq!(other, Some("screen".into()));
+        let other = wish.successor(vec![screen(), headset()], true, 4.0);
+        assert_eq!(other, Some("headset".into()));
+        assert_eq!(wish.earlier, None);
+
+        // The person has chosen meanwhile.
+        let mut wish = gone();
+        wish.follow("screen".into());
+        wish.follow("speaker".into());
+        assert_eq!(wish.returned(&all), None);
     }
 
     #[test]

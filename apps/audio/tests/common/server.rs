@@ -107,13 +107,13 @@ impl Server {
         ])
     }
 
-    /// Take away every output and microphone that is not ours, as when somebody pulls out the only
-    /// headphones.
-    fn unplug(&self) {
+    /// Take away every output and microphone that is not ours and has `name` in its name, as when
+    /// somebody pulls out headphones.
+    fn unplug(&self, name: &str) {
         let modules = pactl(&["list", "short", "modules"]);
         let devices = modules
             .lines()
-            .filter(|line| line.contains("_name=") && !line.contains("quell_"));
+            .filter(|line| line.contains(&format!("_name={name}")) && !line.contains("quell_"));
         // The microphones first: some servers take them away together with their outputs.
         for device in devices.rev() {
             pactl(&["unload-module", device.split('\t').next().unwrap()]);
@@ -484,9 +484,23 @@ fn what_the_computer_plays_is_not_heard_in_calls(server: &Server) {
     the_speaker_plays();
     until("the call does not hear it", || !call.hears());
     pactl(&["set-default-sink", "quell_sink"]);
-    until("what was the default before is it again", || {
-        server.defaults()[0] == "speaker"
-    });
+    let default = |name| {
+        let begun = Instant::now();
+        until("another output is the default", || {
+            server.defaults()[0] == name
+        });
+        println!(
+            "{name} is the default after {:.1} s",
+            begun.elapsed().as_secs_f64()
+        );
+    };
+    default("speaker");
+    the_speaker_plays();
+    // PipeWire remembers what was picked, but others come first.
+    server.unplug("speaker");
+    default("room");
+    server.sink("speaker");
+    default("speaker");
     the_speaker_plays();
 }
 
@@ -495,7 +509,7 @@ fn the_only_output_is_unplugged(server: &Server, app: App) -> App {
     let _player = Player::start("speaker", music());
     the_speaker_plays();
     let call = Listener::start("quell_microphone", Instant::now());
-    server.unplug();
+    server.unplug("");
     app.wait("there is no output", |state| {
         state.devices.outputs.is_empty()
     });

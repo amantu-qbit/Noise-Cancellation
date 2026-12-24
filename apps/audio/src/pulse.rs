@@ -147,6 +147,11 @@ impl Line {
         let (server, _) = line.insert((Connection::open()?, now));
         ask(server)
     }
+
+    /// Ask the next question on a new line, since something depends on the answer.
+    pub fn renew(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// Whether the server is PipeWire, which does some things in another way than PulseAudio.
