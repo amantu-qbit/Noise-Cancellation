@@ -56,6 +56,7 @@ impl Engine {
         let everywhere = Everywhere::new(sound.clone(), usual, false);
         // Whatever is not possible now has to be done by hand.
         let _ = scout::scan(&*sound, &*microphone, &everywhere);
+        everywhere.release();
         microphone.close();
     }
 

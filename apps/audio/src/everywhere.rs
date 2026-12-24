@@ -8,6 +8,9 @@
 //! Somebody else may make another one the default meanwhile: the person, or the system when a
 //! headset is plugged in. Quell takes that for the microphone of the person from then on, and the
 //! place back, but only once. Whoever insists gets it.
+//!
+//! The microphone of the person may be away for a while. The one that is used instead is not taken
+//! for a choice, and the right one gets its place back as soon as it is there.
 
 use crate::scout::settle;
 use crate::sound::Sound;
@@ -44,6 +47,41 @@ impl Defaults {
     }
 }
 
+/// What the sound system says about who has chosen the default microphone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+// Only the servers of Linux say anything.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum Chosen {
+    /// It does not say.
+    Unknown,
+    /// Nobody. The system takes the best one that is there.
+    Nobody,
+    /// Somebody has chosen this one, which may be away.
+    Input(String),
+}
+
+/// The microphones that are the default whenever Quell does not run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Usual {
+    #[serde(flatten)]
+    chosen: Defaults,
+    /// Whether nobody has chosen any, so that the best one that is there is the right one.
+    nobody: bool,
+    /// What Quell has made the default instead, since the right one was away. As long as this is
+    /// here, ours is not the default.
+    instead: Option<Defaults>,
+}
+
+impl Usual {
+    fn both(id: &str) -> Self {
+        Self {
+            chosen: Defaults::both(id),
+            ..Default::default()
+        }
+    }
+}
+
 /// How things stand.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -69,11 +107,13 @@ struct Memory {
     begun: bool,
     /// The microphone that Quell itself uses if the person has chosen none.
     own: Option<String>,
-    /// What was the default before, as long as ours is it. The file says the same.
-    before: Option<Defaults>,
+    /// What was the default before, until that is so again. The file says the same.
+    before: Option<Usual>,
     /// The id of ours, and all other inputs, as seen last.
     ours: Option<String>,
     inputs: Vec<Device>,
+    /// When those were seen first that were not there from the beginning.
+    arrivals: Vec<(String, f64)>,
     /// Since when ours should be the default, and whether it has really been.
     since: Option<f64>,
     held: bool,
@@ -91,7 +131,7 @@ impl Everywhere {
         let before = read(&file);
         let own = before
             .clone()
-            .and_then(|before| before.calls.or(before.general));
+            .and_then(|before| before.chosen.calls.or(before.chosen.general));
         let memory = Memory {
             before,
             own,
@@ -144,7 +184,8 @@ impl Everywhere {
         let mut memory = self.lock();
         let memory = &mut *memory;
         // What the system says at the first look, with ours at hand, was chosen while Quell was away.
-        let is_choice = !std::mem::replace(&mut memory.begun, true) && was_there;
+        let is_first = !std::mem::replace(&mut memory.begun, true);
+        let is_choice = is_first && was_there;
         let is_gone = ours.is_none() && memory.since.is_some();
         if !was_there {
             memory.let_go();
@@ -152,24 +193,28 @@ impl Everywhere {
         if let Some(ours) = ours {
             memory.ours = Some(ours.into());
         }
-        memory.mark(inputs);
+        memory.meet(inputs, (!is_first).then_some(now));
+        self.see_choice(memory);
+        memory.mark(&*self.sound, inputs);
         let wanted = self.wanted.load(SeqCst) && !self.given_in.load(SeqCst);
         let active = match ours {
             Some(ours) if wanted && !inputs.is_empty() => self.hold(memory, ours, is_choice, now),
             _ => {
                 memory.let_go();
                 (memory.again, memory.refused, memory.due) = (None, 0, 0.0);
-                if is_choice && memory.before.is_some() {
+                if is_choice && memory.before.is_some() && !memory.is_owing() {
                     if let Ok(current) = self.sound.default_inputs() {
-                        memory.learn(&current);
+                        if ours.map(Defaults::both).as_ref() != Some(&current) {
+                            memory.learn(&current, self.sound.chosen_input(&current));
+                        }
                     }
                 }
-                self.give_back(memory, is_gone);
+                self.give_back(memory, is_gone, false);
                 false
             }
         };
         inputs.iter_mut().for_each(|device| device.default = false);
-        memory.mark(inputs);
+        memory.mark(&*self.sound, inputs);
         Outcome {
             active,
             given_in: self.given_in.load(SeqCst),
@@ -188,8 +233,9 @@ impl Everywhere {
             memory.since = memory.since.or(Some(now));
             if memory.before.is_none() {
                 // Somebody has picked ours by hand. When Quell ends, it is of no use to anybody.
-                memory.own = default(&memory.inputs);
-                memory.before = memory.own.as_deref().map(Defaults::both);
+                memory.learn(&current, self.sound.chosen_input(&current));
+                let _ = self.remember(memory);
+            } else if memory.owed().is_some() {
                 let _ = self.remember(memory);
             }
             return true;
@@ -205,14 +251,18 @@ impl Everywhere {
         }
         let was_taken = memory.since.is_some();
         memory.let_go();
-        if was_taken || is_choice || memory.before.is_none() {
-            memory.learn(&current);
+        if was_taken {
+            // The system may not have written down yet what has just been chosen.
+            memory.learn(&current, Chosen::Unknown);
+        } else if memory.before.is_none() || (is_choice && !memory.is_owing()) {
+            memory.learn(&current, self.sound.chosen_input(&current));
         }
         if was_taken {
-            if memory.again.is_some_and(|again| now - again < INSISTENCE) {
+            let insists = |again| now - again < INSISTENCE && !memory.are_new(&current, again);
+            if memory.again.is_some_and(insists) {
                 self.given_in.store(true, SeqCst);
                 memory.again = None;
-                self.give_back(memory, false);
+                self.give_back(memory, false, false);
                 return false;
             }
             memory.again = Some(now);
@@ -221,12 +271,17 @@ impl Everywhere {
             return false;
         }
         let ours = Defaults::both(ours);
+        let owed = memory.owed();
         let done = self.remember(memory).is_ok() && self.sound.set_defaults(&ours).is_ok();
         if !done {
             memory.refused += 1;
             memory.due = now + 2f64.powi(memory.refused).min(PAUSE);
+            if let Some(before) = memory.before.as_mut().filter(|_| owed.is_some()) {
+                before.instead = owed;
+                let _ = self.remember(memory);
+            }
             // It may be the default for some programs and not for others.
-            self.give_back(memory, false);
+            self.give_back(memory, false, false);
             return false;
         }
         memory.refused = 0;
@@ -235,50 +290,107 @@ impl Everywhere {
         memory.held
     }
 
-    /// Make the microphones of the person the default again wherever ours is it, and also where the
-    /// system has made its own choice because ours `is_gone`. What cannot be done now is done at
-    /// the next look, or after the next start.
-    fn give_back(&self, memory: &mut Memory, is_gone: bool) {
-        let Some(before) = &memory.before else {
+    /// If somebody has chosen another microphone than the one that Quell has made the default
+    /// instead of the usual one, that is none of our business any more.
+    fn see_choice(&self, memory: &mut Memory) {
+        let Some(instead) = memory.before.as_ref().and_then(|b| b.instead.clone()) else {
             return;
         };
         let Ok(current) = self.sound.default_inputs() else {
             return;
         };
-        let there = |id: &Option<String>| {
-            let mut inputs = memory.inputs.iter();
-            id.clone()
-                .filter(|id| inputs.any(|device| device.id == *id))
+        let is_other = |now: &Option<String>, instead: &Option<String>| {
+            memory.there(instead).is_some() && now != instead && *now != memory.ours
         };
-        let is_ours = |id: &Option<String>| id.is_some() && *id == memory.ours;
-        let back = |now: &Option<String>, before: &Option<String>| {
-            if is_ours(now) {
-                // With one that is gone everybody would record nothing.
-                there(before).or_else(|| default(&memory.inputs))
-            } else {
-                there(before).filter(|_| is_gone)
-            }
-        };
-        let back = Defaults {
-            general: back(&current.general, &before.general),
-            calls: back(&current.calls, &before.calls),
-        };
-        let stays = |now, back: &Option<String>| is_ours(now) && back.is_none();
-        if stays(&current.general, &back.general) || stays(&current.calls, &back.calls) {
-            return;
-        }
-        if back == Defaults::default() || self.sound.set_defaults(&back).is_ok() {
-            memory.before = None;
-            let _ = fs::remove_file(&self.file);
+        if is_other(&current.general, &instead.general) || is_other(&current.calls, &instead.calls)
+        {
+            self.forget(memory);
         }
     }
 
-    /// Give the place back now, and do not take it before somebody says so.
+    /// Make the microphones of the person the default again wherever ours is it, and also where the
+    /// system has made its own choice because ours `is_gone`. For one that is away another one has
+    /// to do until it is there again, unless Quell `ends` and the system can wait for it. What
+    /// cannot be done now is done at the next look, or after the next start.
+    fn give_back(&self, memory: &mut Memory, is_gone: bool, ends: bool) {
+        let Some(before) = memory.before.clone() else {
+            return;
+        };
+        let Ok(current) = self.sound.default_inputs() else {
+            return;
+        };
+        let is_ours = |id: &Option<String>| id.is_some() && *id == memory.ours;
+        let instead = before.instead.clone().unwrap_or_default();
+        let is_away = before.nobody || memory.there(&before.chosen.general).is_none();
+        if ends && is_away && (is_ours(&current.general) || instead.general.is_some()) {
+            let chosen = before.chosen.general.as_deref().filter(|_| !before.nobody);
+            if let Ok(true) = self.sound.choose_input(chosen) {
+                return self.forget(memory);
+            }
+        }
+        // What is to be the default for a role, and whether that is only for now.
+        let back = |now: &Option<String>, chosen: &Option<String>, instead: Option<String>| {
+            let right = memory.there(chosen);
+            let is_right = right.is_some();
+            let id = if is_ours(now) || instead.is_some() {
+                // With one that is away everybody would record nothing.
+                right
+                    .or_else(|| memory.there(&memory.own))
+                    .or_else(|| default(&memory.inputs))
+            } else if is_gone {
+                right.or_else(|| now.clone())
+            } else {
+                None
+            };
+            (id, is_right)
+        };
+        let general = back(&current.general, &before.chosen.general, instead.general);
+        let calls = back(&current.calls, &before.chosen.calls, instead.calls);
+        let stays = |now, back: &Option<String>| is_ours(now) && back.is_none();
+        if stays(&current.general, &general.0) || stays(&current.calls, &calls.0) {
+            return;
+        }
+        let new = |(id, _): &(Option<String>, bool), now| id.clone().filter(|id| Some(id) != now);
+        let change = Defaults {
+            general: new(&general, current.general.as_ref()),
+            calls: new(&calls, current.calls.as_ref()),
+        };
+        if change != Defaults::default() && self.sound.set_defaults(&change).is_err() {
+            return;
+        }
+        let for_now = |(id, is_right): (Option<String>, bool)| id.filter(|_| !is_right);
+        let instead = Defaults {
+            general: for_now(general),
+            calls: for_now(calls),
+        };
+        if instead == Defaults::default() {
+            return self.forget(memory);
+        }
+        if let Some(before) = &mut memory.before {
+            before.instead = Some(instead);
+        }
+        let _ = self.remember(memory);
+    }
+
+    /// All is as it was before ours was the default.
+    fn forget(&self, memory: &mut Memory) {
+        memory.before = None;
+        let _ = fs::remove_file(&self.file);
+    }
+
+    /// Give the place back now, since Quell or its microphone is about to go, and do not take it
+    /// before somebody says so.
     pub fn release(&self) {
         self.wanted.store(false, SeqCst);
         let mut memory = self.lock();
         memory.let_go();
-        self.give_back(&mut memory, false);
+        if let Ok(there) = self.sound.scan() {
+            // Since the last look the usual one may have been unplugged.
+            let is_there = |input: &Device| there.inputs.iter().any(|device| device.id == input.id);
+            memory.inputs.retain(is_there);
+        }
+        self.see_choice(&mut memory);
+        self.give_back(&mut memory, false, true);
     }
 
     /// Write down what was the default, so that it outlives even a power cut.
@@ -304,31 +416,88 @@ impl Memory {
         (self.since, self.held, self.found) = (None, false, None);
     }
 
-    /// Mark the microphone that Quell uses if the person has chosen none.
-    fn mark(&mut self, inputs: &mut [Device]) {
-        if self.before.is_some() {
-            // What the system says is of our own making.
-            inputs.iter_mut().for_each(|device| device.default = false);
+    /// Whether the default is one that Quell has chosen because the right one was away.
+    fn is_owing(&self) -> bool {
+        let before = self.before.as_ref();
+        before.is_some_and(|before| before.instead.is_some())
+    }
+
+    /// Ours is the default from now on, and no longer what was it instead of the right one.
+    fn owed(&mut self) -> Option<Defaults> {
+        self.before.as_mut()?.instead.take()
+    }
+
+    /// The input with this id, if it is there.
+    fn there(&self, id: &Option<String>) -> Option<String> {
+        let mut inputs = self.inputs.iter();
+        id.clone()
+            .filter(|id| inputs.any(|device| device.id == *id))
+    }
+
+    /// Take note of who is there, and of who has come at the time `now` if this is not the first
+    /// look.
+    fn meet(&mut self, inputs: &[Device], now: Option<f64>) {
+        let is_there = |id: &str| inputs.iter().any(|device| device.id == id);
+        self.arrivals.retain(|(id, _)| is_there(id));
+        for device in inputs {
+            if let Some(now) = now.filter(|_| self.there(&Some(device.id.clone())).is_none()) {
+                self.arrivals.push((device.id.clone(), now));
+            }
+        }
+        self.inputs = inputs.to_vec();
+    }
+
+    /// Whether everything that is the default instead of ours was not there at the time `then`.
+    fn are_new(&self, current: &Defaults, then: f64) -> bool {
+        let others = [&current.general, &current.calls].into_iter();
+        others.filter(|id| **id != self.ours).all(|id| {
+            let mut arrivals = self.arrivals.iter();
+            arrivals.any(|(new, came)| Some(new) == id.as_ref() && *came > then)
+        })
+    }
+
+    /// Mark the microphone that Quell uses if the person has chosen none in Quell.
+    fn mark(&mut self, sound: &dyn Sound, inputs: &mut [Device]) {
+        if let Some(Usual { chosen, .. }) = &self.before {
+            // What the system says is of our own making. Quell is there for calls, so if there are
+            // two, it listens to the one for these.
+            let there = self
+                .there(&chosen.calls)
+                .or_else(|| self.there(&chosen.general))
+                .or_else(|| sound.best_input(self.there(&self.own).as_deref()));
+            for device in inputs.iter_mut() {
+                device.default = Some(&device.id) == there.as_ref();
+            }
         }
         settle(inputs, &mut self.own);
         self.inputs = inputs.to_vec();
     }
 
-    /// The person or the system has made these the default.
-    fn learn(&mut self, current: &Defaults) {
-        let real = |id: &Option<String>| {
-            let mut inputs = self.inputs.iter();
-            id.clone()
-                .filter(|id| inputs.any(|device| device.id == *id))
-        };
-        let (general, calls) = (real(&current.general), real(&current.calls));
-        // Quell is there for calls, so if there are two, it listens to the one for these.
+    /// The person or the system has made these the default. `chosen` is what the system says about
+    /// who it was.
+    fn learn(&mut self, current: &Defaults, chosen: Chosen) {
+        let (general, calls) = (self.there(&current.general), self.there(&current.calls));
         self.own = calls.clone().or(general.clone()).or(self.own.take());
-        let before = self.before.take().unwrap_or_default();
-        self.before = Some(Defaults {
-            general: general.or(before.general).or(self.own.clone()),
-            calls: calls.or(before.calls).or(self.own.clone()),
-        });
+        let before = self.before.take().unwrap_or_default().chosen;
+        self.before = match chosen {
+            Chosen::Input(id) if Some(&id) != self.ours.as_ref() => Some(Usual::both(&id)),
+            // That ours was chosen, perhaps before a crash, is of no use when Quell ends.
+            Chosen::Nobody | Chosen::Input(_) => Some(Usual {
+                nobody: true,
+                ..Default::default()
+            }),
+            Chosen::Unknown => {
+                self.own = self.own.take().or_else(|| default(&self.inputs));
+                let chosen = Defaults {
+                    general: general.or(before.general).or(self.own.clone()),
+                    calls: calls.or(before.calls).or(self.own.clone()),
+                };
+                Some(Usual {
+                    chosen,
+                    ..Default::default()
+                })
+            }
+        };
     }
 }
 
@@ -338,7 +507,7 @@ pub fn default(devices: &[Device]) -> Option<String> {
     device.map(|device| device.id.clone())
 }
 
-fn read(file: &Path) -> Option<Defaults> {
+fn read(file: &Path) -> Option<Usual> {
     let text = fs::read(file).ok()?;
     serde_json::from_slice(&text).ok()?
 }
@@ -432,7 +601,7 @@ mod tests {
         let bench = Bench::new();
         assert_eq!(bench.uses(0.0), is(true, "mic"));
         assert_eq!(bench.defaults(), [OUR, OUR]);
-        assert_eq!(read(&bench.everywhere.file), Some(Defaults::both("mic")));
+        assert_eq!(read(&bench.everywhere.file), Some(Usual::both("mic")));
         assert_eq!(bench.uses(2.0), is(true, "mic"), "never itself");
         assert!(!bench.everywhere.is_expecting());
         assert_eq!(bench.computer.room().changes, 1);
@@ -479,7 +648,7 @@ mod tests {
             bench.computer.room().set_default_input(headset);
             assert_eq!(bench.uses(now), is(true, headset));
             assert_eq!(bench.defaults(), [OUR, OUR]);
-            assert_eq!(read(&bench.everywhere.file), Some(Defaults::both(headset)));
+            assert_eq!(read(&bench.everywhere.file), Some(Usual::both(headset)));
         }
         bench.computer.room().set_default_input("mic");
         assert_eq!(bench.uses(7306.0), is(false, "mic"));
@@ -640,6 +809,130 @@ mod tests {
         bench.computer.room().devices.inputs.push(mic);
         assert_eq!(bench.uses(12.0), is(false, "mic"));
         assert_eq!(bench.defaults(), ["mic", "mic"]);
+    }
+
+    #[test]
+    fn a_headset_that_is_away_gets_its_place_back() {
+        let mut bench = Bench::new();
+        bench.computer.room().set_default_input("usb");
+        bench.look(0.0);
+        let usb = bench.computer.room().unplug("usb");
+        bench.look(2.0);
+        bench.everywhere.release();
+        assert_eq!(bench.defaults(), ["mic", "mic"]);
+        // The next start still knows it, whether ours is the default then or not.
+        bench.start_again(true);
+        assert_eq!(bench.uses(0.0), is(true, "mic"));
+        bench.computer.room().devices.inputs.push(usb);
+        assert_eq!(bench.uses(2.0), is(true, "usb"));
+        let usb = bench.computer.room().unplug("usb");
+        bench.look(4.0);
+        bench.everywhere.release();
+        bench.start_again(false);
+        assert_eq!(bench.uses(0.0), is(false, "mic"));
+        let changes = bench.computer.room().changes;
+        bench.look(2.0);
+        assert_eq!(bench.computer.room().changes, changes);
+        bench.computer.room().devices.inputs.push(usb);
+        assert_eq!(bench.uses(4.0), is(false, "usb"));
+        assert_eq!(bench.defaults(), ["usb", "usb"]);
+        assert!(!bench.everywhere.file.exists());
+    }
+
+    #[test]
+    fn who_chooses_another_one_while_it_is_away_means_that() {
+        let mut bench = Bench::new();
+        bench.computer.room().set_default_input("usb");
+        bench.look(0.0);
+        let usb = bench.computer.room().unplug("usb");
+        let mut third = usb.clone();
+        third.id = "third".into();
+        bench.computer.room().devices.inputs.push(third);
+        bench.everywhere.release();
+        bench.start_again(true);
+        let stand_in = bench.defaults()[0].clone();
+        let other = if stand_in == "mic" { "third" } else { "mic" };
+        bench.computer.room().set_default_input(other);
+        assert_eq!(bench.uses(0.0), is(true, other));
+        bench.computer.room().devices.inputs.push(usb);
+        assert_eq!(bench.uses(2.0), is(true, other));
+        bench.everywhere.release();
+        assert_eq!(bench.defaults(), [other, other]);
+    }
+
+    #[test]
+    fn two_that_are_plugged_in_at_once_are_no_quarrel() {
+        let bench = Bench::new();
+        let usb = bench.computer.room().unplug("usb");
+        bench.look(0.0);
+        bench.look(50.0);
+        for (now, id) in [(100.0, "webcam"), (103.0, "headset")] {
+            let mut new = usb.clone();
+            new.id = id.into();
+            bench.computer.room().devices.inputs.push(new);
+            bench.computer.room().set_default_input(id);
+            assert_eq!(bench.uses(now), is(true, id));
+        }
+        // The first one wants it back.
+        bench.computer.room().set_default_input("webcam");
+        assert_eq!(bench.uses(106.0), is(false, "webcam"));
+        assert!(bench.has_given_in());
+    }
+
+    /// Without the headset.
+    fn on_a_server(chosen: Chosen) -> (Bench, Device) {
+        let bench = Bench::new();
+        let usb = bench.computer.room().unplug("usb");
+        bench.computer.room().chosen = Some(chosen);
+        (bench, usb)
+    }
+
+    #[test]
+    fn a_server_goes_on_choosing_the_best_one_by_itself() {
+        let (mut bench, usb) = on_a_server(Chosen::Nobody);
+        assert_eq!(bench.uses(0.0), is(true, "mic"));
+        bench.computer.room().devices.inputs.push(usb);
+        assert_eq!(bench.uses(2.0), is(true, "usb"));
+        let usb = bench.computer.room().unplug("usb");
+        assert_eq!(bench.uses(4.0), is(true, "mic"));
+        // Also while the place is given back, and as after a crash.
+        bench.everywhere.want(false);
+        assert_eq!(bench.uses(6.0), is(false, "mic"));
+        assert_eq!(bench.defaults(), ["mic", "mic"]);
+        bench.start_again(false);
+        bench.computer.room().devices.inputs.push(usb);
+        assert_eq!(bench.uses(0.0), is(false, "usb"));
+        assert_eq!(bench.defaults(), ["usb", "usb"]);
+        bench.everywhere.release();
+        assert_eq!(bench.computer.room().chosen, Some(Chosen::Nobody));
+        assert!(!bench.everywhere.file.exists());
+    }
+
+    #[test]
+    fn a_server_goes_on_waiting_for_the_chosen_one() {
+        let headset = Chosen::Input("usb".into());
+        let (mut bench, usb) = on_a_server(headset.clone());
+        bench.computer.room().elect();
+        assert_eq!(bench.uses(0.0), is(true, "mic"));
+        bench.everywhere.release();
+        assert_eq!(bench.computer.room().chosen, Some(headset.clone()));
+        assert!(!bench.everywhere.file.exists());
+        bench.start_again(true);
+        bench.look(0.0);
+        bench.computer.room().devices.inputs.push(usb);
+        assert_eq!(bench.uses(2.0), is(true, "usb"));
+        bench.everywhere.release();
+        assert_eq!(bench.computer.room().chosen, Some(headset));
+        // What is chosen by hand is a choice, though it is not the best one.
+        bench.start_again(true);
+        bench.look(0.0);
+        bench.computer.room().set_default_input("mic");
+        assert_eq!(bench.uses(2.0), is(true, "mic"));
+        bench.everywhere.release();
+        assert_eq!(
+            bench.computer.room().chosen,
+            Some(Chosen::Input("mic".into()))
+        );
     }
 
     #[test]

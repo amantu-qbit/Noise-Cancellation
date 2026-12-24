@@ -1,7 +1,7 @@
 //! A computer that exists only in tests. Its devices run in real time and do whatever is bad.
 
 use crate::clock;
-use crate::everywhere::{default, Defaults};
+use crate::everywhere::{default, Chosen, Defaults};
 use crate::microphone::VirtualMicrophone;
 use crate::sound::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::state::{Code, Device, Devices, Kind, Microphone, MicrophoneState, Problem};
@@ -40,6 +40,8 @@ pub struct Room {
     pub own: Vec<(Own, String)>,
     /// The default input and output for calls, if that is another one than for all else.
     pub for_calls: [Option<String>; 2],
+    /// Who has chosen the default input, on a computer that remembers it as a sound server does.
+    pub chosen: Option<Chosen>,
     /// A program that makes this input the default whenever Quell has chosen another one.
     pub insists: Option<String>,
     /// Nobody may change what the default is.
@@ -110,6 +112,7 @@ impl Default for Room {
             opened: 0,
             own: Vec::new(),
             for_calls: [None, None],
+            chosen: None,
             insists: None,
             fixed: false,
             changes: 0,
@@ -136,6 +139,9 @@ impl Room {
 
     /// For calls as well, as when a headset is plugged in.
     pub fn set_default_input(&mut self, id: &str) {
+        if self.chosen.is_some() {
+            self.chosen = Some(Chosen::Input(id.into()));
+        }
         self.for_calls[0] = None;
         self.devices
             .inputs
@@ -149,6 +155,30 @@ impl Room {
             .outputs
             .iter_mut()
             .for_each(|device| device.default = device.id == id);
+    }
+
+    /// The input that a sound server likes best.
+    fn best_input(&self) -> Option<String> {
+        let rank = |device: &&Device| match device.kind {
+            Kind::Headset => 0,
+            Kind::Usb => 1,
+            Kind::Builtin => 2,
+            _ => 3,
+        };
+        let best = self.devices.inputs.iter().min_by_key(rank);
+        best.map(|device| device.id.clone())
+    }
+
+    /// Make the right input the default, as a sound server does whenever something has changed.
+    pub fn elect(&mut self) {
+        let chosen = match &self.chosen {
+            None => return,
+            Some(Chosen::Input(id)) if self.there(id) => Some(id.clone()),
+            Some(_) => self.best_input(),
+        };
+        for device in &mut self.devices.inputs {
+            device.default = Some(&device.id) == chosen.as_ref();
+        }
     }
 
     pub fn defaults(&self) -> [Defaults; 2] {
@@ -260,14 +290,17 @@ impl Drop for Running {
 
 impl Sound for Computer {
     fn scan(&self) -> Result<Devices, Problem> {
-        let room = self.room();
+        let mut room = self.room();
+        room.elect();
         room.silent
             .clone()
             .map_or_else(|| Ok(room.devices.clone()), Err)
     }
 
     fn default_inputs(&self) -> Result<Defaults, Problem> {
-        Ok(self.room().defaults()[0].clone())
+        let mut room = self.room();
+        room.elect();
+        Ok(room.defaults()[0].clone())
     }
 
     fn default_outputs(&self) -> Result<Defaults, Problem> {
@@ -296,12 +329,35 @@ impl Sound for Computer {
                 }
             }
         }
+        if is_input && room.chosen.is_some() {
+            room.chosen = defaults.general.clone().map(Chosen::Input);
+        }
         let way = usize::from(!is_input);
         room.for_calls[way] = defaults.calls.clone().or(before[way].calls.clone());
         if let Some(id) = room.insists.clone().filter(|_| is_input) {
             room.set_default_input(&id);
         }
         Ok(())
+    }
+
+    fn chosen_input(&self, _: &Defaults) -> Chosen {
+        self.room().chosen.clone().unwrap_or(Chosen::Unknown)
+    }
+
+    fn choose_input(&self, input: Option<&str>) -> Result<bool, Problem> {
+        let mut room = self.room();
+        if room.chosen.is_none() {
+            return Ok(false);
+        }
+        room.changes += 1;
+        room.chosen = Some(input.map_or(Chosen::Nobody, |id| Chosen::Input(id.into())));
+        room.elect();
+        Ok(true)
+    }
+
+    fn best_input(&self, _: Option<&str>) -> Option<String> {
+        let room = self.room();
+        room.chosen.as_ref().and_then(|_| room.best_input())
     }
 
     fn record(

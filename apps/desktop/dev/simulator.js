@@ -199,7 +199,7 @@ function judge() {
   live.error = complaint ?? problem;
   live.status = problem || (complaint && !live.on) ? "error" : !live.on ? "off" : !needed ? "waiting" : open && known ? "running" : "starting";
   live.every_app_active =
-    live.every_app && every !== "refused" && known && live.output === null && microphone.state === "ready" && devices.inputs.length > 0;
+    live.every_app && every !== "refused" && known && live.output === null && microphone.state === "ready" && !inputProblem();
   live.echo_active = live.on && open && live.echo && query.get("echo") !== "deaf";
 }
 const hears = () => state.live.on && watched && open && known && !inputProblem();

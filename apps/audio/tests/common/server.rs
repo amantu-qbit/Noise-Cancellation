@@ -387,9 +387,87 @@ fn a_browser_can_record_it() {
     }
 }
 
+/// A real headset, which servers take by themselves as soon as it is plugged in, comes and goes
+/// while Quell runs and while it does not. All is as if Quell had never been there.
+fn the_server_goes_on_choosing_as_before(server: &Server) {
+    let plug = || {
+        pactl(&[
+            "load-module",
+            "module-remap-source",
+            "source_name=headset",
+            "master=room.monitor",
+            "source_properties='device.class=sound device.bus=usb priority.session=3000'",
+        ])
+    };
+    let is = |input: &str| {
+        let what = format!("{input} is the default");
+        until(&what, || server.defaults()[1] == input);
+    };
+    let uses = |app: &App, input: &str| {
+        app.wait(&format!("{input} is used"), |state| {
+            state.live.every_app_active && default(state) == Some(input)
+        });
+        is("quell_microphone");
+    };
+    // PulseAudio takes five seconds until it writes down who was chosen.
+    let written = || thread::sleep(Duration::from_secs(6));
+
+    // Nobody has chosen any so far.
+    let app = App::with(true);
+    uses(&app, "mic");
+    let headset = plug();
+    uses(&app, "headset");
+    drop(app);
+    is("headset");
+    pactl(&["unload-module", &headset]);
+    is("mic");
+    let headset = plug();
+    is("headset");
+
+    // The one that somebody has chosen is away when Quell starts, and when it ends.
+    pactl(&["set-default-source", "headset"]);
+    written();
+    pactl(&["unload-module", &headset]);
+    is("mic");
+    let app = App::with(true);
+    uses(&app, "mic");
+    let headset = plug();
+    uses(&app, "headset");
+    pactl(&["unload-module", &headset]);
+    uses(&app, "mic");
+    app.engine.set_every_app(false);
+    is("mic");
+    let headset = plug();
+    is("headset");
+    app.engine.set_every_app(true);
+    uses(&app, "headset");
+    pactl(&["unload-module", &headset]);
+    uses(&app, "mic");
+    drop(app);
+    is("mic");
+    let headset = plug();
+    is("headset");
+
+    // Somebody likes another one better than the server does.
+    pactl(&["set-default-source", "mic"]);
+    let app = App::with(true);
+    uses(&app, "mic");
+    pactl(&["unload-module", &headset]);
+    let headset = plug();
+    // Longer than the time between two looks at the devices.
+    thread::sleep(Duration::from_millis(2500));
+    uses(&app, "mic");
+    drop(app);
+    is("mic");
+    pactl(&["unload-module", &headset]);
+    written();
+    println!("the server goes on choosing the microphone as before");
+}
+
 /// With the Quell microphone as the default, until the app ends.
 fn every_program_hears_the_clean_voice(server: &mut Server, app: App) -> App {
     drop(app);
+    the_server_goes_on_choosing_as_before(server);
     let ours = |server: &Server| server.defaults()[1] == "quell_microphone";
     let active = |app: &App| app.wait("ours is the default", |state| state.live.every_app_active);
     let player = Player::start("room", voice_in_noise());

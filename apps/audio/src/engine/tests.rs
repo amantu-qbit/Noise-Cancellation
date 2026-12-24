@@ -508,6 +508,67 @@ fn ours_is_the_default_only_while_it_has_sound() {
 }
 
 #[test]
+fn whoever_cannot_be_heard_gets_the_usual_microphone_back() {
+    let bench = Bench::with(everywhere(), |_| {});
+    let refuse = |id: &str, problem| bench.computer.room().quirks(id).refuses = problem;
+    let silent = |code: Code| {
+        bench.until("the usual one is the default", |state| {
+            let error = state.live.error.as_ref().map(|error| error.code);
+            !state.live.every_app_active && error == Some(code)
+        });
+        assert_eq!(default_input(&bench), "mic");
+        assert!(bench.state().live.every_app, "nobody has insisted");
+    };
+    // An app wants to record while Quell itself is off, and stops when it hears nothing. So does
+    // one after it.
+    for (id, code) in [("mic", Code::Permission), (OURS[0], Code::Busy)] {
+        bench.until("ours is the default", |state| state.live.every_app_active);
+        refuse(id, Some(Problem::new(code, "No.")));
+        bench.computer.room().used = true;
+        silent(code);
+        bench.computer.room().used = false;
+        // Longer than an app counts as recording after it has stopped.
+        sleep(Duration::from_secs(4));
+        silent(code);
+        refuse(id, None);
+        bench.until("ours is the default again", |state| {
+            state.live.every_app_active && state.live.error.is_none()
+        });
+        assert_eq!(default_input(&bench), OURS[1]);
+        // The microphone was open only to see that it works.
+        bench.until_open(&[]);
+    }
+
+    bench.set_live(true);
+    bench.choose_input(Some("usb".into()));
+    bench.until_open(&["usb", OURS[0]]);
+    let usb = bench.computer.room().unplug("usb");
+    silent(Code::MicrophoneLost);
+    bench.computer.room().devices.inputs.push(usb);
+    bench.until("it is all right", |state| {
+        state.live.every_app_active && state.live.status == Status::Running
+    });
+}
+
+#[test]
+fn a_stream_that_breaks_off_for_a_moment_changes_no_default() {
+    let bench = Bench::with(everywhere(), |_| {});
+    bench.set_live(true);
+    bench.until_running();
+    let changes = bench.computer.room().changes;
+    let mic = bench.computer.room().unplug("mic");
+    bench.computer.room().devices.inputs.insert(0, mic);
+    for rate in [44_100, 48_000] {
+        bench.computer.room().quirks("mic").rate = rate;
+        sleep(Duration::from_millis(500));
+        bench.until_running();
+    }
+    sleep(Duration::from_secs_f64(3.5));
+    assert!(bench.state().live.every_app_active);
+    assert_eq!(bench.computer.room().changes, changes);
+}
+
+#[test]
 fn the_choice_is_off_when_the_person_or_somebody_else_wants_so() {
     let bench = Bench::with(everywhere(), |_| {});
     bench.set_every_app(false);

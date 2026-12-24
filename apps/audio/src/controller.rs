@@ -43,6 +43,10 @@ const LINGER: f64 = 3.0;
 /// The longest that closing everything may take at the end.
 const FAREWELL: Duration = Duration::from_secs(2);
 
+/// Seconds for which no sound may reach the Quell microphone until its place as the default one is
+/// given back. A device that is only opened anew takes less.
+const SILENT: f64 = 3.0;
+
 /// Something for the controller to do.
 type Task = Box<dyn FnOnce(&mut Controller) + Send>;
 
@@ -129,6 +133,10 @@ pub struct Controller {
     player: Slot<Player>,
     /// Why the wish of the person cannot be fulfilled even before any stream is opened.
     obstacle: Option<Problem>,
+    /// Since when nothing can be recorded, or passed on to the Quell microphone, and whether that
+    /// has been tried. If so, only another attempt can show that it is over.
+    trouble: Option<f64>,
+    tried: bool,
     /// What has gone wrong while the engine was off.
     complaint: Option<Problem>,
 
@@ -198,6 +206,8 @@ impl Controller {
             speakers: Slot::default(),
             player: Slot::default(),
             obstacle: None,
+            trouble: None,
+            tried: false,
             complaint: None,
             recording: None,
             take: None,
@@ -304,6 +314,7 @@ impl Controller {
         if self.state.microphone.in_use {
             self.call_ends = now + LINGER;
         }
+        let silence = self.watch_silence(now);
         self.arrange(now);
         self.judge(now);
         let state = self.tell(now);
@@ -322,7 +333,7 @@ impl Controller {
         let lingering = over.then_some(self.call_ends - now);
         let pauses = paces
             .into_iter()
-            .chain([state, playing, recording, waiting, lingering]);
+            .chain([state, playing, recording, waiting, lingering, silence]);
         pauses.flatten().min_by(f64::total_cmp)
     }
 
@@ -337,17 +348,45 @@ impl Controller {
         let live = &self.state.live;
         // Whether somebody listens to an output that the person has chosen, nobody can know.
         let on = live.on && (self.watched || live.listening || live.output.is_some());
-        on || self.is_called(now) || self.recording.is_some()
+        on || self.is_called(now) || self.recording.is_some() || self.is_silent(now)
+    }
+
+    /// See whether the Quell microphone could deliver any sound, and tell in how many seconds its
+    /// place as the default one has to be given back if not. Every app would record nothing
+    /// otherwise, although it may get on with the usual microphone.
+    fn watch_silence(&mut self, now: f64) -> Option<f64> {
+        let claims = claims(&self.state) && self.changing.is_none();
+        // Without a list of devices or the Quell microphone the place is not taken anyway.
+        let is_ready = self.state.microphone.state == MicrophoneState::Ready;
+        if !(claims && is_ready && matches!(self.seen, Some(Ok(())))) {
+            (self.trouble, self.tried) = (None, false);
+            return None;
+        }
+        let failed = self.input.problem().or(self.main.problem()).is_some();
+        self.tried |= failed;
+        if failed || self.wanted_input(now).is_err() {
+            self.trouble = self.trouble.or(Some(now));
+        } else if !self.tried || (self.input.moves() && self.main.moves()) {
+            (self.trouble, self.tried) = (None, false);
+        }
+        let left = self.trouble? + SILENT - now;
+        (left > 0.0).then_some(left)
+    }
+
+    /// Whether that is the case. Then the microphone is tried until it works, whether an app
+    /// records or not: none does so from ours any more.
+    fn is_silent(&self, now: f64) -> bool {
+        self.trouble.is_some_and(|since| now - since >= SILENT)
     }
 
     /// Compare what should be open with what is.
     fn arrange(&mut self, now: f64) {
         let claims = claims(&self.state) && self.changing.is_none();
-        if self.everywhere.want(claims) {
+        if self.everywhere.want(claims && !self.is_silent(now)) {
             self.scout.look(None);
         }
         let live = self.state.live.on;
-        let flows = live || self.is_called(now);
+        let flows = live || self.is_called(now) || self.is_silent(now);
         let output = self.wanted_output();
         let mut input = self.wanted_input(now);
         self.obstacle = input.as_ref().err().or(output.as_ref().err()).cloned();
@@ -560,7 +599,7 @@ impl Controller {
     fn judge(&mut self, now: f64) {
         let (on, needed) = (self.state.live.on, self.is_needed(now));
         let mut problem = None;
-        if (on && needed) || self.is_called(now) {
+        if (on && needed) || self.is_called(now) || self.is_silent(now) {
             let slots = self.input.problem().or(self.main.problem());
             problem = self.obstacle.as_ref().or(slots);
         }
@@ -750,8 +789,7 @@ impl Controller {
     }
 }
 
-/// Whether the Quell microphone shall be the default, as far as that is up to the person. Without
-/// any sound on its way there everybody would record nothing.
+/// Whether the Quell microphone shall be the default, as far as that is up to the person.
 fn claims(state: &State) -> bool {
     state.live.every_app && state.live.output.is_none()
 }

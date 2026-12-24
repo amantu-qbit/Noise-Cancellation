@@ -4,7 +4,10 @@
 
 !macro END_QUELL
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --quit'
+    ; It gives up by itself after 20 seconds. An app from before 0.2.0 does not know what it is
+    ; asked and simply runs, so there is a limit for that as well.
+    nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\${MAINBINARYNAME}.exe" --quit'
+    Pop $0
     ; All that is left for it to do is to disappear.
     Sleep 1000
   ${EndIf}

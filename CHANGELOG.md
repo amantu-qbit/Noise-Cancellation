@@ -11,8 +11,8 @@ The first release with something to install.
   Windows it guides you through the installation of a free one.
 - **Quell in every app.** While Quell runs, its microphone is the default one of the computer, so
   Discord, Teams, browsers and games use it without being told to. When Quell ends, your own
-  microphone is the default again. An app in which you have picked a certain microphone yourself keeps
-  that one.
+  microphone is the default again, and at once if Quell cannot record. An app in which you have
+  picked a certain microphone yourself keeps that one.
 - On Windows Quell gives you your loudspeakers back if the setup of the virtual cable has made the
   cable the default output.
 - **Echo cancellation.** Quell takes out what your loudspeakers play, wherever it can hear that signal:

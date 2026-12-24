@@ -3,13 +3,15 @@
 use super::{busy, denied, gone, mute};
 use super::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::clock;
-use crate::everywhere::Defaults;
+use crate::everywhere::{Chosen, Defaults};
 use crate::pulse::{self, text, Connection, End, Layout, Line};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
 use pulseaudio::protocol::{self, Command, Prop, ProtocolError, PulseError};
 use std::ffi::CStr;
 use std::time::Duration;
+
+mod choice;
 
 /// The sound server of the person who uses the computer.
 #[derive(Default)]
@@ -41,6 +43,50 @@ impl Sound for Server {
         };
         let change = |server: &mut Connection| server.tell(Command::SetDefaultSource(text(input)));
         self.line.ask(change).map_err(told)
+    }
+
+    fn chosen_input(&self, current: &Defaults) -> Chosen {
+        let Some(current) = &current.general else {
+            return Chosen::Unknown;
+        };
+        let is_pipewire = |server: &mut Connection| {
+            let info = server.ask(Command::GetServerInfo)?;
+            Ok(pulse::is_pipewire(&info))
+        };
+        let Ok(is_pipewire) = self.line.ask(is_pipewire) else {
+            return Chosen::Unknown;
+        };
+        let written = choice::written(is_pipewire, |name| std::env::var(name).ok());
+        let is_there = |id: &str| {
+            let there = self.line.ask(|server| choice::is_there(server, id));
+            there.unwrap_or(true)
+        };
+        if let Some(chosen) = choice::chosen(written.as_deref(), current, is_there) {
+            return chosen;
+        }
+        if choice::is_ours(current) || (is_pipewire && written.is_none()) {
+            return Chosen::Nobody;
+        }
+        if is_pipewire {
+            return Chosen::Input(current.clone());
+        }
+        // PulseAudio writes it down only after five seconds. If another one is the default without
+        // any choice, there was one.
+        let _ = self.choose_input(None);
+        match self.default_inputs() {
+            Ok(Defaults { general, .. }) if general.as_ref() == Some(current) => Chosen::Nobody,
+            _ => Chosen::Input(current.clone()),
+        }
+    }
+
+    fn choose_input(&self, input: Option<&str>) -> Result<bool, Problem> {
+        let choose = |server: &mut Connection| choice::choose(server, input);
+        self.line.ask(choose).map(|_| true).map_err(told)
+    }
+
+    fn best_input(&self, now: Option<&str>) -> Option<String> {
+        let best = |server: &mut Connection| choice::best(server, now);
+        self.line.ask(best).ok().flatten()
     }
 
     fn is_recorded(&self, input: &str) -> bool {
