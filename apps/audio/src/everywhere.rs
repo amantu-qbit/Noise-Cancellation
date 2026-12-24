@@ -75,8 +75,14 @@ struct Usual {
 
 impl Usual {
     fn both(id: &str) -> Self {
+        Defaults::both(id).into()
+    }
+}
+
+impl From<Defaults> for Usual {
+    fn from(chosen: Defaults) -> Self {
         Self {
-            chosen: Defaults::both(id),
+            chosen,
             ..Default::default()
         }
     }
@@ -109,6 +115,8 @@ struct Memory {
     own: Option<String>,
     /// What was the default before, until that is so again. The file says the same.
     before: Option<Usual>,
+    /// What was given its place back last.
+    restored: Option<Usual>,
     /// The id of ours, and all other inputs, as seen last.
     ours: Option<String>,
     inputs: Vec<Device>,
@@ -374,7 +382,7 @@ impl Everywhere {
 
     /// All is as it was before ours was the default.
     fn forget(&self, memory: &mut Memory) {
-        memory.before = None;
+        memory.restored = memory.before.take();
         let _ = fs::remove_file(&self.file);
     }
 
@@ -479,6 +487,13 @@ impl Memory {
         let (general, calls) = (self.there(&current.general), self.there(&current.calls));
         self.own = calls.clone().or(general.clone()).or(self.own.take());
         let before = self.before.take().unwrap_or_default().chosen;
+        let restored = self.restored.take();
+        let is_restored = |usual: &Usual| usual.chosen == *current;
+        if let Some(usual) = restored.filter(is_restored) {
+            // The system may not have written down yet that it was a choice.
+            self.before = Some(Usual::from(usual.chosen));
+            return;
+        }
         self.before = match chosen {
             Chosen::Input(id) if Some(&id) != self.ours.as_ref() => Some(Usual::both(&id)),
             // That ours was chosen, perhaps before a crash, is of no use when Quell ends.
@@ -492,10 +507,7 @@ impl Memory {
                     general: general.or(before.general).or(self.own.clone()),
                     calls: calls.or(before.calls).or(self.own.clone()),
                 };
-                Some(Usual {
-                    chosen,
-                    ..Default::default()
-                })
+                Some(chosen.into())
             }
         };
     }
@@ -928,6 +940,15 @@ mod tests {
         bench.look(0.0);
         bench.computer.room().set_default_input("mic");
         assert_eq!(bench.uses(2.0), is(true, "mic"));
+        bench.everywhere.want(false);
+        bench.look(4.0);
+        // PulseAudio says so only after a few seconds.
+        let usb = bench.computer.room().unplug("usb");
+        bench.computer.room().chosen = Some(Chosen::Nobody);
+        bench.everywhere.want(true);
+        assert_eq!(bench.uses(4.2), is(true, "mic"));
+        bench.computer.room().devices.inputs.push(usb);
+        assert_eq!(bench.uses(6.0), is(true, "mic"));
         bench.everywhere.release();
         assert_eq!(
             bench.computer.room().chosen,
