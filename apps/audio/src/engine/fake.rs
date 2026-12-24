@@ -24,6 +24,8 @@ pub struct Room {
     pub devices: Devices,
     /// Why nobody can say which devices there are.
     pub silent: Option<Problem>,
+    /// How long it takes to say it.
+    pub pause: Duration,
     pub microphone: MicrophoneState,
     /// Why it cannot be installed.
     pub refuses: Option<Problem>,
@@ -31,6 +33,8 @@ pub struct Room {
     pub used: bool,
     /// How the devices behave that do not behave well.
     pub quirks: HashMap<String, Quirks>,
+    /// The devices that somebody has tried to open, one for each attempt.
+    pub tried: Vec<String>,
     /// The devices of the streams that are open.
     pub open: Vec<String>,
     /// The number of all that ever were.
@@ -49,6 +53,8 @@ pub struct Quirks {
     pub refuses: Option<Problem>,
     /// Opening it takes for ever.
     pub hangs: bool,
+    /// Whoever opens it runs into a mistake of its driver.
+    pub breaks: bool,
     /// Its streams stand still.
     pub stands: bool,
     /// It records the same noise at the same time as all others that do, and none of its own.
@@ -62,6 +68,7 @@ impl Default for Quirks {
             channels: 1,
             refuses: None,
             hangs: false,
+            breaks: false,
             stands: false,
             shares: false,
         }
@@ -93,10 +100,12 @@ impl Default for Room {
                 ],
             },
             silent: None,
+            pause: Duration::ZERO,
             microphone: MicrophoneState::Ready,
             refuses: None,
             used: false,
             quirks: HashMap::new(),
+            tried: Vec::new(),
             open: Vec::new(),
             opened: 0,
             own: Vec::new(),
@@ -148,12 +157,14 @@ impl Computer {
 
     /// Wait until a stream to `id` can run, and tell how.
     fn admit(&self, id: &str) -> Result<Quirks, Problem> {
+        self.room().tried.push(id.into());
         loop {
             let mut room = self.room();
             if !room.there(id) {
                 return Err(Problem::new(Code::Other, "The device is not there."));
             }
             let quirks = room.quirks(id).clone();
+            assert!(!quirks.breaks, "a mistake of the driver");
             if let Some(problem) = quirks.refuses {
                 return Err(problem);
             }
@@ -234,9 +245,10 @@ impl Drop for Running {
 impl Sound for Computer {
     fn scan(&self) -> Result<Devices, Problem> {
         let room = self.room();
-        room.silent
-            .clone()
-            .map_or_else(|| Ok(room.devices.clone()), Err)
+        let (silent, devices, pause) = (room.silent.clone(), room.devices.clone(), room.pause);
+        drop(room);
+        thread::sleep(pause);
+        silent.map_or(Ok(devices), Err)
     }
 
     fn record(

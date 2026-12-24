@@ -1,20 +1,38 @@
 //! Files that are cleaned.
 
+mod boxes;
+mod chunks;
 mod clean;
+mod convert;
+#[cfg(test)]
+mod damage;
 mod decode;
+mod flac;
 mod folder;
+mod formats;
+mod matroska;
+mod ogg;
+mod packets;
+#[cfg(test)]
+mod pages;
 mod pair;
+mod part;
 mod peaks;
+mod pieces;
+mod sizes;
+mod source;
+mod tags;
+mod trail;
 
 pub use clean::{clean, Report, Settings, Trouble};
 pub use decode::Decoder;
 pub use folder::{base, remove, tidy, Folder};
-pub use pair::Pair;
+pub use formats::Failure;
+pub use pair::{Pair, Sides};
 pub use peaks::Peaks;
 
 #[cfg(test)]
 mod tests {
-    use super::decode::Failure;
     use super::*;
     use crate::player::Tape;
     use crate::state::{Model, PEAKS};
@@ -23,24 +41,36 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// A folder for the files of a test.
-    fn place(name: &str) -> PathBuf {
+    pub fn place(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("quell-test-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
     }
 
-    /// The whole sound of a file, by channels.
-    fn read(path: &Path) -> (u32, Vec<Vec<f32>>) {
+    /// Files with sound of all kinds. Every one holds a second: a tone of 440 Hz on the left and
+    /// one of 660 Hz, half as loud, on the right, from 0.25 s to 0.9 s. Those with a single channel
+    /// have the mean of both. The one of a film has more tones in the middle and all around.
+    pub fn sounds() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sounds")
+    }
+
+    /// The whole sound of a file, by channels, and the decoder that has read it.
+    pub fn decode(path: &Path) -> (Decoder, Vec<Vec<f32>>) {
         let mut decoder = Decoder::open(path).unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         let mut samples = Vec::new();
         while decoder.read(&mut samples).unwrap() {}
         let channels = decoder.channels();
         let channel = |c| samples.iter().skip(c).step_by(channels).copied().collect();
-        (decoder.rate(), (0..channels).map(channel).collect())
+        (decoder, (0..channels).map(channel).collect())
+    }
+
+    fn read(path: &Path) -> (u32, Vec<Vec<f32>>) {
+        let (decoder, sides) = decode(path);
+        (decoder.rate(), sides)
     }
 
     /// The level of a tone of `hz` in `samples`.
-    fn tone(samples: &[f32], rate: u32, hz: f32) -> f32 {
+    pub fn tone(samples: &[f32], rate: u32, hz: f32) -> f32 {
         let turn = |i: usize| std::f32::consts::TAU * (i as f32 * hz / rate as f32).fract();
         let sum = |wave: fn(f32) -> f32| {
             samples
@@ -54,19 +84,26 @@ mod tests {
 
     #[test]
     fn files_of_all_kinds_are_read() {
-        // Every one holds a second: a tone of 440 Hz on the left and one of 660 Hz, half as loud,
-        // on the right, from 0.25 s to 0.9 s.
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sounds");
         let mut kinds = 0;
-        for file in std::fs::read_dir(folder).unwrap() {
+        for file in std::fs::read_dir(sounds()).unwrap() {
             let path = file.unwrap().path();
             let (rate, sides) = read(&path);
             let name = path.file_name().unwrap().to_str().unwrap();
-            assert_eq!(sides.len(), 2, "{name}");
+            let channels = match name {
+                "film.opus" => 6,
+                _ if name.starts_with("voice") => 1,
+                _ => 2,
+            };
+            assert_eq!(sides.len(), channels, "{name}");
             let seconds = |t: f32| (t * rate as f32) as usize;
             let middle = seconds(0.3)..seconds(0.85);
-            for (side, hz, level) in [(&sides[0], 440.0, 0.5), (&sides[1], 660.0, 0.25)] {
-                let heard = tone(&side[middle.clone()], rate, hz);
+            let share = if channels == 1 { 0.5 } else { 1.0 };
+            // In the order of WAV files: left, right, the middle, the deepest sounds, and behind.
+            let tones = [440.0, 660.0, 880.0, 55.0, 1100.0, 1320.0];
+            for (place, hz) in tones.into_iter().enumerate().take(channels.max(2)) {
+                let side = &sides[place.min(channels - 1)][middle.clone()];
+                let level = if place == 0 { 0.5 } else { 0.25 };
+                let heard = tone(side, rate, hz) / share;
                 assert!(
                     (heard / level - 1.0).abs() < 0.06,
                     "{name}: {heard} at {hz} Hz"
@@ -74,12 +111,12 @@ mod tests {
             }
             let begin = sides[0]
                 .iter()
-                .position(|sample| sample.abs() > 0.1)
+                .position(|sample| sample.abs() > 0.1 * share)
                 .unwrap();
             let begin = begin as f32 / rate as f32;
             // Here nobody says, or notices, what the encoder has put in front.
             let late = match name {
-                "tones.aac" | "tones.m4a" => 0.0232,
+                "tones.aac" | "tones.m4a" | "pieces.m4a" => 0.0232,
                 "tones.mp2" => 0.0109,
                 _ => 0.0,
             };
@@ -95,14 +132,18 @@ mod tests {
                 (sides[0].len() as f32 / rate as f32 - 1.0).abs() < 0.06,
                 "{name}"
             );
+            if rate == 48_000 {
+                // Files with Opus tell exactly what is part of the sound.
+                assert_eq!(sides[0].len(), 48_000, "{name}");
+            }
             kinds += 1;
         }
-        assert_eq!(kinds, 12);
+        assert_eq!(kinds, 20);
     }
 
     #[test]
     fn the_size_of_the_samples_is_kept() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sounds");
+        let folder = sounds();
         for (name, fine) in [
             ("tones.aiff", true),
             ("fine.m4a", true),
@@ -165,12 +206,10 @@ mod tests {
         std::fs::write(&text, "these are notes, not sound. ".repeat(1000)).unwrap();
         let empty = folder.join("empty.wav");
         std::fs::write(&empty, "").unwrap();
-        for path in [&text, &empty, &folder] {
-            assert!(
-                matches!(Decoder::open(path), Err(Failure::Unknown)),
-                "{path:?}"
-            );
-        }
+        let open = |path| Decoder::open(path).err().unwrap();
+        assert!(matches!(open(&text), Failure::Unknown));
+        assert!(matches!(open(&empty), Failure::Empty));
+        assert!(matches!(open(&folder), Failure::Folder));
         let gone = Decoder::open(&folder.join("gone.wav"));
         assert!(matches!(gone, Err(Failure::Closed(_))));
         std::fs::remove_dir_all(folder).unwrap();
@@ -179,14 +218,29 @@ mod tests {
     #[test]
     fn a_file_that_was_cut_off_is_good_up_to_there() {
         let folder = place("cut");
-        let sounds = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sounds");
-        for name in ["tones.flac", "tones.mp3", "tones.aac", "adpcm.wav"] {
+        let sounds = sounds();
+        // Some files say how long they are, so that everybody can see that the end is missing.
+        for (name, tenths, knows) in [
+            ("tones.flac", 7, true),
+            ("tones.mp3", 7, true),
+            ("tones.aiff", 7, true),
+            ("tones.mka", 7, true),
+            ("opus.mp4", 5, true),
+            ("voice.webm", 7, true),
+            ("adpcm.wav", 7, true),
+            ("tones.aac", 7, false),
+            ("tones.mp2", 7, false),
+            ("voice.ogg", 7, false),
+        ] {
             let whole = std::fs::read(sounds.join(name)).unwrap();
             let path = folder.join(name);
-            std::fs::write(&path, &whole[..whole.len() * 7 / 10]).unwrap();
-            let (rate, sides) = read(&path);
-            let seconds = sides[0].len() as f32 / rate as f32;
+            std::fs::write(&path, &whole[..whole.len() * tenths / 10]).unwrap();
+            let (decoder, sides) = decode(&path);
+            let seconds = sides[0].len() as f32 / decoder.rate() as f32;
+            println!("{name}: {seconds} s, {:?}", decoder.harm());
             assert!((0.3..0.95).contains(&seconds), "{name}: {seconds} s");
+            let harm = decoder.harm().unwrap_or_default();
+            assert_eq!(harm.contains("shorter than it says"), knows, "{name}");
         }
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -194,7 +248,7 @@ mod tests {
     #[test]
     fn damaged_files_do_no_harm() {
         let folder = place("damaged");
-        let sounds = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sounds");
+        let sounds = sounds();
         let mut rng = Rng::new(3);
         let (mut files, mut opened) = (0, 0);
         for entry in std::fs::read_dir(&sounds).unwrap() {
@@ -218,7 +272,8 @@ mod tests {
                     length += std::mem::take(&mut samples).len();
                 }
                 assert!(length < 10_000_000, "{path:?}");
-                if decoder.seek(1000).is_ok() {
+                let map = decoder.map();
+                if decoder.seek(1000, Some(&map)).is_ok() {
                     let _ = decoder.read(&mut samples);
                 }
             }
@@ -318,27 +373,54 @@ mod tests {
 
     #[test]
     fn a_file_and_its_clean_version_play_in_step() {
-        let sounds = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sounds");
+        let sounds = sounds();
         let folder = place("pair");
-        for name in [
-            "tones.mp3",
-            "tones.m4a",
-            "tones.ogg",
-            "tones.flac",
-            "alac.m4a",
-            "tones.mka",
-        ] {
-            let source = sounds.join(name);
+        // How far into the file there is sound that can be damaged without all of it being lost.
+        let names = [
+            ("tones.mp3", 0.5),
+            ("tones.m4a", 0.5),
+            ("tones.ogg", 1.0),
+            ("tones.flac", 0.5),
+            ("alac.m4a", 0.5),
+            ("tones.mka", 0.75),
+            ("tones.webm", 0.5),
+            ("tones.aac", 0.5),
+            ("tones.mp2", 0.5),
+            ("opus.mp4", 0.5),
+            ("voice.ogg", 0.5),
+        ];
+        // How often the file is joined to itself, and how many bytes are damaged.
+        let ways = [(1, 0), (5, 0), (1, 500)];
+        for ((name, place), (times, damage)) in
+            names.iter().flat_map(|name| ways.map(|w| (*name, w)))
+        {
+            let mut bytes = std::fs::read(sounds.join(name)).unwrap().repeat(times);
+            let place = (place * bytes.len() as f64) as usize;
+            bytes
+                .iter_mut()
+                .skip(place)
+                .take(damage)
+                .for_each(|byte| *byte = 0x55);
+            let source = folder.join(name);
+            std::fs::write(&source, bytes).unwrap();
             // The "clean version" is the file itself, so both have to be the same everywhere.
-            let (rate, sides) = read(&source);
-            let samples: Vec<f32> = (0..2 * sides[0].len())
-                .map(|i| sides[i % 2][i / 2])
+            let (decoder, sound) = decode(&source);
+            let right = sound.len() - 1;
+            let samples: Vec<f32> = (0..2 * sound[0].len())
+                .map(|i| sound[(i % 2).min(right)][i / 2])
                 .collect();
-            let copy = folder.join("copy.wav");
-            wav::write_file(&copy, WavSpec::float32(rate, 2), &samples).unwrap();
-            for position in [0.0, 0.41, 0.77] {
-                let mut pair = Pair::open(&source, &copy, position).unwrap();
-                assert_eq!(pair.length(), sides[0].len() as u64);
+            let sides = Sides {
+                before: source,
+                after: folder.join("copy.wav"),
+                map: decoder.map().into(),
+            };
+            let spec = WavSpec::float32(decoder.rate(), 2);
+            wav::write_file(&sides.after, spec, &samples).unwrap();
+            for seconds in [0.0, 0.41, 0.77] {
+                // In the last of the files that were joined.
+                let position = ((times - 1) as f64 + seconds) / times as f64;
+                let mut pair = Pair::open(&sides, position).unwrap();
+                assert_eq!(pair.length(), sound[0].len() as u64);
                 let mut frames = Vec::new();
                 while frames.len() < 6000 {
                     pair.read(&mut frames);
@@ -356,10 +438,10 @@ mod tests {
                     .unwrap();
                 // One frame out of step would make 0.03. Some decoders make up a bit of noise.
                 let worst = error(shift);
-                assert!(
-                    worst < 5e-3,
-                    "{name} from {position}: off by {worst} at {shift}"
-                );
+                let what = format!("{name}, {times} times, {damage} bytes damaged, at {seconds} s");
+                assert!(worst < 5e-3, "{what}: off by {worst} at {shift}");
+                let is_loud = frames[100..5000].iter().any(|frame| frame[0].abs() > 0.1);
+                assert_eq!(is_loud, seconds > 0.0, "{what}");
             }
         }
         std::fs::remove_dir_all(folder).unwrap();

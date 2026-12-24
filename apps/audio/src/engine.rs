@@ -86,8 +86,7 @@ impl Engine {
     }
 
     pub fn set_echo(&self, on: bool) {
-        self.mail
-            .send(move |controller| controller.state.live.echo = on);
+        self.mail.send(move |controller| controller.set_echo(on));
     }
 
     pub fn set_model(&self, model: Model) {
@@ -97,9 +96,8 @@ impl Engine {
 
     /// Let the person hear the clean sound. Works while the engine is on.
     pub fn set_listening(&self, on: bool) {
-        self.mail.send(move |controller| {
-            controller.state.live.listening = on && controller.state.live.on;
-        });
+        self.mail
+            .send(move |controller| controller.set_listening(on));
     }
 
     /// Record a new trial, with or without the engine being on.

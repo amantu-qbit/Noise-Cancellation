@@ -14,7 +14,7 @@ use crate::microphone::VirtualMicrophone;
 use crate::player::Player;
 use crate::scout::{settle, Scout, Then, View};
 use crate::slot::{Key, Moving, Slot};
-use crate::sound::{mute, Lost, Own, Sound};
+use crate::sound::{mute, odd, Lost, Own, Sound};
 use crate::state::{
     Choices, Code, Device, Devices, Event, MicrophoneState, Model, Problem, State, Status, LIMITS,
 };
@@ -127,9 +127,13 @@ pub struct Controller {
     listening: Slot<Output>,
     speakers: Slot<Loopback>,
     player: Slot<Player>,
+    /// Whether the person has heard anything since listening was switched on, and since when there
+    /// has been nothing to listen with.
+    heard: bool,
+    silent: Option<f64>,
     /// Why the wish of the person cannot be fulfilled even before any stream is opened.
     obstacle: Option<Problem>,
-    /// What has gone wrong while the engine was off.
+    /// Why nothing has come of what the person did last. Whatever is done next takes it away.
     complaint: Option<Problem>,
 
     /// The recording that the person wants, as soon as there is a microphone.
@@ -189,6 +193,8 @@ impl Controller {
             listening: Slot::default(),
             speakers: Slot::default(),
             player: Slot::default(),
+            heard: false,
+            silent: None,
             obstacle: None,
             complaint: None,
             recording: None,
@@ -289,6 +295,7 @@ impl Controller {
         self.player.watch(now);
         self.advance_trial(now);
         self.advance_player(now);
+        let losing = self.advance_listening(now);
         self.advance_files();
         if self.state.microphone.in_use {
             self.call_ends = now + LINGER;
@@ -311,7 +318,7 @@ impl Controller {
         let lingering = over.then_some(self.call_ends - now);
         let pauses = paces
             .into_iter()
-            .chain([state, playing, recording, waiting, lingering]);
+            .chain([state, playing, recording, waiting, lingering, losing]);
         pauses.flatten().min_by(f64::total_cmp)
     }
 
@@ -455,12 +462,13 @@ impl Controller {
         ticket: u64,
         open: impl FnOnce() -> Result<T, Problem> + Send + 'static,
     ) {
-        let mail = self.mail.clone();
-        let run = move || {
-            let result = open();
-            mail.send(move |controller| slot(controller).opened(ticket, result, clock::now()));
+        let errand = Errand {
+            mail: self.mail.clone(),
+            slot,
+            ticket,
+            result: None,
         };
-        // Without a thread the opening hangs, and is tried again later.
+        let run = move || errand.end(open());
         let _ = thread::Builder::new().name("quell open".into()).spawn(run);
     }
 
@@ -549,17 +557,20 @@ impl Controller {
             let slots = self.input.problem().or(self.main.problem());
             problem = self.obstacle.as_ref().or(slots);
         }
-        if !on {
-            problem = self.complaint.as_ref().or(problem);
+        // Trouble that has just begun matters more than what the person has tried before.
+        if problem.is_some() && self.state.live.status != Status::Error {
+            self.complaint = None;
         }
-        let status = match problem {
+        let complaint = self.complaint.as_ref();
+        // While the engine is on, its status is about the call alone.
+        let status = match problem.or(complaint.filter(|_| !on)) {
             Some(_) => Status::Error,
             None if !on => Status::Off,
             None if !needed => Status::Waiting,
             None if self.input.moves() && self.main.moves() => Status::Running,
             None => Status::Starting,
         };
-        let error = problem.cloned();
+        let error = complaint.or(problem).cloned();
         let removes = self.input.item().is_some_and(|input| input.method.1);
         let live = &mut self.state.live;
         (live.status, live.error) = (status, error);
@@ -681,13 +692,26 @@ impl Controller {
     }
 
     pub fn set_limit(&mut self, db: f32) {
+        self.complaint = None;
         if db.is_finite() {
             self.state.live.limit_db = db.clamp(LIMITS[0], LIMITS[1]);
         }
     }
 
+    pub fn set_echo(&mut self, on: bool) {
+        self.complaint = None;
+        self.state.live.echo = on;
+    }
+
     pub fn set_model(&mut self, model: Model) {
+        self.complaint = None;
         self.state.live.model = model;
+    }
+
+    pub fn set_listening(&mut self, on: bool) {
+        self.complaint = None;
+        (self.heard, self.silent) = (false, None);
+        self.state.live.listening = on && self.state.live.on;
     }
 
     /// Install the Quell microphone, or remove it. Nothing is played to it meanwhile.
@@ -724,6 +748,30 @@ impl Controller {
     /// Look now whether the Quell microphone is there.
     pub fn check(&mut self, then: Then) {
         self.scout.look(Some(then));
+    }
+}
+
+/// The opening of a stream. Whatever happens to it, its slot hears of the end: also when the
+/// system has no thread for it, or when it breaks off in the middle.
+struct Errand<T: Moving> {
+    mail: Mail,
+    slot: fn(&mut Controller) -> &mut Slot<T>,
+    ticket: u64,
+    result: Option<Result<T, Problem>>,
+}
+
+impl<T: Moving> Errand<T> {
+    fn end(mut self, result: Result<T, Problem>) {
+        self.result = Some(result);
+    }
+}
+
+impl<T: Moving> Drop for Errand<T> {
+    fn drop(&mut self) {
+        let (slot, ticket) = (self.slot, self.ticket);
+        let result = self.result.take().unwrap_or_else(|| Err(odd()));
+        self.mail
+            .send(move |controller| slot(controller).opened(ticket, result, clock::now()));
     }
 }
 

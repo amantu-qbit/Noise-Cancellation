@@ -89,6 +89,8 @@ pub struct Live {
     pub on: bool,
     /// What is the case.
     pub status: Status,
+    /// What stands in the way, or why nothing has come of what the person did last, whatever the
+    /// status is. The next action takes the latter away.
     pub error: Option<Problem>,
     pub input: Option<String>,
     pub output: Option<String>,
@@ -98,6 +100,7 @@ pub struct Live {
     /// record what they play.
     pub echo_active: bool,
     pub model: Model,
+    /// Ends with `on`, and when there is nothing to listen with, though not at once if there was.
     pub listening: bool,
 }
 
@@ -316,6 +319,7 @@ pub struct File {
     pub state: FileState,
     /// From 0 to 1.
     pub progress: f32,
+    /// Why it has failed. Of a file that is done, what is missing or silent.
     pub error: Option<String>,
     /// By how many dB the noise was lowered.
     pub removed_db: Option<f32>,

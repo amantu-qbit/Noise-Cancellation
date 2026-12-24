@@ -1,6 +1,6 @@
 //! The engine on a computer whose devices do whatever is bad.
 
-use super::fake::{Computer, Room, NOISE, OURS};
+use super::fake::{Computer, Quirks, Room, NOISE, OURS};
 use super::*;
 use crate::clock;
 use crate::sound::Own;
@@ -655,6 +655,153 @@ fn speakers_that_say_nothing_are_noticed() {
 }
 
 #[test]
+fn with_nothing_to_play_the_sound_with_it_runs_and_says_so() {
+    let bench = Bench::with(quiet(), |room| {
+        room.unplug("speaker");
+        room.unplug("headset");
+    });
+    let complaint = |what: &str| {
+        let state = bench.until(what, |state| state.live.error.is_some());
+        let error = state.live.error.clone().unwrap();
+        assert_eq!(error.message, "There is nothing to play the sound with.");
+        assert_eq!(error.code, Code::NoOutput);
+        state
+    };
+    let silence = |what: &str| bench.until(what, |state| state.live.error.is_none());
+    bench.set_live(true);
+    bench.until_running();
+    let begun = clock::now();
+    bench.set_listening(true);
+    assert!(!complaint("nobody can listen").live.listening);
+    // Whatever the person does next takes the complaint away.
+    bench.set_limit(20.0);
+    silence("the limit is changed");
+
+    bench
+        .mail
+        .send(|controller| controller.state.trial.seconds = 0.2);
+    bench.trial_record();
+    bench.until("the trial is ready", |state| {
+        state.trial.state == TrialState::Ready
+    });
+    bench.trial_play(Side::After, 0.0);
+    let state = complaint("the trial is not heard");
+    assert_eq!(state.trial.state, TrialState::Ready);
+    bench.trial_clear();
+    silence("the trial is gone");
+
+    bench.files_add(vec![bench.file("a.wav", 1.0)]);
+    bench.until("the file is done", |state| {
+        let mut files = state.files.iter();
+        files.any(|file| file.state == FileState::Done)
+    });
+    bench.file_play(1, Side::After, 0.0);
+    assert_eq!(complaint("the file is not heard").playing, None);
+    bench.file_remove(1);
+    silence("the file is gone");
+
+    // Nobody in the call has noticed any of it.
+    bench.until_quieter(OURS[0], 15.0..f32::INFINITY);
+    for (at, event) in bench.told.lock().unwrap().iter() {
+        if let (true, Event::State(state)) = (*at > begun, event) {
+            assert_eq!(state.live.status, Status::Running);
+        }
+    }
+}
+
+#[test]
+fn listening_goes_on_when_the_sound_system_starts_anew() {
+    let bench = Bench::new();
+    bench.set_live(true);
+    bench.set_listening(true);
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    bench.until_quieter("speaker", 15.0..f32::INFINITY);
+    let mut room = bench.computer.room();
+    let there = room.devices.clone();
+    (room.devices.inputs, room.devices.outputs) = Default::default();
+    room.silent = Some(Problem::new(Code::Other, "Nobody answers."));
+    drop(room);
+    bench.until_open(&[]);
+    bench.until_error(Code::Other);
+    // How long that takes does not matter.
+    sleep(Duration::from_secs_f64(5.2));
+    // The devices appear one after the other, and the outputs are the last.
+    let mut room = bench.computer.room();
+    room.silent = None;
+    room.devices.inputs = there.inputs;
+    drop(room);
+    bench.microphone_check(|| {});
+    bench.until("the microphone is back", |state| {
+        !state.devices.inputs.is_empty()
+    });
+    sleep(Duration::from_millis(700));
+    assert!(bench.state().live.listening && bench.state().devices.outputs.is_empty());
+    bench.computer.room().devices.outputs = there.outputs;
+    bench.microphone_check(|| {});
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    let state = bench.until_running();
+    assert_eq!((state.live.listening, state.live.error), (true, None));
+}
+
+#[test]
+fn listening_moves_to_another_output_even_if_a_look_takes_long() {
+    let bench = Bench::new();
+    bench.set_live(true);
+    bench.set_listening(true);
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    bench.until_quieter("speaker", 15.0..f32::INFINITY);
+    let mut room = bench.computer.room();
+    room.pause = Duration::from_millis(500);
+    room.unplug("speaker");
+    drop(room);
+    // Until then, nothing but the old one is known, and all attempts to open that fail.
+    bench.until_open(&["mic", OURS[0], "headset"]);
+    let state = bench.state();
+    assert_eq!((state.live.listening, state.live.error), (true, None));
+}
+
+#[test]
+fn listening_ends_with_its_output_but_trouble_in_the_call_matters_more() {
+    let bench = Bench::new();
+    // Let a stream end that cannot be opened again.
+    let refuse = |id: &str, problem: &Problem| {
+        let refuses = Some(problem.clone());
+        let rate = 44_100;
+        *bench.computer.room().quirks(id) = Quirks {
+            refuses,
+            rate,
+            ..Default::default()
+        };
+    };
+    bench.set_live(true);
+    bench.until_running();
+    bench.set_listening(true);
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    bench.until_quieter("speaker", 15.0..f32::INFINITY);
+    let taken = Problem::new(Code::Busy, "Taken.");
+    refuse("speaker", &taken);
+    let state = bench.until("nobody can listen", |state| state.live.error.is_some());
+    assert_eq!(state.live.error.as_ref(), Some(&taken));
+    assert_eq!(state.live.status, Status::Running);
+    assert!(!state.live.listening);
+
+    // The microphone fails: that is what the person has to know.
+    let denied = Problem::new(Code::Permission, "No.");
+    refuse("mic", &denied);
+    assert_eq!(bench.until_error(Code::Permission), denied);
+    // Who tries to listen all the same is answered, but nobody is to believe that it runs.
+    bench.computer.room().unplug("speaker");
+    bench.computer.room().unplug("headset");
+    bench.until("the outputs are gone", |state| {
+        state.devices.outputs.is_empty()
+    });
+    bench.set_listening(true);
+    bench.until_error(Code::NoOutput);
+    bench.set_listening(false);
+    assert_eq!(bench.until_error(Code::Permission), denied);
+}
+
+#[test]
 fn it_runs_without_what_the_speakers_play() {
     let choices = Choices {
         echo: true,
@@ -957,6 +1104,36 @@ fn files_are_cleaned_one_after_another() {
 }
 
 #[test]
+fn a_damaged_file_is_done_and_tells_what_is_missing() {
+    let bench = Bench::new();
+    let whole = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sounds/tones.flac");
+    let mut bytes = std::fs::read(whole).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 100].fill(0);
+    std::fs::create_dir_all(&bench.folder).unwrap();
+    let damaged = bench.folder.join("damaged.flac");
+    std::fs::write(&damaged, bytes).unwrap();
+    bench.files_add(vec![whole.into(), damaged]);
+    let state = bench.until("both are done", |state| {
+        let done = |file: &File| file.state == FileState::Done;
+        state.files.len() == 2 && state.files.iter().all(done)
+    });
+    let [whole, damaged] = &state.files[..] else {
+        panic!()
+    };
+    assert_eq!(whole.error, None);
+    let error = damaged.error.as_deref();
+    let sentence = "Some parts of this file were damaged and are silent.";
+    assert_eq!(error, Some(sentence));
+    assert_eq!((whole.duration, damaged.duration), (Some(1.0), Some(1.0)));
+    // Apart from that it is like any other.
+    bench.file_play(2, Side::After, 0.9);
+    bench.until("it plays", |state| state.playing.is_some());
+    let state = bench.until("it is over", |state| state.playing.is_none());
+    assert_eq!(state.live.error, None);
+}
+
+#[test]
 fn work_on_files_stops_with_the_file_and_with_the_app() {
     let mut bench = Bench::new();
     let files = vec![bench.file("a.wav", 300.0), bench.file("b.wav", 300.0)];
@@ -997,13 +1174,41 @@ fn a_device_that_hangs_holds_up_nobody() {
     bench.choose_input(Some("usb".into()));
     bench.until_running();
     bench.until_open(&["usb", OURS[0]]);
+    // Where one attempt hangs, the next would hang as well. It is made when the first is over.
+    let tried = |bench: &Bench| {
+        let room = bench.computer.room();
+        room.tried.iter().filter(|id| *id == "mic").count()
+    };
     bench.choose_input(None);
+    bench.until("it waits", |state| state.live.status == Status::Starting);
+    sleep(Duration::from_millis(100));
+    assert_eq!(tried(&bench), 1);
+    bench.computer.room().quirks("mic").hangs = false;
+    bench.until_running();
+    assert_eq!(tried(&bench), 2);
+    // Nor does it hold up the end of the app.
+    let hangs = Quirks {
+        hangs: true,
+        rate: 44_100,
+        ..Default::default()
+    };
+    *bench.computer.room().quirks("mic") = hangs;
     bench.until("it hangs again", |state| {
         state.live.status == Status::Starting
     });
     bench.quit();
-    // Let the threads go that are still waiting.
+    // Let the thread go that is still waiting.
     bench.computer.room().quirks("mic").hangs = false;
+}
+
+#[test]
+fn an_opening_that_breaks_off_is_not_waited_for() {
+    let bench = Bench::with(quiet(), |room| room.quirks("mic").breaks = true);
+    bench.set_live(true);
+    let problem = bench.until_error(Code::Other);
+    assert_eq!(problem.message, "The device could not be used.");
+    bench.computer.room().quirks("mic").breaks = false;
+    bench.until_running();
 }
 
 /// What the window hears is what the contract says.

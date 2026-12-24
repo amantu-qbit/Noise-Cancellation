@@ -21,9 +21,9 @@ type Quell<'a> = State<'a, Shell>;
 type Done = Box<dyn FnOnce(Result<(), Problem>) + Send>;
 
 /// Endings of the files that can be cleaned.
-const SOUND: [&str; 17] = [
-    "wav", "mp3", "m4a", "m4b", "aac", "flac", "ogg", "oga", "aif", "aiff", "caf", "mp4", "mov",
-    "mkv", "webm", "mka", "mp2",
+const SOUND: [&str; 18] = [
+    "wav", "mp3", "m4a", "m4b", "aac", "flac", "ogg", "oga", "opus", "aif", "aiff", "caf", "mp4",
+    "mov", "mkv", "webm", "mka", "mp2",
 ];
 
 pub fn all() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {

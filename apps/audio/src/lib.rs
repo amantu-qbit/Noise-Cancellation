@@ -40,8 +40,10 @@
 //! - Tell with [`Engine::set_watched`] when the window is hidden, which saves the meter.
 //! - Build without `panic = "abort"`: a damaged file that a decoder panics over fails like any
 //!   other, but would end the app in the middle of a call with it.
-//! - An error may be there while `live.on` is false: a trial or a file that could not be played.
-//!   The next action takes it away.
+//! - An error may be there whatever `live.status` is: a trial or a file that could not be played,
+//!   or nothing to listen with. The next action takes it away. While `live.on` is true, the status
+//!   is about the call alone.
+//! - A file that is done may have an error as well, which tells what of it is missing or silent.
 //! - Windows: the microphone is a virtual cable of somebody else. Show where to get it instead of
 //!   calling [`Engine::microphone_install`], and call [`Engine::microphone_check`] afterwards.
 //! - macOS: `NSMicrophoneUsageDescription` in `Info.plist`, without which the system ends the app,

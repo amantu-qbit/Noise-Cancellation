@@ -231,7 +231,7 @@ function play(duration, position, tell) {
 }
 
 let fetched = false; // whether the person has got the cable
-const RECORDED = /\.(wav|mp3|m4a|m4b|aac|flac|ogg|oga|aiff?|caf|mp4|mov|mkv|webm|mka|mp2)$/i;
+const RECORDED = /\.(wav|mp3|m4a|m4b|aac|flac|ogg|oga|opus|aiff?|caf|mp4|mov|mkv|webm|mka|mp2)$/i;
 const NO_PASSWORD = "The password of an administrator is needed once.";
 
 const commands = {

@@ -1,9 +1,10 @@
 //! Takes the noise out of a file, in the same memory however long it is.
 
-use super::decode::{Decoder, Failure};
+use super::convert::Converter;
+use super::decode::{Decoder, Map};
+use super::formats::Failure;
 use super::peaks::Peaks;
 use crate::clean::config;
-use crate::resample::{Resampler, THOROUGH};
 use crate::state::Model;
 use crate::work::engine_rate;
 use quell::wav::{WavSpec, WavWriter};
@@ -15,6 +16,8 @@ use std::path::Path;
 
 /// Seconds that the engine gets to know the noise from before it begins.
 const PRIMING: f64 = 3.0;
+/// The most samples that are taken for that.
+const OPENING: usize = 1 << 23;
 /// The part of a file that is taken for noise: where it is least likely that somebody speaks.
 const QUIET: f64 = 0.05;
 /// Steps in which that is told apart.
@@ -35,6 +38,10 @@ pub struct Report {
     pub before: Vec<f32>,
     pub after: Vec<f32>,
     pub removed_db: Option<f32>,
+    /// What the person has to know if the file is damaged.
+    pub harm: Option<&'static str>,
+    /// The way through the file, for whoever reads it again.
+    pub map: Map,
 }
 
 /// Why there is no clean file.
@@ -42,8 +49,6 @@ pub struct Report {
 pub enum Trouble {
     Reading(Failure),
     Writing(io::Error),
-    /// The engine does not take so many channels.
-    Channels,
     /// It was not wanted any more.
     Stopped,
 }
@@ -66,20 +71,19 @@ pub fn clean(
     let mut result = WavWriter::new(BufWriter::new(file), spec).map_err(Trouble::Writing)?;
 
     let mut read = |samples: &mut Vec<f32>| {
-        let there = source
-            .read(samples)
-            .map_err(|error| Trouble::Reading(Failure::Closed(error)));
+        let there = source.read(samples).map_err(Trouble::Reading);
         there.map(|there| (there, source.progress()))
     };
     // The beginning is read first, for the engine to get to know the noise.
     let mut piece = Vec::new();
-    let priming = (PRIMING * rate as f64) as usize * channels;
+    let priming = ((PRIMING * rate as f64) as usize * channels).min(OPENING);
     let mut more = true;
     let mut part = 0.0;
     while more && piece.len() < priming {
         (more, part) = read(&mut piece)?;
     }
-    let mut engine = Engine::new(rate, channels, settings, &piece).ok_or(Trouble::Channels)?;
+    let engine = Engine::new(rate, channels, settings, &piece);
+    let mut engine = engine.ok_or(Trouble::Reading(Failure::Channels))?;
     let mut progress = Progress {
         length,
         part,
@@ -119,6 +123,8 @@ pub fn clean(
         duration,
         progress: 1.0,
         removed_db,
+        harm: source.harm(),
+        map: source.map(),
         ..progress.report()
     })
 }
@@ -136,8 +142,10 @@ pub struct Progress {
 impl Progress {
     pub fn report(&self) -> Report {
         let done = self.after.length();
+        // Some files are longer than they say.
         let length = self
             .length
+            .filter(|&length| length >= done)
             .unwrap_or((done as f64 / self.part.max(1e-3)) as u64);
         Report {
             duration: None,
@@ -145,6 +153,8 @@ impl Progress {
             before: self.before.draw(length),
             after: self.after.draw(length),
             removed_db: None,
+            harm: None,
+            map: Map::default(),
         }
     }
 }
@@ -152,8 +162,8 @@ impl Progress {
 /// The engine for one file, with what it takes to give it the rate that it needs.
 struct Engine {
     denoiser: MultiChannelDenoiser,
-    /// Converters to the rate of the engine and back, for every channel.
-    converters: Option<[Vec<Resampler>; 2]>,
+    /// Converters to the rate of the engine and back.
+    converters: Option<[Converter; 2]>,
     /// Samples at the rate of the engine that wait until a frame is full.
     waiting: Vec<f32>,
     /// Samples of a frame.
@@ -172,24 +182,20 @@ impl Engine {
         let inner = engine_rate(rate);
         let config = config(inner, settings.model, settings.limit_db);
         let denoiser = MultiChannelDenoiser::new(config, channels, Alignment::Aligned).ok()?;
-        let converters = |from, to| {
-            (0..channels)
-                .map(|_| Resampler::new(from, to, THOROUGH))
-                .collect::<Vec<_>>()
-        };
+        let converter = |from, to| Converter::new(from, to, channels);
         let mut engine = Self {
             frame: denoiser.frame_size() * channels,
             denoiser,
-            converters: (inner != rate).then(|| [converters(rate, inner), converters(inner, rate)]),
+            converters: (inner != rate).then(|| [converter(rate, inner), converter(inner, rate)]),
             waiting: Vec::new(),
             inside: VecDeque::new(),
             levels: [[0.0; 3]; STEPS],
         };
         if let Some([into, _]) = &mut engine.converters {
             let mut converted = Vec::new();
-            convert(into, opening, &mut converted, false);
+            into.convert(opening, &mut converted, false);
             engine.denoiser.prime(&converted);
-            *into = converters(rate, inner);
+            *into = converter(rate, inner);
         } else {
             engine.denoiser.prime(opening);
         }
@@ -199,7 +205,7 @@ impl Engine {
     /// Clean interleaved samples and append what is ready to `out`.
     fn process(&mut self, samples: &[f32], out: &mut Vec<f32>) {
         match &mut self.converters {
-            Some([into, _]) => convert(into, samples, &mut self.waiting, false),
+            Some([into, _]) => into.convert(samples, &mut self.waiting, false),
             None => self.waiting.extend_from_slice(samples),
         }
         self.work(out);
@@ -208,14 +214,14 @@ impl Engine {
     /// Append what is left to `out`.
     fn finish(&mut self, out: &mut Vec<f32>) {
         if let Some([into, _]) = &mut self.converters {
-            convert(into, &[], &mut self.waiting, true);
+            into.convert(&[], &mut self.waiting, true);
             self.work(out);
         }
         let mut clean = Vec::new();
         self.denoiser.process(&self.waiting, &mut clean);
         self.denoiser.finish(&mut clean);
         match &mut self.converters {
-            Some([_, back]) => convert(back, &clean, out, true),
+            Some([_, back]) => back.convert(&clean, out, true),
             None => out.extend(clean),
         }
     }
@@ -248,7 +254,7 @@ impl Engine {
         self.waiting
             .drain(..self.waiting.len() / self.frame * self.frame);
         match &mut self.converters {
-            Some([_, back]) => convert(back, &clean, out, false),
+            Some([_, back]) => back.convert(&clean, out, false),
             None => out.extend(clean),
         }
     }
@@ -282,28 +288,4 @@ fn power(samples: &[f32]) -> f64 {
         .map(|&sample| (sample as f64).powi(2))
         .sum::<f64>();
     sum / samples.len().max(1) as f64
-}
-
-/// Convert interleaved samples, each channel with its own converter, and append them to `out`.
-fn convert(converters: &mut [Resampler], samples: &[f32], out: &mut Vec<f32>, end: bool) {
-    let channels = converters.len();
-    let begin = out.len();
-    let mut channel_in = Vec::with_capacity(samples.len() / channels);
-    for (channel, converter) in converters.iter_mut().enumerate() {
-        channel_in.clear();
-        channel_in.extend(samples.iter().skip(channel).step_by(channels));
-        let mut frame = 0;
-        let mut put = |sample| {
-            let place = begin + frame * channels + channel;
-            if out.len() <= place {
-                out.resize(begin + (frame + 1) * channels, 0.0);
-            }
-            out[place] = sample;
-            frame += 1;
-        };
-        converter.convert(&channel_in, &mut put);
-        if end {
-            converter.finish(&mut put);
-        }
-    }
 }
