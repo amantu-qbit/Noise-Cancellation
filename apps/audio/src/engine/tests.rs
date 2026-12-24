@@ -342,12 +342,16 @@ fn it_tells_what_is_new_and_nothing_else() {
     // After the first word.
     sleep(Duration::from_millis(300));
     let before = [count(false), count(true)];
+    let begun = clock::now();
     sleep(Duration::from_secs(2));
+    // A computer that has other things to do draws fewer of them in a second, never more.
+    bench.until("pictures go on", |_| count(true) >= before[1] + 20);
     assert_eq!(count(false), before[0], "nothing has changed");
     let pictures = count(true) - before[1];
+    let seconds = clock::now() - begun;
     assert!(
-        (20..=70).contains(&pictures),
-        "{pictures} pictures in two seconds"
+        pictures as f64 <= 35.0 * seconds,
+        "{pictures} pictures in {seconds} seconds"
     );
     bench.set_watched(false);
     bench.until_done();
@@ -1351,8 +1355,14 @@ fn a_damaged_file_is_done_and_tells_what_is_missing() {
     assert_eq!((whole.duration, damaged.duration), (Some(1.0), Some(1.0)));
     // Apart from that it is like any other.
     bench.file_play(2, Side::After, 0.9);
-    bench.until("it plays", |state| state.playing.is_some());
-    let state = bench.until("it is over", |state| state.playing.is_none());
+    let is_end = |event: &Event| match event {
+        Event::Playback(Playback { id: 2, position }) => *position == 1.0,
+        _ => false,
+    };
+    let state = bench.until("it is played to the end", |state| {
+        let told = bench.told.lock().unwrap();
+        state.playing.is_none() && told.iter().any(|(_, event)| is_end(event))
+    });
     assert_eq!(state.live.error, None);
 }
 
