@@ -339,7 +339,7 @@ fn what_was_learned_can_be_handed_on() {
         run(&mut first, &voice[..13 * second]);
         let learned = first.voice();
         let goes_on = run(&mut first, &voice[13 * second..]);
-        for learned in [learned.clone(), learned.from_earlier()] {
+        for learned in [learned.clone(), learned.for_later()] {
             let mut next = Denoiser::new(better(to)).unwrap();
             next.set_voice(&learned);
             let out = run(&mut next, &voice[13 * second..]);
@@ -375,7 +375,7 @@ fn the_voice_of_an_earlier_call_may_be_another_one() {
         first.process_frame(frame, &mut out);
     }
     let mut next = Denoiser::new(better(Model::Neural)).unwrap();
-    next.set_voice(&first.voice().from_earlier());
+    next.set_voice(&first.voice().for_later());
     let mut heard = Vec::new();
     for frame in talk(10, -36.0).as_chunks::<160>().0 {
         next.process_frame(frame, &mut out);

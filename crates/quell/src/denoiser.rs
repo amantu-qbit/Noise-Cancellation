@@ -521,7 +521,7 @@ impl Denoiser {
     /// Go on with what another denoiser has learned about the voice. It may
     /// have another model. At another sample rate its figures mean nothing, and
     /// this does nothing. For a stream that begins anew, see
-    /// [`LearnedVoice::from_earlier`].
+    /// [`LearnedVoice::for_later`].
     pub fn set_voice(&mut self, learned: &LearnedVoice) {
         if learned.sample_rate == self.config.sample_rate {
             self.voice.go_on_from(&learned.voice);

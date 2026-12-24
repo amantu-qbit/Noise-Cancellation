@@ -70,7 +70,7 @@ impl Input {
             voices.get(&id).cloned()
         };
         if let Some(learned) = known(&voices) {
-            cleaner.recall(&learned.from_earlier());
+            cleaner.recall(&learned.for_later());
         }
         let end = move |learned| {
             let mut voices = voices.lock().unwrap_or_else(PoisonError::into_inner);

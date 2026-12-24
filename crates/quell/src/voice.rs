@@ -225,8 +225,8 @@ impl LearnedVoice {
     /// The same for a stream that begins anew later on, such as the next call:
     /// the voice is probably, but not certainly, the same. If it turns out to
     /// be another one, that is found out within a few seconds.
-    pub fn from_earlier(mut self) -> Self {
-        self.voice.from_earlier();
+    pub fn for_later(mut self) -> Self {
+        self.voice.for_later();
         self
     }
 }
@@ -341,7 +341,7 @@ impl Voice {
 
     /// Keep only what may hold for another call. A new voice is waited for no
     /// longer than one that has been heard for a moment.
-    fn from_earlier(&mut self) {
+    fn for_later(&mut self) {
         self.frames = self.frames.min(SHORTEST);
         (self.syllable, self.hiss, self.memory) = (0.0, 0.0, 0.0);
         (self.credit, self.present) = (CREDIT, true);
