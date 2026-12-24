@@ -34,27 +34,29 @@
   unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
 }
 
-/* Morning mist. */
+/* Broad daylight. */
 :root, [data-theme="light"] {
   color-scheme: light;
-  --paper: #e4ebe8; /* sky, water and shore */
+  --paper: #ffffff; /* sky, water and shore */
   --ink: #12333b; /* text, the voice, whatever is on */
   --soft: #47616a; /* text of second rank */
-  --edge: #5f7d84; /* outlines of controls */
-  --line: #6f8d92; /* still water */
-  --noise: #b3195f; /* noise, and trouble */
+  --edge: #6f8a92; /* outlines of controls */
+  --line: #8ba2a8; /* still water */
+  --noise: #b3195f;
+  --trouble: #c8251c; /* what is wrong, and the lamp while it is recorded */
   --weight: 430;
 }
 
 /* A clear night, the moon on the water. */
 [data-theme="dark"] {
   color-scheme: dark;
-  --paper: #0e1d22;
-  --ink: #e9eadb;
-  --soft: #a3b4b3;
-  --edge: #6d8b91;
-  --line: #49676e;
+  --paper: #1a1c1e;
+  --ink: #eeefef;
+  --soft: #afb2b4;
+  --edge: #83878a;
+  --line: #606366;
   --noise: #d4709c;
+  --trouble: #fc5950;
   --weight: 400; /* light letters on dark look heavier */
 }
 
@@ -69,7 +71,7 @@
   overscroll-behavior: none;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) { background: #0e1d22; } /* until the engine has told which one it is */
+  :root:not([data-theme]) { background: #1a1c1e; } /* until the engine has told which one it is */
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -181,9 +183,9 @@ nav button:active, #first-skip:active { background: color-mix(in srgb, var(--ink
 #sign[data-is="on"]::before, .sign::before { background: currentColor; }
 .sign::before { color: var(--ink); }
 #sign[data-is="trouble"]::before, #news p:not(:empty)::before {
-  border-color: var(--noise);
+  border-color: var(--trouble);
   border-radius: 0;
-  background: var(--noise);
+  background: var(--trouble);
   transform: rotate(45deg);
 }
 
@@ -514,7 +516,7 @@ nav button:active, #first-skip:active { background: color-mix(in srgb, var(--ink
 /* While nothing flows there is nothing to hold back. */
 #live:not([data-status="running"]) .staff div > span { background: var(--paper); }
 
-#live[data-status="error"] .words[aria-checked="true"]::before { border-color: var(--noise); background: var(--noise); }
+#live[data-status="error"] .words[aria-checked="true"]::before { border-color: var(--trouble); background: var(--trouble); }
 
 #live .lettering { grid-column: 2; }
 #live .shore { display: grid; grid-template-columns: repeat(auto-fit, minmax(12.5rem, 1fr)); gap: 1rem var(--beside); }
@@ -584,7 +586,7 @@ nav button:active, #first-skip:active { background: color-mix(in srgb, var(--ink
   width: 0.75rem;
   height: 0.75rem;
   transform: rotate(45deg);
-  background: var(--noise);
+  background: var(--trouble);
 }
 .scale:focus-visible { outline-offset: -2px; }
 
@@ -702,7 +704,7 @@ dialog {
   color: var(--ink);
   animation: appear 200ms ease-out, rise 200ms ease-out;
 }
-dialog::backdrop { background: rgb(9 20 24 / 40%); animation: appear 200ms ease-out; }
+dialog::backdrop { background: rgb(16 18 20 / 40%); animation: appear 200ms ease-out; }
 dialog .actions { margin-top: 1rem; }
 @keyframes rise { from { translate: 0 1.5rem; } }
 
@@ -774,6 +776,7 @@ dialog .actions { margin-top: 1rem; }
     --soft: CanvasText;
     --edge: CanvasText;
     --noise: Highlight;
+    --trouble: Highlight;
     forced-color-adjust: none;
   }
 }

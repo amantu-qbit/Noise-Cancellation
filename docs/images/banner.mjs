@@ -10,8 +10,8 @@ import { layRows } from "../../apps/desktop/ui/engraving.js";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const here = (name) => new URL(name, import.meta.url);
 
-const LIGHT = { paper: "#e4ebe8", ink: "#12333b", noise: "#b3195f", still: "#6f8d92" };
-const DARK = { paper: "#0e1d22", ink: "#e9eadb", noise: "#d4709c", still: "#49676e" };
+const LIGHT = { paper: "#ffffff", ink: "#12333b", noise: "#b3195f", still: "#8ba2a8" };
+const DARK = { paper: "#1a1c1e", ink: "#eeefef", noise: "#d4709c", still: "#606366" };
 
 const WIDTH = 1200;
 const HEIGHT = 480;

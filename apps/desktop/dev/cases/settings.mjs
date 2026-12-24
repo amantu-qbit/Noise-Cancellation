@@ -19,7 +19,7 @@ export default {
     assert.ok(await fits(), "without scrolling");
     await tab.click("[name=theme][value=dark]");
     assert.equal(await tab.getAttribute("html", "data-theme"), "dark");
-    assert.deepEqual(await tab.evaluate(paperOf, "#live-water canvas"), [0x0e, 0x1d, 0x22], "pictures on other pages change as well");
+    assert.deepEqual(await tab.evaluate(paperOf, "#live-water canvas"), [0x1a, 0x1c, 0x1e], "pictures on other pages change as well");
     assert.match(await text(tab, "#settings-microphone"), /Renewing or removing it stops the sound of your Mac for a moment\. Renew it Remove it$/);
     await press(tab, "Remove it");
     await tab.clock.runFor(1000);

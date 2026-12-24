@@ -2,8 +2,8 @@
   <!-- The letter of icon-small.svg, filled, with an exclamation mark on whole pixels. -->
   <clipPath id="tile"><rect width="16" height="16" rx="3.6"/></clipPath>
   <g clip-path="url(#tile)">
-    <path fill="#b3195f" d="M0 0H16V16H0Z"/>
-    <path fill="#e4ebe8" d="M8.2 2.5C5 2.5 2.7 5 2.7 8.4C2.7 11.7 5 14 8.2 14H16V12H11.8C13 11 13.6 9.6 13.6 7.9C13.6 4.7 11.3 2.5 8.2 2.5Z"/>
-    <path fill="#b3195f" d="M7 4H9V9H7ZM7 10H9V12H7Z"/>
+    <path fill="#c8251c" d="M0 0H16V16H0Z"/>
+    <path fill="#ffffff" d="M8.2 2.5C5 2.5 2.7 5 2.7 8.4C2.7 11.7 5 14 8.2 14H16V12H11.8C13 11 13.6 9.6 13.6 7.9C13.6 4.7 11.3 2.5 8.2 2.5Z"/>
+    <path fill="#c8251c" d="M7 4H9V9H7ZM7 10H9V12H7Z"/>
   </g>
 </svg>

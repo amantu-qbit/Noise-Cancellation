@@ -133,13 +133,13 @@ export default {
       const tab = await open(`theme=${theme}`);
       const colours = await tab.evaluate(() => {
         const style = getComputedStyle(document.documentElement);
-        return Object.fromEntries(["paper", "ink", "soft", "edge", "noise"].map((name) => [name, style.getPropertyValue(`--${name}`).trim()]));
+        return Object.fromEntries(["paper", "ink", "soft", "edge", "noise", "trouble"].map((name) => [name, style.getPropertyValue(`--${name}`).trim()]));
       });
       const against = (name) => {
         const [low, high] = [light(colours.paper), light(colours[name])].sort((a, b) => a - b);
         return (high + 0.05) / (low + 0.05);
       };
-      for (const [name, least] of Object.entries({ ink: 4.5, soft: 4.5, noise: 4.5, edge: 3 })) assert.ok(against(name) >= least, `${theme}: ${name} ${against(name).toFixed(2)}`);
+      for (const [name, least] of Object.entries({ ink: 4.5, soft: 4.5, noise: 4.5, trouble: 4.5, edge: 3 })) assert.ok(against(name) >= least, `${theme}: ${name} ${against(name).toFixed(2)}`);
     }
   },
 };

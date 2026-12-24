@@ -1,5 +1,12 @@
 # Changes
 
+## 0.2.2 (unreleased)
+
+- **A clean background.** It is plain white now, and a neutral dark grey in the dark theme. Before, it
+  had a greenish tint in both. The design is otherwise as it was. The icon stands on white as well.
+- The mark beside an error is red, and so is the switch while Quell cannot work. Before, they had the
+  magenta that stands for noise.
+
 ## 0.2.1 (24 December 2026)
 
 - **Windows: the microphone comes with Quell.** One click in the setup adds it; there is nothing to

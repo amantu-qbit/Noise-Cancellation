@@ -9,9 +9,9 @@ use tauri::{AppHandle, Manager, Url, WebviewWindow, WebviewWindowBuilder};
 pub const LABEL: &str = "main";
 
 /// The colours of the page. The window has them before anything is drawn in it, so that it never
-/// flashes white. They are those of `--paper` in `ui/style.css`.
-const LIGHT: Color = Color(0xe4, 0xeb, 0xe8, 0xff);
-const DARK: Color = Color(0x0e, 0x1d, 0x22, 0xff);
+/// flashes white in the dark. They are those of `--paper` in `ui/style.css`.
+const LIGHT: Color = Color(0xff, 0xff, 0xff, 0xff);
+const DARK: Color = Color(0x1a, 0x1c, 0x1e, 0xff);
 
 /// Make the window, which stays hidden until its page is there.
 pub fn make(app: &AppHandle, theme: Theme) -> tauri::Result<()> {
