@@ -647,6 +647,57 @@ fn with_nothing_to_play_the_sound_with_it_runs_and_says_so() {
 }
 
 #[test]
+fn listening_goes_on_when_the_sound_system_starts_anew() {
+    let bench = Bench::new();
+    bench.set_live(true);
+    bench.set_listening(true);
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    bench.until_quieter("speaker", 15.0..f32::INFINITY);
+    let mut room = bench.computer.room();
+    let there = room.devices.clone();
+    (room.devices.inputs, room.devices.outputs) = Default::default();
+    room.silent = Some(Problem::new(Code::Other, "Nobody answers."));
+    drop(room);
+    bench.until_open(&[]);
+    bench.until_error(Code::Other);
+    // How long that takes does not matter.
+    sleep(Duration::from_secs_f64(5.2));
+    // The devices appear one after the other, and the outputs are the last.
+    let mut room = bench.computer.room();
+    room.silent = None;
+    room.devices.inputs = there.inputs;
+    drop(room);
+    bench.microphone_check(|| {});
+    bench.until("the microphone is back", |state| {
+        !state.devices.inputs.is_empty()
+    });
+    sleep(Duration::from_millis(700));
+    assert!(bench.state().live.listening && bench.state().devices.outputs.is_empty());
+    bench.computer.room().devices.outputs = there.outputs;
+    bench.microphone_check(|| {});
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    let state = bench.until_running();
+    assert_eq!((state.live.listening, state.live.error), (true, None));
+}
+
+#[test]
+fn listening_moves_to_another_output_even_if_a_look_takes_long() {
+    let bench = Bench::new();
+    bench.set_live(true);
+    bench.set_listening(true);
+    bench.until_open(&["mic", OURS[0], "speaker"]);
+    bench.until_quieter("speaker", 15.0..f32::INFINITY);
+    let mut room = bench.computer.room();
+    room.pause = Duration::from_millis(500);
+    room.unplug("speaker");
+    drop(room);
+    // Until then, nothing but the old one is known, and all attempts to open that fail.
+    bench.until_open(&["mic", OURS[0], "headset"]);
+    let state = bench.state();
+    assert_eq!((state.live.listening, state.live.error), (true, None));
+}
+
+#[test]
 fn listening_ends_with_its_output_but_trouble_in_the_call_matters_more() {
     let bench = Bench::new();
     // Let a stream end that cannot be opened again.
@@ -663,6 +714,7 @@ fn listening_ends_with_its_output_but_trouble_in_the_call_matters_more() {
     bench.until_running();
     bench.set_listening(true);
     bench.until_open(&["mic", OURS[0], "speaker"]);
+    bench.until_quieter("speaker", 15.0..f32::INFINITY);
     let taken = Problem::new(Code::Busy, "Taken.");
     refuse("speaker", &taken);
     let state = bench.until("nobody can listen", |state| state.live.error.is_some());

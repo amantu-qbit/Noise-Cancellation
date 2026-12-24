@@ -122,6 +122,10 @@ pub struct Controller {
     listening: Slot<Output>,
     speakers: Slot<Loopback>,
     player: Slot<Player>,
+    /// Whether the person has heard anything since listening was switched on, and since when there
+    /// has been nothing to listen with.
+    heard: bool,
+    silent: Option<f64>,
     /// Why the wish of the person cannot be fulfilled even before any stream is opened.
     obstacle: Option<Problem>,
     /// Why nothing has come of what the person did last. Whatever is done next takes it away.
@@ -183,6 +187,8 @@ impl Controller {
             listening: Slot::default(),
             speakers: Slot::default(),
             player: Slot::default(),
+            heard: false,
+            silent: None,
             obstacle: None,
             complaint: None,
             recording: None,
@@ -283,7 +289,7 @@ impl Controller {
         self.player.watch(now);
         self.advance_trial(now);
         self.advance_player(now);
-        self.advance_listening();
+        let losing = self.advance_listening(now);
         self.advance_files();
         if self.state.microphone.in_use {
             self.call_ends = now + LINGER;
@@ -306,7 +312,7 @@ impl Controller {
         let lingering = over.then_some(self.call_ends - now);
         let pauses = paces
             .into_iter()
-            .chain([state, playing, recording, waiting, lingering]);
+            .chain([state, playing, recording, waiting, lingering, losing]);
         pauses.flatten().min_by(f64::total_cmp)
     }
 
@@ -677,6 +683,7 @@ impl Controller {
 
     pub fn set_listening(&mut self, on: bool) {
         self.complaint = None;
+        (self.heard, self.silent) = (false, None);
         self.state.live.listening = on && self.state.live.on;
     }
 

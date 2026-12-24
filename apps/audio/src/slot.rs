@@ -156,7 +156,7 @@ impl<T: Moving> Slot<T> {
             moves,
         } = &mut self.stage
         else {
-            if matches!(self.stage, Stage::Opening { since } if now - since > HANG) {
+            if self.hangs(now) {
                 self.failures = self.failures.max(ENOUGH);
                 self.problem = Some(Problem::new(Code::Other, "The device does not answer."));
             }
@@ -172,6 +172,11 @@ impl<T: Moving> Slot<T> {
         } else if now - *moved > STALL {
             self.fail(Problem::new(Code::Other, "The device stands still."), now);
         }
+    }
+
+    /// Whether the device does not answer.
+    pub fn hangs(&self, now: f64) -> bool {
+        matches!(self.stage, Stage::Opening { since } if now - since > HANG)
     }
 
     fn fail(&mut self, problem: Problem, now: f64) {

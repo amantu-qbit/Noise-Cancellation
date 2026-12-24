@@ -99,7 +99,7 @@ pub struct Live {
     /// Whether the sound of the loudspeakers is really being recorded for that.
     pub echo_active: bool,
     pub model: Model,
-    /// Ends with `on`, and when there is nothing to listen with.
+    /// Ends with `on`, and when there is nothing to listen with, though not at once if there was.
     pub listening: bool,
 }
 

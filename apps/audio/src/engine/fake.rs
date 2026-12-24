@@ -24,6 +24,8 @@ pub struct Room {
     pub devices: Devices,
     /// Why nobody can say which devices there are.
     pub silent: Option<Problem>,
+    /// How long it takes to say it.
+    pub pause: Duration,
     pub microphone: MicrophoneState,
     /// Whether an app records from Quell's microphone.
     pub used: bool,
@@ -88,6 +90,7 @@ impl Default for Room {
                 ],
             },
             silent: None,
+            pause: Duration::ZERO,
             microphone: MicrophoneState::Ready,
             used: false,
             quirks: HashMap::new(),
@@ -230,9 +233,10 @@ impl Drop for Running {
 impl Sound for Computer {
     fn scan(&self) -> Result<Devices, Problem> {
         let room = self.room();
-        room.silent
-            .clone()
-            .map_or_else(|| Ok(room.devices.clone()), Err)
+        let (silent, devices, pause) = (room.silent.clone(), room.devices.clone(), room.pause);
+        drop(room);
+        thread::sleep(pause);
+        silent.map_or(Ok(devices), Err)
     }
 
     fn record(

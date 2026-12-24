@@ -7,6 +7,10 @@ use crate::slot::{Moving, Slot};
 use crate::state::{Code, Event, Playback, Playing, Problem, Side, TrialState};
 use crate::trial::Recording;
 
+/// Seconds for which the person may hear nothing before listening ends. Devices come back one after
+/// the other when the sound system starts anew, and a look at them takes a moment.
+const LOSS: f64 = 5.0;
+
 /// Something that the person wants to hear.
 pub struct Request {
     number: u64,
@@ -239,16 +243,32 @@ impl Controller {
         }
     }
 
-    /// Listening ends when there is nothing to listen with.
-    pub fn advance_listening(&mut self) {
+    /// Listening ends when there is nothing to listen with: at once if the person has not heard
+    /// anything yet, and otherwise when that lasts. Returns the seconds until then.
+    pub fn advance_listening(&mut self, now: f64) -> Option<f64> {
+        if !self.state.live.listening {
+            return None;
+        }
         // While the sound system does not say what there is, that may still come back.
-        if !self.state.live.listening || !matches!(self.seen, Some(Ok(()))) {
-            return;
+        let is_known = matches!(self.seen, Some(Ok(())));
+        let Some(problem) = self.silence(&self.listening).filter(|_| is_known) else {
+            self.silent = None;
+            let ears = default(&self.state.devices.outputs);
+            // Whoever hears the clean sound already has no stream for listening.
+            self.heard |= [&self.listening, &self.main].iter().any(|slot| {
+                let device = slot.key().and_then(|(_, device)| device.as_ref());
+                slot.moves() && ears.is_some() && device == ears.as_ref()
+            });
+            return None;
+        };
+        let begun = *self.silent.get_or_insert(now);
+        let left = begun + LOSS - now;
+        if self.heard && left > 0.0 && !self.listening.hangs(now) {
+            return Some(left);
         }
-        if let Some(problem) = self.silence(&self.listening) {
-            self.state.live.listening = false;
-            self.complaint = Some(problem);
-        }
+        self.state.live.listening = false;
+        self.complaint = Some(problem);
+        None
     }
 
     /// What keeps the person from hearing what is to be played in `slot`, if anything does.
