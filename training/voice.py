@@ -12,11 +12,13 @@ cleaned with and without --voice. The second half of each recording is scored:
               suppressor left out
     level     active speech level after ITU-T P.56, in dBFS
     pesq      wide band, against that voice; stoi likewise
-    pause     level of a pause four to six seconds after the last word
+    pause     level of the room from 1 to 15 seconds after the last word
     peak      highest sample of all, in dBFS
 
-Constants in crates/quell/src/voice.rs were chosen with the speakers of "tune";
-"test" are others.
+Constants in crates/quell/src/voice.rs were chosen with the speakers of "tune".
+Neither they nor the usual range of voices there know anything of those of
+"test". "wide" are the ones at 48 kHz; the usual range was taken from them, among
+others. "whisper" is one speaker who whispers.
 """
 
 import argparse
@@ -36,8 +38,10 @@ from pystoi import stoi
 SPEAKERS = {
     "tune": {"voicebank28": ["p227", "p228", "p233", "p239", "p244", "p256"],
              "mandarin": ["SM01_CMN", "SF02_CMN"], "spanish": [3, 120]},
-    "test": {"voicebank28": ["p226", "p287", "p243", "p250", "p258", "p267", "p274", "p277"],
-             "mandarin": ["SM04_CMN", "SF04_CMN"], "spanish": [10, 60, 100, 140]},
+    "test": {"voicebank56": ["p248", "p251", "p260", "p272", "p285", "p304", "p326", "p351"],
+             "german": ["thorsten"], "spanish": [15, 45, 65, 125, 155]},
+    "wide": {"voicebank28": ["p226", "p287", "p243", "p250", "p258", "p267", "p274", "p277"]},
+    "whisper": {"german_emotional": ["thorsten-whisper"]},
 }
 
 # Long-term average speech spectrum: Hz, and dB in a third of an octave.
@@ -79,7 +83,7 @@ def talk(folder, name, speaker, rate, seconds, random):
         if length > seconds * rate:
             break
     talk = np.concatenate(pieces)[:seconds * rate]
-    return np.concatenate([talk, np.zeros(6 * rate)])
+    return np.concatenate([talk, np.zeros(15 * rate)])
 
 
 def active(x, rate):
@@ -164,7 +168,7 @@ def spectrum(x, rate, voice):
 
 def distance(a, b, microphone, rate):
     # A band that the line does not carry is not to be missed.
-    bands = slice(1, 10 if microphone == "bluetooth" else 13 if rate == 16000 else 15)
+    bands = slice(1, 11 if microphone == "bluetooth" else 14 if rate == 16000 else 15)
     return np.sqrt(((a - b)[bands]**2).mean())
 
 
@@ -190,7 +194,7 @@ def score(job):
     hiss = random.standard_normal(len(voice)) * 10 ** (-78 / 20)
 
     late = slice(options.seconds // 2 * rate, options.seconds * rate)
-    pause = slice((options.seconds + 4) * rate, (options.seconds + 6) * rate)
+    pause = slice((options.seconds + 1) * rate, (options.seconds + 15) * rate)
     flat = spectrum(voice[late], rate, voice[late])
     typical = natural() - natural()[MIDDLE].mean()
     narrow = lambda x: signal.resample_poly(x[late], 16000, rate)
