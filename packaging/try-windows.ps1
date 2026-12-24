@@ -22,10 +22,26 @@ Get-ChildItem $folder | Format-Table Name, Length
 
 Invoke-Checked $app @('--check') 90
 
-# What the uninstaller does first.
-$running = Start-Process $app -PassThru
+# It starts along with the computer, next to the clock. Whoever starts it again, or clicks twice,
+# gets its window.
+$running = Start-Process $app -ArgumentList '--hidden' -PassThru
 Start-Sleep 10
 if ($running.HasExited) { throw 'The app has ended by itself.' }
+$running.Refresh()
+if ($running.MainWindowHandle -ne 0) { throw 'The app shows its window although it was told not to.' }
+foreach ($i in 1..3) {
+    $again = @((Start-Process $app -PassThru), (Start-Process $app -PassThru))
+    foreach ($process in $again) {
+        if (-not $process.WaitForExit(20000)) { throw 'A second start does not come to an end.' }
+    }
+    Start-Sleep 2
+    $running.Refresh()
+    if ($running.HasExited) { throw 'The app has ended when it was started again.' }
+    if ($running.MainWindowHandle -eq 0) { throw 'Starting the app again does not open its window.' }
+    if (-not $running.Responding) { throw 'The app does not answer after it was started again.' }
+}
+
+# What the uninstaller does first.
 Invoke-Checked $app @('--quit') 30
 if (-not $running.WaitForExit(10000)) { throw 'The app does not end when it is asked to.' }
 Invoke-Checked $app @('--quit') 30

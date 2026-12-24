@@ -24,8 +24,8 @@ use tauri_plugin_autostart::MacosLauncher;
 
 /// Given when the app starts along with the computer: only the icon appears.
 const HIDDEN: &str = "--hidden";
-/// Start, wait until the window has drawn itself, and end with status 0. The release tests run
-/// every installer's app like this.
+/// Start, wait until the window has drawn itself, see whether the app answers whatever is done with
+/// it, and end with status 0. The release tests run every installer's app like this.
 const CHECK: &str = "--check";
 
 /// End the app that is running, if there is one, and give the person's own microphone back. The
@@ -51,7 +51,7 @@ fn main() {
     if given(CHECK) {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(60));
-            eprintln!("The window did not appear within a minute.");
+            eprintln!("The window did not appear, or did not answer, within a minute.");
             std::process::exit(1);
         });
     }
