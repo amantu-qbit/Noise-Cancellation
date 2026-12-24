@@ -26,6 +26,9 @@ Options:
   -e, --echo                The last channel is what the loudspeaker plays; its
                             echo is removed from the others, and the output
                             has one channel less
+      --voice               Make the voice sound better, whatever microphone it
+                            comes through; what is learned about it applies to
+                            all channels alike
   -h, --help                Show this help
 
 Output is written as soon as each 10 ms frame is ready and trails the input

@@ -139,6 +139,20 @@ int main(void) {
     CHECK(quell_set_echo_cancellation(denoiser, 0) == QUELL_OK);
     CHECK(quell_set_echo_cancellation(NULL, 0) == QUELL_ERROR_NULL);
 
+    /* The largest samples end up 1 dB below full scale. */
+    CHECK(quell_set_voice_enhancement(denoiser, 1) == QUELL_OK);
+    CHECK(quell_set_voice_enhancement(NULL, 1) == QUELL_ERROR_NULL);
+    for (int frame = 0; frame < 100; frame++) {
+        for (size_t i = 0; i < n; i++) {
+            input[i] = (i / 20 + (size_t)frame / 9) % 2 ? 1.0f : -1.0f;
+        }
+        CHECK(quell_process(denoiser, input, output) >= 0.0f);
+        for (size_t i = 0; frame >= 15 && i < n; i++) {
+            CHECK(output[i] <= 0.892f && output[i] >= -0.892f);
+        }
+    }
+    CHECK(quell_set_voice_enhancement(denoiser, 0) == QUELL_OK);
+
     quell_destroy(denoiser);
     quell_destroy(NULL);
     puts("ok");

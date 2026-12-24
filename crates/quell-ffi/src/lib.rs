@@ -171,6 +171,22 @@ pub unsafe extern "C" fn quell_set_echo_cancellation(
 
 /// # Safety
 /// `denoiser` is null or a live denoiser from [`quell_create`] that no other
+/// thread is using.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quell_set_voice_enhancement(
+    denoiser: *mut QuellDenoiser,
+    on: c_int,
+) -> c_int {
+    // SAFETY: null or valid and not shared, as the caller promises.
+    let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
+        return QUELL_ERROR_NULL;
+    };
+    denoiser.denoiser.set_voice_enhancement(on != 0);
+    QUELL_OK
+}
+
+/// # Safety
+/// `denoiser` is null or a live denoiser from [`quell_create`] that no other
 /// thread is using. `played` is null or points to [`quell_frame_size`]
 /// samples.
 #[unsafe(no_mangle)]
@@ -365,6 +381,7 @@ mod tests {
             assert_eq!(quell_reset(null_mut()), QUELL_ERROR_NULL);
             assert_eq!(quell_set_high_pass(null_mut(), 1), QUELL_ERROR_NULL);
             assert_eq!(quell_set_echo_cancellation(null_mut(), 1), QUELL_ERROR_NULL);
+            assert_eq!(quell_set_voice_enhancement(null_mut(), 1), QUELL_ERROR_NULL);
             assert_eq!(quell_play(null_mut(), null()), QUELL_ERROR_NULL);
             assert_eq!(quell_play_i16(null_mut(), null()), QUELL_ERROR_NULL);
             assert_eq!(
@@ -493,6 +510,39 @@ mod tests {
             assert_eq!(quell_echo_ahead(d), 0);
             quell_destroy(d);
         }
+    }
+
+    #[test]
+    fn a_voice_is_improved_as_by_the_rust_interface() {
+        let rate = 16_000;
+        let audio =
+            quell::synth::speech_like(&mut quell::synth::Rng::new(3), rate, 4 * rate as usize);
+        let quiet: Vec<f32> = audio.iter().map(|x| 0.02 * x).collect();
+        let mut reference = Denoiser::new(Config::new(rate)).unwrap();
+        let (mut want, mut got) = ([0.0f32; 160], [0.0f32; 160]);
+        let (mut before, mut after) = (0.0, 0.0);
+        unsafe {
+            let d = quell_create(rate);
+            for (i, frame) in quiet.as_chunks::<160>().0.iter().enumerate() {
+                // On after a second, and off again after the third.
+                if i == 100 || i == 300 {
+                    reference.set_voice_enhancement(i == 100);
+                    let on = (i == 100) as c_int;
+                    assert_eq!(quell_set_voice_enhancement(d, on), QUELL_OK);
+                }
+                reference.process_frame(frame, &mut want);
+                quell_process(d, frame.as_ptr(), got.as_mut_ptr());
+                assert_eq!(got, want);
+                let energy = got.iter().map(|x| x * x).sum::<f32>();
+                match i {
+                    200..300 => after += energy,
+                    320.. => before += energy,
+                    _ => {}
+                }
+            }
+            quell_destroy(d);
+        }
+        assert!(after > 4.0 * before, "{before} -> {after}");
     }
 
     #[test]

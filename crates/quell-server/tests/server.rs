@@ -295,6 +295,42 @@ async fn a_stream_accepts_any_chunking_channels_and_floats() {
     assert!(received == want, "stream output differs from the library");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voice_is_improved_on_request() {
+    let server = TestServer::start(ServerConfig::default()).await;
+    let format = SampleFormat::F32le;
+    // Two microphones, one of which is further away.
+    let quiet: Vec<f32> = noisy(48000, 14)
+        .iter()
+        .flat_map(|x| [0.1 * x, 0.05 * x])
+        .collect();
+    let sent = encode(format, &quiet);
+    let want = |alignment| {
+        let better = |c: Config| c.voice_enhancement(true);
+        reference(format, 16000, 2, alignment, better, &sent)
+    };
+
+    let query = "sample_rate=16000&channels=2&format=f32le";
+    let (mut plain, _) = connect_async(server.ws(query)).await.unwrap();
+    assert_eq!(next_json(&mut plain).await["voice"], false);
+    let query = format!("{query}&voice=true");
+    let (mut socket, _) = connect_async(server.ws(&query)).await.unwrap();
+    assert_eq!(next_json(&mut socket).await["voice"], true);
+    let mut received = Vec::new();
+    for chunk in sent.chunks(3001) {
+        socket.send(Message::binary(chunk.to_vec())).await.unwrap();
+    }
+    finish(&mut socket, &mut received).await;
+    assert!(received == want(Alignment::Streaming));
+
+    let path = format!("/v1/denoise?{query}&prime=0");
+    let reply = client::request(&server.addr, "POST", &path, &[], &sent)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(reply.body == want(Alignment::Aligned));
+}
+
 /// Somebody talking, the loudspeaker, and the microphone that hears both.
 fn call(sample_rate: u32) -> (Vec<f32>, Vec<f32>) {
     let (near, played) = (noisy(sample_rate, 21), noisy(sample_rate, 22));
