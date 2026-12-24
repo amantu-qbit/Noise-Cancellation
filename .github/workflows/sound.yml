@@ -64,14 +64,24 @@ jobs:
         env:
           QUELL_ROOM: VB-Audio Hi-Fi Cable
           QUELL_KEEP: ${{ runner.temp }}
-      - uses: actions/upload-artifact@v7
+      - name: What was heard
         if: always()
-        with:
-          name: echo
-          path: |
-            ${{ runner.temp }}/*.wav
-            ${{ runner.temp }}/*.txt
-          retention-days: 3
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          for file in loudspeakers microphone ours; do
+            echo "FILE $file"; gzip -9 < $file.txt | base64 -w 4000
+            python - $file.wav <<'END' | base64 -w 4000
+          import array, struct, sys
+          data = open(sys.argv[1], "rb").read()
+          data = data[data.index(b"data") + 8:]
+          sound = array.array("f", data[: len(data) // 4 * 4])[48000 * 4: 48000 * 13]
+          sys.stdout.buffer.write(array.array("h", [round(32767 * max(-1, min(1, x))) for x in sound]).tobytes())
+          print(file=sys.stderr)
+          print("PEAK", max(map(abs, sound)), file=sys.stderr)
+          END
+            echo "END $file"
+          done
 
   mac:
     name: ${{ matrix.os }}
