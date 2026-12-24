@@ -378,6 +378,9 @@ fn a_browser_can_record_it() {
 }
 
 fn the_server_is_started_anew(server: &mut Server, app: &App) {
+    pactl(&["set-sink-mute", "quell_sink", "1"]);
+    // PipeWire takes a second until it writes down what it remembers.
+    thread::sleep(Duration::from_secs(2));
     server.stop();
     app.wait("the server is missed", |state| {
         failed(state) == Some(Code::Other)
@@ -386,6 +389,9 @@ fn the_server_is_started_anew(server: &mut Server, app: &App) {
     let state = app.wait("it runs again", running);
     assert_eq!(state.microphone.state, MicrophoneState::Ready);
     assert_eq!(server.ours(), 3);
+    let _player = Player::start("room", voice_in_noise());
+    let call = Listener::start("quell_microphone", Instant::now());
+    until("the call hears him although it was muted", || call.hears());
 }
 
 /// The numbers of whatever `pactl` lists as `kind` and has `line` in its description.
