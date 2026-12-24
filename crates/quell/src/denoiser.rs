@@ -6,7 +6,7 @@ use crate::neural::{self, NeuralSuppressor};
 use crate::pcm;
 use crate::spectral::{self, sum, sum_by, StatSuppressor};
 use crate::stft::{self, Plan, Stft};
-use crate::voice::{self, Heard, Peaks, Voice};
+use crate::voice::{self, Heard, LearnedVoice, Peaks, Voice};
 use crate::Error;
 use std::sync::OnceLock;
 
@@ -505,6 +505,27 @@ impl Denoiser {
     pub fn set_voice_enhancement(&mut self, on: bool) {
         self.config.voice_enhancement = on;
         self.voice.turn(on);
+    }
+
+    /// What voice enhancement has learned about the voice so far. Together with
+    /// [`set_voice`](Self::set_voice) this lets another denoiser take over in
+    /// the middle of a stream without a jump in tone or level. Neither of them
+    /// takes memory from the heap.
+    pub fn voice(&self) -> LearnedVoice {
+        LearnedVoice {
+            voice: self.voice.clone(),
+            sample_rate: self.config.sample_rate,
+        }
+    }
+
+    /// Go on with what another denoiser has learned about the voice. It may
+    /// have another model. At another sample rate its figures mean nothing, and
+    /// this does nothing. For a stream that begins anew, see
+    /// [`LearnedVoice::from_earlier`].
+    pub fn set_voice(&mut self, learned: &LearnedVoice) {
+        if learned.sample_rate == self.config.sample_rate {
+            self.voice.go_on_from(&learned.voice);
+        }
     }
 
     /// Several channels are to be treated alike, so somebody else is going to

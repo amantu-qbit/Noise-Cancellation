@@ -25,6 +25,7 @@ const STEPS: usize = 20;
 pub struct Settings {
     pub model: Model,
     pub limit_db: f32,
+    pub voice: bool,
 }
 
 /// What is known about a file that is being cleaned or has been.
@@ -113,7 +114,7 @@ pub fn clean(
     }
     result.finalize().map_err(Trouble::Writing)?;
     progress.length = Some(progress.before.length());
-    let removed_db = engine.removed(settings.limit_db);
+    let removed_db = engine.removed(settings);
     let duration = Some(progress.before.length() as f64 / rate as f64);
     Ok(Report {
         duration,
@@ -170,7 +171,7 @@ impl Engine {
     /// An engine that has heard the beginning of the file.
     fn new(rate: u32, channels: usize, settings: Settings, opening: &[f32]) -> Option<Self> {
         let inner = engine_rate(rate);
-        let config = config(inner, settings.model, settings.limit_db);
+        let config = config(inner, settings.model, settings.limit_db, settings.voice);
         let denoiser = MultiChannelDenoiser::new(config, channels, Alignment::Aligned).ok()?;
         let converters = |from, to| {
             (0..channels)
@@ -254,7 +255,7 @@ impl Engine {
     }
 
     /// By how many dB the noise was lowered, if there was any.
-    fn removed(&self, limit_db: f32) -> Option<f32> {
+    fn removed(&self, settings: Settings) -> Option<f32> {
         let enough = QUIET * self.levels.iter().map(|[count, ..]| count).sum::<f64>();
         let mut noise = [0.0; 3];
         for level in &self.levels {
@@ -263,9 +264,16 @@ impl Engine {
             }
         }
         let [count, before, after] = noise;
-        let removed = 10.0 * (before / after.max(1e-30)).log10();
+        let mut removed = 10.0 * (before / after.max(1e-30)).log10();
+        let [spoken, loud, new] = self.levels[STEPS - 1];
+        if settings.voice && spoken > 0.0 && loud > 0.0 {
+            // What a quiet voice was made louder by is for the noise beside it as well. People turn
+            // the sound down by that, or up.
+            removed += 10.0 * (new / loud).max(1e-3).log10();
+        }
         // Below -100 dB of full scale it is silence that the file holds.
-        (before > 1e-10 * count).then(|| removed.clamp(0.0, limit_db as f64).round() as f32)
+        (before > 1e-10 * count)
+            .then(|| removed.clamp(0.0, settings.limit_db as f64).round() as f32)
     }
 }
 

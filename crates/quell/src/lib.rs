@@ -61,6 +61,7 @@ pub mod wav;
 pub use denoiser::{simd_backend, Config, Denoiser, FrameInfo, Model};
 pub use stft::is_supported_sample_rate;
 pub use stream::{Alignment, MultiChannelDenoiser, StreamDenoiser};
+pub use voice::LearnedVoice;
 
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

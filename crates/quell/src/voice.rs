@@ -213,6 +213,24 @@ impl Heard {
     }
 }
 
+/// What a denoiser has learned about a voice and the microphone it comes
+/// through; see [`Denoiser::voice`](crate::Denoiser::voice).
+#[derive(Clone, Debug)]
+pub struct LearnedVoice {
+    pub(crate) voice: Voice,
+    pub(crate) sample_rate: u32,
+}
+
+impl LearnedVoice {
+    /// The same for a stream that begins anew later on, such as the next call:
+    /// the voice is probably, but not certainly, the same. If it turns out to
+    /// be another one, that is found out within a few seconds.
+    pub fn from_earlier(mut self) -> Self {
+        self.voice.from_earlier();
+        self
+    }
+}
+
 /// How the voice sounds, and what is done about it.
 #[derive(Clone, Debug)]
 pub(crate) struct Voice {
@@ -309,6 +327,25 @@ impl Voice {
     /// Forget the voice.
     pub(crate) fn reset(&mut self, plan: &Plan) {
         *self = Self::new(plan, self.on, self.most_lift == MOST_LIFT);
+    }
+
+    /// Go on with what another one has learned at the same rate. What is
+    /// certain about speech with this model stays as it is.
+    pub(crate) fn go_on_from(&mut self, known: &Self) {
+        *self = Self {
+            on: self.on,
+            most_lift: self.most_lift,
+            ..known.clone()
+        };
+    }
+
+    /// Keep only what may hold for another call. A new voice is waited for no
+    /// longer than one that has been heard for a moment.
+    fn from_earlier(&mut self) {
+        self.frames = self.frames.min(SHORTEST);
+        (self.syllable, self.hiss, self.memory) = (0.0, 0.0, 0.0);
+        (self.credit, self.present) = (CREDIT, true);
+        (self.others, self.shouts, self.limit) = (0.0, 0.0, 1.0);
     }
 
     /// Go straight to what has been learned, where nothing has been heard yet

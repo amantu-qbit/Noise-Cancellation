@@ -119,6 +119,12 @@ impl Engine {
             .send(move |controller| controller.state.live.echo = on);
     }
 
+    /// Make the voice sound better than the microphone lets it, adapted to both.
+    pub fn set_voice(&self, on: bool) {
+        self.mail
+            .send(move |controller| controller.state.live.voice = on);
+    }
+
     pub fn set_model(&self, model: Model) {
         self.mail
             .send(move |controller| controller.set_model(model));

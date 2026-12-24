@@ -10,7 +10,7 @@ mod play;
 
 use crate::clock;
 use crate::everywhere::{default, Everywhere};
-use crate::live::{Input, Loopback, Output};
+use crate::live::{Input, Loopback, Output, Voices};
 use crate::microphone::VirtualMicrophone;
 use crate::player::Player;
 use crate::scout::{settle, Scout, Then, View};
@@ -121,6 +121,8 @@ pub struct Controller {
     usual: Option<String>,
     /// By how many frames a microphone had to be held back for the echo of an output.
     held: HashMap<[String; 2], u32>,
+    /// What has been learned about the voice through each microphone.
+    voices: Voices,
     /// Whether the Quell microphone is being installed or removed, and which of both.
     changing: Option<Change>,
     /// What to do when the state has been told.
@@ -198,6 +200,7 @@ impl Controller {
             names: HashMap::new(),
             usual: None,
             held: HashMap::new(),
+            voices: Voices::default(),
             changing: None,
             then: Vec::new(),
             input: Slot::default(),
@@ -396,11 +399,13 @@ impl Controller {
         let input = input.ok().flatten().map(|id| (0, Some(id)));
         if let Some((ticket, lost)) = self.open(|c| &mut c.input, input, now) {
             let (sound, id) = (self.sound.clone(), self.input.device());
-            let (method, limit_db) = (self.method(), self.state.live.limit_db);
+            let live = &self.state.live;
+            let (method, amounts) = (self.method(), (live.limit_db, live.voice));
+            let voices = self.voices.clone();
             self.spawn(
                 |c| &mut c.input,
                 ticket,
-                move || Input::open(&*sound, id, method, limit_db, lost),
+                move || Input::open(&*sound, id, method, amounts, voices, lost),
             );
         }
 
@@ -462,6 +467,7 @@ impl Controller {
         input.hear(self.speakers.item());
         input.worker.tidy();
         input.worker.set_limit(self.state.live.limit_db);
+        input.worker.set_voice(self.state.live.voice);
         input.worker.set_raw(!live);
         input.worker.set_overheard(overheard);
         input.worker.set_watched(watched);

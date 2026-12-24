@@ -9,7 +9,9 @@ use crate::sound::{capture, odd, Alarm, Begin, Lost, Sound, Source, Stream, Supp
 use crate::state::{Model, Problem};
 use crate::timeline::Progress;
 use crate::work::{engine_rate, Echo, Outlet, Part, Speakers, Worker, HANDOVER};
-use std::sync::Arc;
+use quell::LearnedVoice;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -18,6 +20,10 @@ const REST: Duration = Duration::from_millis(80);
 /// Seconds after a microphone was opened that are not worth keeping. Some begin with a click, and
 /// the engine needs a moment to know the room.
 const SETTLE: f64 = 0.3;
+
+/// What is known about the voice through each microphone, by its id. It is open only while somebody
+/// needs it, and in the next call nobody should have to wait until all is learned anew.
+pub type Voices = Arc<Mutex<HashMap<String, LearnedVoice>>>;
 
 /// The microphone, and the thread that works on what it hears.
 pub struct Input {
@@ -44,7 +50,8 @@ impl Input {
         sound: &dyn Sound,
         id: String,
         method: (Model, bool),
-        limit_db: f32,
+        (limit_db, voice): (f32, bool),
+        voices: Voices,
         lost: Lost,
     ) -> Result<Self, Problem> {
         let alarm = Alarm::default();
@@ -54,10 +61,21 @@ impl Input {
             recorded = Some(rest);
             capture
         };
-        let stream = sound.record(&Source::Microphone(id), Box::new(begin), lost)?;
+        let stream = sound.record(&Source::Microphone(id.clone()), Box::new(begin), lost)?;
         let recorded = recorded.ok_or_else(odd)?;
         let (rate, progress) = (engine_rate(recorded.format.rate), recorded.progress.clone());
-        let cleaner = Cleaner::new(rate, method.0, limit_db, method.1).map_err(|_| odd())?;
+        let mut cleaner = Cleaner::new(rate, method.0, limit_db, method.1).map_err(|_| odd())?;
+        let known = |voices: &Voices| {
+            let voices = voices.lock().unwrap_or_else(PoisonError::into_inner);
+            voices.get(&id).cloned()
+        };
+        if let Some(learned) = known(&voices) {
+            cleaner.recall(&learned.from_earlier());
+        }
+        let end = move |learned| {
+            let mut voices = voices.lock().unwrap_or_else(PoisonError::into_inner);
+            voices.insert(id, learned);
+        };
         Ok(Self {
             _stream: stream,
             rate,
@@ -65,7 +83,7 @@ impl Input {
             method,
             latency: cleaner.latency(),
             settled: clock::now() + SETTLE,
-            worker: Worker::start(recorded, alarm, cleaner, limit_db),
+            worker: Worker::start(recorded, alarm, cleaner, (limit_db, voice), end),
             outlets: [false; 2],
             speakers: false,
             recorder: false,

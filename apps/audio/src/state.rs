@@ -33,6 +33,7 @@ impl State {
                 limit_db: choices.limit_db.clamp(LIMITS[0], LIMITS[1]),
                 echo: choices.echo,
                 echo_active: false,
+                voice: choices.voice,
                 model: choices.model,
                 listening: false,
             },
@@ -52,6 +53,7 @@ impl State {
             every_app: self.live.every_app,
             limit_db: self.live.limit_db,
             echo: self.live.echo,
+            voice: self.live.voice,
             model: self.live.model,
         }
     }
@@ -73,6 +75,7 @@ pub struct Choices {
     pub every_app: bool,
     pub limit_db: f32,
     pub echo: bool,
+    pub voice: bool,
     pub model: Model,
 }
 
@@ -84,6 +87,7 @@ impl Default for Choices {
             every_app: true,
             limit_db: LIMITS[1],
             echo: true,
+            voice: true,
             model: Model::Neural,
         }
     }
@@ -109,6 +113,8 @@ pub struct Live {
     /// Whether the echo of the loudspeakers is really being removed, which takes that Quell can
     /// record what they play.
     pub echo_active: bool,
+    /// Whether the voice is to sound better than the microphone lets it.
+    pub voice: bool,
     pub model: Model,
     pub listening: bool,
 }
@@ -444,7 +450,7 @@ mod tests {
                 "error": { "code": "microphone_lost", "message": "Gone." },
                 "input": null, "output": null, "every_app": true, "every_app_active": false,
                 "limit_db": 60.0, "echo": true,
-                "echo_active": false, "model": "neural", "listening": false,
+                "echo_active": false, "voice": true, "model": "neural", "listening": false,
             },
             "devices": {
                 "inputs": [{ "id": "in-1", "name": "Desk", "default": true, "kind": "usb" }],
@@ -477,6 +483,7 @@ mod tests {
             input: Some("desk".into()),
             every_app: false,
             limit_db: 18.0,
+            voice: false,
             model: Model::Statistical,
             ..Default::default()
         };

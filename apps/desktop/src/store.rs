@@ -233,7 +233,10 @@ mod tests {
         };
         let kept = read(&path);
         assert_eq!((kept.settings, &kept.choices), (settings, &choices));
-        assert!(choices.every_app, "also for those who had Quell before");
+        assert!(
+            choices.every_app && choices.voice,
+            "also for those who had Quell before"
+        );
         fs::remove_dir_all(&folder).unwrap();
     }
 }

@@ -1,6 +1,6 @@
 //! The engine on a computer whose devices do whatever is bad.
 
-use super::fake::{Computer, Room, NOISE, OURS};
+use super::fake::{Computer, Room, NOISE, OURS, SOFT};
 use super::*;
 use crate::clock;
 use crate::sound::Own;
@@ -141,6 +141,15 @@ impl Bench {
                 "{removed} dB instead of {wanted:?}"
             );
         }
+    }
+
+    /// How much louder than a soft voice is what others hear of it in the next `seconds`, in dB.
+    fn lift(&self, seconds: usize) -> f32 {
+        let length = || self.computer.room().played.get(OURS[0]).map_or(0, Vec::len);
+        let begin = length();
+        let end = begin + seconds * 48_000;
+        self.until("something is played", |_| length() >= end);
+        20.0 * (rms(&self.computer.room().played[OURS[0]][begin..end]) / SOFT).log10()
     }
 
     /// Wait until the engine has done everything that it was told so far.
@@ -857,6 +866,50 @@ fn the_model_changes_without_a_new_stream() {
     bench.until_quieter(OURS[0], 4.0..8.0);
     assert_eq!(bench.computer.room().opened, opened);
     assert_eq!(bench.state().choices().model, Model::Statistical);
+}
+
+#[test]
+fn a_soft_voice_is_brought_to_a_good_level_also_in_the_next_call() {
+    let bench = Bench::with(quiet(), |room| {
+        room.quirks("mic").speaks = true;
+        room.used = true;
+    });
+    bench.set_live(true);
+    assert!(bench.until_running().live.voice, "it is on at first");
+    sleep(Duration::from_secs(5));
+    let lift = bench.lift(3);
+    println!("{lift:.1} dB");
+    assert!(lift > 8.0, "{lift:.1} dB");
+    // Another model goes on with the same voice.
+    bench.set_model(Model::Statistical);
+    sleep(Duration::from_secs(2));
+    let other = bench.lift(3);
+    println!("another model: {other:.1} dB");
+    assert!(other > 6.0, "{other:.1} dB");
+    bench.set_model(Model::Neural);
+    sleep(Duration::from_secs(2));
+
+    // The call ends, and the microphone is closed.
+    bench.set_watched(false);
+    bench.computer.room().used = false;
+    bench.until_open(&[]);
+    bench.computer.room().played.clear();
+    bench.computer.room().used = true;
+    bench.until("it is heard again", |_| {
+        !bench.computer.room().played.is_empty()
+    });
+    // It would take about as long as this until it is known anew.
+    let lift = bench.lift(1);
+    println!("in the next call: {lift:.1} dB");
+    assert!(lift > 8.0, "{lift:.1} dB");
+
+    bench.set_voice(false);
+    let state = bench.until("it is off", |state| !state.live.voice);
+    assert!(!state.choices().voice);
+    sleep(Duration::from_secs(1));
+    let lift = bench.lift(3);
+    println!("as it is: {lift:.1} dB");
+    assert!(lift < 3.0, "{lift:.1} dB");
 }
 
 #[test]

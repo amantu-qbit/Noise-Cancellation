@@ -5,7 +5,7 @@ use crate::everywhere::{default, Chosen, Defaults};
 use crate::microphone::VirtualMicrophone;
 use crate::sound::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::state::{Code, Device, Devices, Kind, Microphone, MicrophoneState, Problem};
-use quell::synth::{white_noise, Rng};
+use quell::synth::{rms, speech_like, white_noise, Rng};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -16,6 +16,15 @@ use std::time::Duration;
 pub const OURS: [&str; 2] = ["quell_sink", "quell_microphone"];
 /// Level of the noise that every microphone hears.
 pub const NOISE: f32 = 0.03;
+
+/// What a person says who speaks at [`SOFT`]. It begins anew after twenty seconds.
+static SPOKEN: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    let voice = speech_like(&mut Rng::new(5), 48_000, 960_000);
+    let level = SOFT / rms(&voice);
+    voice.iter().map(|sample| level * sample).collect()
+});
+/// Level of a person who speaks softly, or far from the microphone.
+pub const SOFT: f32 = 0.02;
 
 #[derive(Clone, Default)]
 pub struct Computer(Arc<Mutex<Room>>);
@@ -64,6 +73,8 @@ pub struct Quirks {
     pub stands: bool,
     /// It records the same noise at the same time as all others that do, and none of its own.
     pub shares: bool,
+    /// Somebody speaks into it, softly and without a pause.
+    pub speaks: bool,
 }
 
 impl Default for Quirks {
@@ -75,6 +86,7 @@ impl Default for Quirks {
             hangs: false,
             stands: false,
             shares: false,
+            speaks: false,
         }
     }
 }
@@ -373,12 +385,13 @@ impl Sound for Computer {
         let mut rng = Rng::new(1);
         let name = id.clone();
         Ok(self.run(id, quirks, lost, move |now, computer| {
-            let shares = computer.room().quirks(&name).shares;
+            let Quirks { shares, speaks, .. } = *computer.room().quirks(&name);
             let count = rate as usize / 100;
             let first = (now * rate as f64).round() as usize - count;
-            let sample = |i: usize| match shares {
-                true => SHARED[(first + i / channels) % SHARED.len()],
-                false => NOISE * rng.gaussian(),
+            let sample = |i: usize| match (shares, speaks) {
+                (true, _) => SHARED[(first + i / channels) % SHARED.len()],
+                (_, true) => SPOKEN[(first + i / channels) % SPOKEN.len()],
+                _ => NOISE * rng.gaussian(),
             };
             let block: Vec<f32> = (0..count * channels).map(sample).collect();
             capture.take(now, block.into_iter());

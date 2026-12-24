@@ -211,6 +211,7 @@ impl Controller {
             settings: Settings {
                 model: live.model,
                 limit_db: live.limit_db,
+                voice: live.voice,
             },
             _folder: folder.clone(),
         };

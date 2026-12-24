@@ -6,8 +6,9 @@
 //!
 //! Without a number it runs until the input ends (Ctrl-D). The options:
 //! `input=ID` and `output=ID` choose devices, `limit=DB`, `model=neural|statistical`,
-//! `echo=on|off`, `every=on` (make the microphone of Quell the default), `listen=on`, `trial=on` records and plays a trial first. With `meter=off` it is as
-//! if the window were closed: the microphone is open only while an app uses the one of Quell.
+//! `echo=on|off`, `voice=on|off`, `every=on` (make the microphone of Quell the default),
+//! `listen=on`, `trial=on` records and plays a trial first. With `meter=off` it is as if the window
+//! were closed: the microphone is open only while an app uses the one of Quell.
 
 use quell_audio::{Choices, Engine, Event, Meter, Model, Side, State, Status, TrialState};
 use std::io::Read;
@@ -30,6 +31,7 @@ fn main() {
             ("model", "neural") => choices.model = Model::Neural,
             ("model", "statistical") => choices.model = Model::Statistical,
             ("echo", value) => choices.echo = value == "on",
+            ("voice", value) => choices.voice = value == "on",
             ("every", value) => choices.every_app = value == "on",
             ("listen", value) => listen = value == "on",
             ("meter", value) => meter = value == "on",

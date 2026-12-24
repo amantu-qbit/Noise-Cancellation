@@ -315,6 +315,77 @@ fn a_reset_forgets_the_voice() {
     assert_eq!(first, second);
 }
 
+/// Another denoiser takes over, or the next call begins: the voice is at its
+/// level from the first word.
+#[test]
+fn what_was_learned_can_be_handed_on() {
+    let second = RATE as usize;
+    // Quiet, but no more than what the statistical model can make up for.
+    let voice = shelf(&talk(16, -27.0), 1200.0, -10.0, true);
+    let run = |denoiser: &mut Denoiser, sound: &[f32]| {
+        let mut out = vec![0.0; sound.len()];
+        let frames = sound.as_chunks::<160>().0.iter();
+        for (frame, out) in frames.zip(out.as_chunks_mut::<160>().0) {
+            denoiser.process_frame(frame, out);
+        }
+        out
+    };
+    for (from, to) in [
+        (Model::Neural, Model::Neural),
+        (Model::Neural, Model::Statistical),
+        (Model::Statistical, Model::Neural),
+    ] {
+        let mut first = Denoiser::new(better(from)).unwrap();
+        run(&mut first, &voice[..13 * second]);
+        let learned = first.voice();
+        let goes_on = run(&mut first, &voice[13 * second..]);
+        for learned in [learned.clone(), learned.from_earlier()] {
+            let mut next = Denoiser::new(better(to)).unwrap();
+            next.set_voice(&learned);
+            let out = run(&mut next, &voice[13 * second..]);
+            let anew = Denoiser::new(better(to)).unwrap();
+            let anew = run(&mut { anew }, &voice[13 * second..]);
+            // How far each second is from what the first one would have made.
+            let away = |x: &[f32], at: usize| {
+                let part = at * second..(at + 1) * second;
+                let level = (level(&x[part.clone()]) - level(&goes_on[part.clone()])).abs();
+                [level, apart(&x[part.clone()], &goes_on[part])]
+            };
+            let [handed, anew] = [&out, &anew].map(|x| [away(x, 0), away(x, 1)]);
+            println!("{from} to {to}: level and tone {handed:.1?}, anew {anew:.1?} dB");
+            assert!(handed[0][0] < 2.0 && handed[0][1] < 0.6 * anew[0][1]);
+            assert!(handed[1][0] < 1.0 && handed[1][1] < 1.2);
+        }
+        // Another rate, another meaning.
+        let config = Config::new(48_000).voice_enhancement(true);
+        let mut other = Denoiser::new(config).unwrap();
+        let before = format!("{other:?}");
+        other.set_voice(&first.voice());
+        assert_eq!(format!("{other:?}"), before);
+    }
+}
+
+/// In the next call somebody else speaks, much quieter.
+#[test]
+fn the_voice_of_an_earlier_call_may_be_another_one() {
+    let second = RATE as usize;
+    let mut first = Denoiser::new(better(Model::Neural)).unwrap();
+    let mut out = vec![0.0; 160];
+    for frame in talk(20, -16.0).as_chunks::<160>().0 {
+        first.process_frame(frame, &mut out);
+    }
+    let mut next = Denoiser::new(better(Model::Neural)).unwrap();
+    next.set_voice(&first.voice().from_earlier());
+    let mut heard = Vec::new();
+    for frame in talk(10, -36.0).as_chunks::<160>().0 {
+        next.process_frame(frame, &mut out);
+        heard.extend_from_slice(&out);
+    }
+    let heard = level(&heard[7 * second..]);
+    println!("{heard:.1} dB");
+    assert!((heard + 20.0).abs() < 4.0, "{heard:.1} dB");
+}
+
 /// With the opening of a recording at hand, the first word is as loud as the
 /// rest.
 #[test]

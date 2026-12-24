@@ -1,9 +1,8 @@
 //! A short recording to hear the difference.
 //!
 //! It is taken from the same thread that serves the other apps, before and after, so that what is
-//! heard is what others would hear. For the same reason its loudness is left alone: the engine
-//! does not change the level of a voice, and to raise one side would raise what it has left of the
-//! noise.
+//! heard is what others would hear. For the same reason nobody makes both sides equally loud here:
+//! whether the voice is brought to a better level is part of the difference.
 
 use crate::files::Peaks;
 use crate::player::{Frame, Tape};
