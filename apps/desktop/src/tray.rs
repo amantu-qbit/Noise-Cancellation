@@ -94,7 +94,7 @@ pub fn add(app: &mut App) -> tauri::Result<()> {
                 let on = shell.state().live.on;
                 shell.engine(|engine| engine.set_live(!on));
             }
-            "open" => window::show(app),
+            "open" => window::show_soon(app),
             QUIT => app.state::<Shell>().quit(),
             _ => {}
         })
@@ -106,7 +106,7 @@ pub fn add(app: &mut App) -> tauri::Result<()> {
             } = event
             {
                 if !cfg!(target_os = "macos") {
-                    window::show(icon.app_handle());
+                    window::show_soon(icon.app_handle());
                 }
             }
         })

@@ -72,7 +72,7 @@ fn main() {
                 app.state::<Shell>().close();
                 app.exit(0);
             } else {
-                window::show(app);
+                window::show_soon(app);
             }
         }))
         .plugin(tauri_plugin_autostart::init(
