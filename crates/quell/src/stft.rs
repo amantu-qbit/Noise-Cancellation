@@ -234,6 +234,13 @@ impl Stft {
         &self.plan
     }
 
+    /// What the last frame adds to the next hop of output. The window hides
+    /// little of its beginning.
+    #[inline(always)]
+    pub(crate) fn overlap(&self) -> &[f32] {
+        &self.history[self.plan.hop..]
+    }
+
     /// Forget all buffered audio.
     pub fn reset(&mut self) {
         self.history.fill(0.0);

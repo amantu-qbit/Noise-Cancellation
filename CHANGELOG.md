@@ -18,6 +18,12 @@ The first release with something to install.
 - **Echo cancellation.** Quell takes out what your loudspeakers play, wherever it can hear that signal:
   in the app, in `quell denoise --loudspeaker`, in the server with `?echo`, and in the Rust and C
   libraries with `play`.
+- **Voice enhancement.** Quell learns how your voice sounds through your microphone and makes it sound
+  better: a boomy, dull, thin or harsh tone comes closer to a natural one, quiet and loud voices come
+  to the same level, sharp s sounds are softened, and nothing clips. A good microphone stays almost as
+  it is. It adds no delay. Use `--voice` with `quell denoise` and `quell stream`, `?voice=true` with
+  the server, `voice_enhancement` in the Rust library and `quell_set_voice_enhancement` in the C
+  library.
 - Ready-made programs for Linux, macOS and Windows, and a container image of the server.
 
 ### Changed

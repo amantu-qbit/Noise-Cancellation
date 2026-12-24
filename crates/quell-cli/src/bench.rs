@@ -25,6 +25,7 @@ Options:
       --no-high-pass        Keep rumble below 50 Hz and constant offsets
   -e, --echo                Also remove the echo of a loudspeaker that plays
                             somebody talking all the time
+      --voice               Also make the voice sound better
       --portable            Do not use SIMD variants picked at run time
   -h, --help                Show this help
 ";
@@ -190,11 +191,16 @@ pub fn run(mut args: Args) -> Result<()> {
         (name, _) => name,
     };
     outln!(
-        "quell {} - {backend} - {} model{} - {rate} Hz, {hop} samples per 10 ms frame",
+        "quell {} - {backend} - {} model{}{} - {rate} Hz, {hop} samples per 10 ms frame",
         quell::VERSION,
         options.model,
         if options.echo {
             " and echo cancellation"
+        } else {
+            ""
+        },
+        if options.voice {
+            " and voice enhancement"
         } else {
             ""
         },

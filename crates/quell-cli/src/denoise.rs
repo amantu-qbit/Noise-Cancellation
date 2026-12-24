@@ -31,6 +31,9 @@ Options:
   -e, --echo                The last channel of the input is what the
                             loudspeaker played; its echo is removed from the
                             others, and the output has one channel less
+      --voice               Make the voice sound better, whatever microphone it
+                            comes through: natural tone, even level, no sharp
+                            s, no sample above -1 dBFS
       --prime <seconds>     Learn the noise from this much of the opening
                             before cleaning it [default: 3 for a file, 0 for
                             standard input]
@@ -46,6 +49,10 @@ the opening of a recording at hand, the noise is learned from it first, so
 speech in the very first second is kept as well. Output then starts only
 after that much input has arrived, which is why a pipe is not primed unless
 asked.
+
+With '--voice', all channels get the same gains at the same time, so that
+nobody moves in a stereo recording. Where each channel holds another voice,
+clean them one by one instead.
 
 The two recordings of '--loudspeaker' have the same sample rate and begin at
 about the same moment: the echo may come up to a second later than the signal
@@ -68,6 +75,8 @@ pub struct EngineOptions {
     pub high_pass: bool,
     /// Whether the last channel is that of the loudspeaker.
     pub echo: bool,
+    /// Whether to improve the voice.
+    pub voice: bool,
 }
 
 impl Default for EngineOptions {
@@ -77,6 +86,7 @@ impl Default for EngineOptions {
             attenuation_db: None,
             high_pass: true,
             echo: false,
+            voice: false,
         }
     }
 }
@@ -88,6 +98,7 @@ impl EngineOptions {
             "-m" | "--model" => self.model = args.parse(arg)?,
             "-a" | "--attenuation" => self.attenuation_db = Some(args.parse(arg)?),
             "--no-high-pass" => self.high_pass = false,
+            "--voice" => self.voice = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -100,6 +111,7 @@ impl EngineOptions {
             attenuation_limit_db: self.attenuation_db,
             high_pass: self.high_pass,
             echo_cancellation: self.echo,
+            voice_enhancement: self.voice,
         }
     }
 

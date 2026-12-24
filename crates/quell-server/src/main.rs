@@ -61,14 +61,19 @@ ENDPOINTS:
                    [&format=s16le|f32le|mulaw|alaw]
                    [&model=neural|statistical][&attenuation_db=60]
                    [&high_pass=true][&vad=100][&echo=false]
+                   [&voice=false]
          WebSocket. Send raw PCM in binary messages; cleaned PCM comes back
          20 ms later, or 10 ms with the statistical model. With echo=true the
          last channel is what the loudspeaker plays: its echo is removed from
          the others, and only they come back. The echo may come up to 1.2
          seconds after what it stems from, but not before it: send what is
-         played no later than the microphone hears it.
+         played no later than the microphone hears it. With voice=true the
+         voice is made to sound better, whatever microphone it comes through:
+         natural tone, even level, no sharp s. All channels are treated
+         alike, so open a stream for each voice.
     POST /v1/denoise[?model=neural|statistical][&attenuation_db=60]
                     [&high_pass=true][&prime=3][&echo=false]
+                    [&voice=false]
          Upload a WAV file (or raw PCM with sample_rate, channels and format
          in the query); the cleaned audio is the response. The noise is first
          learned from the opening 'prime' seconds, so the response starts

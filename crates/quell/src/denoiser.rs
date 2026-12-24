@@ -4,8 +4,9 @@ use crate::echo::{EchoCanceller, Hints, Residual, Task, Through};
 use crate::fastmath::db_to_amplitude;
 use crate::neural::{self, NeuralSuppressor};
 use crate::pcm;
-use crate::spectral::{self, sum, StatSuppressor};
+use crate::spectral::{self, sum, sum_by, StatSuppressor};
 use crate::stft::{self, Plan, Stft};
+use crate::voice::{self, Heard, Peaks, Voice};
 use crate::Error;
 use std::sync::OnceLock;
 
@@ -141,6 +142,32 @@ pub struct Config {
     /// a voice than the other one, so turn this on only where a loudspeaker
     /// can be heard.
     pub echo_cancellation: bool,
+    /// Make the voice sound better, whatever microphone it comes through. The
+    /// denoiser learns how this voice sounds while somebody speaks, and
+    ///
+    /// * corrects its tone: a boomy, muffled, thin or harsh one comes closer
+    ///   to what voices naturally sound like, by up to 8 dB in each band. A
+    ///   good microphone stays almost as it is, and so does whispering;
+    /// * brings it to a comfortable level, -20 dBFS while somebody speaks, by
+    ///   up to 18 dB more or 12 dB less, and soft syllables a little closer
+    ///   to loud ones. With the statistical model it is 10 dB more at the
+    ///   most, because that takes typing for speech;
+    /// * softens sharp s sounds;
+    /// * keeps every sample 1 dB below full scale.
+    ///
+    /// The level is right after about three seconds of speech, the tone after
+    /// about ten. Output comes no later than without this.
+    ///
+    /// In a pause, nothing is lifted. Others in the room are lifted only if
+    /// they come close to the level of this voice, or if they talk for more
+    /// than some ten seconds while it is silent: then they cannot be told from
+    /// the same voice through a microphone that has become much quieter. So
+    /// call [`Denoiser::reset`] after a change of microphone, and it need not
+    /// wait for that.
+    ///
+    /// This is made for one voice per stream. Several people at one
+    /// microphone share one correction.
+    pub voice_enhancement: bool,
 }
 
 impl Config {
@@ -152,6 +179,7 @@ impl Config {
             attenuation_limit_db: None,
             high_pass: true,
             echo_cancellation: false,
+            voice_enhancement: false,
         }
     }
 
@@ -176,6 +204,12 @@ impl Config {
     /// Enable or disable echo cancellation.
     pub fn echo_cancellation(mut self, on: bool) -> Self {
         self.echo_cancellation = on;
+        self
+    }
+
+    /// Enable or disable voice enhancement.
+    pub fn voice_enhancement(mut self, on: bool) -> Self {
+        self.voice_enhancement = on;
         self
     }
 
@@ -331,6 +365,11 @@ pub struct Denoiser {
     /// Works on the microphone before anything else does.
     echo: Option<Box<Echo>>,
     suppressor: Suppressor,
+    /// Works on what the suppressor lets through.
+    pub(crate) voice: Voice,
+    /// See [`link_voice`](Self::link_voice).
+    linked: bool,
+    pub(crate) heard: Heard,
     /// Scratch memory of a stream whose frames are too large for the stack;
     /// empty otherwise.
     scratch: Box<[f32]>,
@@ -354,6 +393,13 @@ impl Denoiser {
             echo: config
                 .echo_cancellation
                 .then(|| Box::new(Echo::new(plan.clone()))),
+            voice: Voice::new(
+                &plan,
+                config.voice_enhancement,
+                config.model == Model::Neural,
+            ),
+            linked: false,
+            heard: Heard::NOTHING,
             stft: Stft::new(plan),
             suppressor: match config.model {
                 Model::Neural => {
@@ -453,6 +499,25 @@ impl Denoiser {
         }
     }
 
+    /// Turn voice enhancement on or off while running; it fades in or out
+    /// within 100 ms. What has been learned about the voice is kept. This may
+    /// be called on a real-time audio thread.
+    pub fn set_voice_enhancement(&mut self, on: bool) {
+        self.config.voice_enhancement = on;
+        self.voice.turn(on);
+    }
+
+    /// Several channels are to be treated alike, so somebody else is going to
+    /// combine what is `heard` in each of them, and to limit the peaks.
+    pub(crate) fn link_voice(&mut self) {
+        self.linked = true;
+    }
+
+    /// Raise `peaks` to those of the frame that has just come out.
+    pub(crate) fn look(&self, frame: &[f32], peaks: &mut Peaks) {
+        voice::look(frame, self.stft.overlap(), peaks);
+    }
+
     /// Run the portable code path even when a faster one is available.
     /// For tests and benchmarks.
     #[doc(hidden)]
@@ -477,6 +542,8 @@ impl Denoiser {
             Suppressor::Neural(net) => net.reset(),
             Suppressor::Statistical(stat) => stat.reset(),
         }
+        self.voice.reset(self.stft.plan());
+        self.heard = Heard::NOTHING;
         self.priming = false;
     }
 
@@ -569,6 +636,7 @@ impl Denoiser {
                 echo.canceller.forget_audio();
                 echo.through = Through::ALL;
             }
+            self.voice.settle();
         }
         primed
     }
@@ -786,6 +854,28 @@ impl Denoiser {
                 }
             }
         };
+        let active = self.voice.active();
+        if active {
+            // Is this the voice of this side, or could it be what is left of
+            // an echo? Only the network can tell.
+            let own = match (heard, &self.echo) {
+                (true, Some(echo)) => {
+                    let mine = sum_by(re, im, |re, im| re * re + im * im);
+                    mine > sum(&echo.hints.echo)
+                }
+                _ => true,
+            };
+            let speech = match &self.suppressor {
+                Suppressor::Statistical(_) if !own => 0.0,
+                _ => speech_probability,
+            };
+            let heard = self.voice.measure(power, re, im, speech, own);
+            if self.linked {
+                self.heard = heard;
+            } else {
+                self.voice.follow(&heard);
+            }
+        }
         let (output, pcm_output): (&mut [f32], Option<&mut [i16]>) = match io {
             Io::Separate(_, output) => (output, None),
             Io::InPlace(frame) => (frame, None),
@@ -799,7 +889,17 @@ impl Denoiser {
             }
         }
 
+        if active {
+            self.voice.shape(re, im);
+        }
         self.stft.synthesize(re, im, output, transform);
+        if active && !self.linked {
+            let mut peaks = Peaks::default();
+            voice::look(output, self.stft.overlap(), &mut peaks);
+            if let Some(course) = self.voice.course(&peaks) {
+                course.apply(output);
+            }
+        }
         if let Some(pcm_output) = pcm_output {
             pcm::f32_to_i16(output, pcm_output);
         }

@@ -118,6 +118,8 @@ pub struct EngineParams {
     /// The last channel is what a loudspeaker plays: take its echo out of
     /// the others, which are all that comes back.
     pub echo: bool,
+    /// Make the voice sound better, in all channels alike.
+    pub voice: bool,
 }
 
 impl EngineParams {
@@ -137,11 +139,13 @@ impl EngineParams {
         check_attenuation(attenuation_db)?;
         let high_pass = query.flag(&["high_pass"])?.unwrap_or(true);
         let echo = query.flag(&["echo"])?.unwrap_or(false);
+        let voice = query.flag(&["voice"])?.unwrap_or(false);
         Ok(Self {
             model,
             attenuation_db,
             high_pass,
             echo,
+            voice,
         })
     }
 
@@ -167,7 +171,8 @@ impl EngineParams {
         let config = quell::Config::new(sample_rate)
             .model(self.model)
             .attenuation_limit_db(self.attenuation_db)
-            .high_pass(self.high_pass);
+            .high_pass(self.high_pass)
+            .voice_enhancement(self.voice);
         if self.echo {
             MultiChannelDenoiser::with_loudspeaker(config, channels, alignment)
         } else {
@@ -431,6 +436,7 @@ mod tests {
         assert_eq!(p.engine.attenuation_db, 60.0);
         assert!(p.engine.high_pass);
         assert!(!p.engine.echo);
+        assert!(!p.engine.voice);
         assert_eq!(p.vad_frames, 0);
 
         let query = "sample_rate=16000&model=statistical";
@@ -456,10 +462,13 @@ mod tests {
         let query = "sample_rate=16000&channels=2&echo=true";
         let p = StreamParams::parse(Some(query), &limits()).unwrap();
         assert!(p.engine.echo);
+        let p = StreamParams::parse(Some("sample_rate=16000&voice=true"), &limits()).unwrap();
+        assert!(p.engine.voice);
 
         let code = |q: &str| StreamParams::parse(Some(q), &limits()).unwrap_err().code;
         assert_eq!(code("sample_rate=16000&echo=true"), "bad_channels");
         assert_eq!(code("sample_rate=16000&echo=loud"), "bad_parameter");
+        assert_eq!(code("sample_rate=16000&voice=deep"), "bad_parameter");
         assert_eq!(code(""), "missing_parameter");
         assert_eq!(code("channels=2"), "missing_parameter");
         assert_eq!(code("sample_rate=22050"), "unsupported_sample_rate");
@@ -517,7 +526,7 @@ mod tests {
         let p = BatchParams::parse(Some("sample_rate=8000&format=s16le"), &limits()).unwrap();
         assert_eq!(p.raw.unwrap().sample_rate, 8000);
         // How many channels a WAV file has is not known yet.
-        assert!(BatchParams::parse(Some("echo=1"), &limits()).is_ok());
+        assert!(BatchParams::parse(Some("echo=1&voice=1"), &limits()).is_ok());
         assert_eq!(
             BatchParams::parse(Some("sample_rate=8000&echo=1"), &limits())
                 .unwrap_err()
