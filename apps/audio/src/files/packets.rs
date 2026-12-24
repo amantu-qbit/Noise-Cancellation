@@ -21,6 +21,13 @@ use symphonia::core::units::Timestamp;
 
 /// Errors in a row after which the rest of a file is given up.
 pub const PATIENCE: usize = 100_000;
+/// How often the reader of a Matroska file has to say that this is the end. It says so as well if
+/// a single block ends too soon, and then it goes on behind that.
+const ENDS: usize = 100;
+/// What files say if nobody knows how long they are.
+const UNKNOWN: [u64; 2] = [u32::MAX as u64, u64::MAX];
+/// Bytes that a packet of AAC has for each channel, at most.
+const AAC: u64 = 768;
 /// Events that are read ahead. For Ogg files, they are more than there are packets on a page.
 const AHEAD: usize = 2;
 const PAGE: usize = 256;
@@ -274,7 +281,7 @@ impl Packets {
 
     /// Read the next event.
     fn fetch(&mut self) -> io::Result<Next> {
-        let (mut hurt, mut errors) = (std::mem::take(&mut self.hurt), 0);
+        let (mut hurt, mut errors, mut ends) = (std::mem::take(&mut self.hurt), 0, 0);
         while errors < PATIENCE {
             let error = match careful(|| self.reader.next_packet()) {
                 Ok(Some(packet)) => {
@@ -289,7 +296,7 @@ impl Packets {
                     };
                     let stamp = Some(packet.pts.get());
                     if self.behind.is_some() && stamp <= self.behind {
-                        (hurt, errors) = (false, 0);
+                        (hurt, errors, ends) = (false, 0, 0);
                         continue;
                     }
                     let is_flac = self.format() == FORMAT_ID_FLAC;
@@ -302,7 +309,7 @@ impl Packets {
                         }
                     }
                     let (packet, is_late) = self.place(packet, gap)?;
-                    return Ok((Event::Packet(packet), hurt || is_late));
+                    return Ok((Event::Packet(packet), hurt || is_late || ends > 0));
                 }
                 Ok(None) => return self.turn(hurt),
                 Err(Error::ResetRequired) => {
@@ -313,7 +320,7 @@ impl Packets {
                 }
                 Err(error) => error,
             };
-            let ends = match &error {
+            let is_end = match &error {
                 // The disk has failed, or whatever the file is on.
                 Error::IoError(error) if error.raw_os_error().is_some() => {
                     return Err(io::Error::from_raw_os_error(
@@ -327,10 +334,14 @@ impl Packets {
                 _ => false,
             };
             if self.search()? {
-                (hurt, errors) = (false, 0);
+                (hurt, errors, ends) = (false, 0, 0);
                 continue;
             }
-            if ends || self.next_page()?.is_some() {
+            if is_end && self.format() == FORMAT_ID_MKV && ends < ENDS {
+                ends += 1;
+                continue;
+            }
+            if is_end || self.next_page()?.is_some() {
                 return self.turn(hurt);
             }
             hurt = true;
@@ -427,27 +438,26 @@ impl Packets {
             self.streams = streams.filter(|_| is_known).collect();
         }
         let media = self.reader.media_info();
-        // Chrome writes the length of a track in MP4 files in the unit of the whole file.
-        if let Some(track) = self
-            .track
-            .as_mut()
-            .filter(|track| track.time_base != media.time_base)
-        {
-            if track.num_frames == media.duration.map(|duration| duration.get()) {
+        let is_known = |length: &u64| !UNKNOWN.contains(length);
+        let length = media.duration.map(|duration| duration.get());
+        if let Some(track) = &mut self.track {
+            // Chrome writes the length of a track in MP4 files in the unit of the whole file.
+            let is_other = track.time_base != media.time_base && track.num_frames == length;
+            track.num_frames = track.num_frames.filter(is_known);
+            track.duration = track.duration.filter(|duration| is_known(&duration.get()));
+            if is_other {
                 (track.num_frames, track.duration) = (None, None);
             }
         }
         let unit = media.time_base.filter(|_| self.reader.tracks().len() == 1);
         let unit = unit.map(|unit| unit.numer.get() as f64 / unit.denom.get() as f64);
+        let length = length.filter(is_known).zip(unit);
         Ok(Box::new(About {
             file: self.views.len() - 1,
             part: self.part,
             format,
             track: self.track.clone(),
-            end: media
-                .duration
-                .zip(unit)
-                .map(|(end, unit)| end.get() as f64 * unit),
+            end: length.map(|(end, unit)| end as f64 * unit),
             is_cut: self.views.last().is_some_and(|view| view.is_cut),
             has_more: self.views.last().is_some_and(|view| view.has_more),
         }))
@@ -456,12 +466,20 @@ impl Packets {
     /// What follows the packets of the present file from its beginning, if that is of use.
     fn trail(&self) -> io::Result<Option<Trail>> {
         let view = self.view();
+        let mut longest = u64::MAX;
         let begin = match self.format() {
-            FORMAT_ID_MP1 | FORMAT_ID_MP2 | FORMAT_ID_MP3 | FORMAT_ID_ADTS => view.begin,
+            FORMAT_ID_MP1 | FORMAT_ID_MP2 | FORMAT_ID_MP3 => view.begin,
+            FORMAT_ID_ADTS => {
+                let track = self.track.as_ref();
+                let about = track.and_then(|track| track.codec_params.as_ref()?.audio());
+                let channels = about.and_then(|about| about.channels.as_ref());
+                longest = AAC * channels.map_or(2, |all| all.count()) as u64;
+                view.begin
+            }
             FORMAT_ID_FLAC => flac::packets(&self.path, &view)?,
             _ => return Ok(None),
         };
-        Trail::open(&self.path, begin).map(Some)
+        Trail::open(&self.path, begin, longest).map(Some)
     }
 
     /// The page in an Ogg file with which the next recording begins, if the reader has met it.

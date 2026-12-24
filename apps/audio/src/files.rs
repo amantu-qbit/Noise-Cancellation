@@ -1,5 +1,6 @@
 //! Files that are cleaned.
 
+mod boxes;
 mod chunks;
 mod clean;
 mod convert;
@@ -18,6 +19,7 @@ mod pair;
 mod part;
 mod peaks;
 mod pieces;
+mod sizes;
 mod source;
 mod trail;
 

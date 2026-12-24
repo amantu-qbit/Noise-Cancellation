@@ -1,9 +1,11 @@
 //! Tests with files that are damaged, were cut off or never finished, or were joined.
 
+use super::source::Source;
 use super::tests::{decode, place, sounds, tone};
-use super::{Decoder, Failure};
+use super::{chunks, Decoder, Failure};
 use quell::synth::{white_noise, Rng};
 use quell::wav::{self, WavSpec};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const SILENT: Option<&str> = Some("Some parts of this file were damaged and are silent.");
@@ -164,11 +166,12 @@ fn a_piece_keeps_its_time_when_another_one_is_lost() {
     for (place, count, told) in [
         (table, 40, SILENT),
         (table - 100, 300, SILENT),
-        // A single bit in the size of the table, in its name, or in those of what is in it.
+        // A single bit in the size of the table, or in the names of what is in it.
         (table + 2, 0, SILENT),
-        (table + 4, 0, SILENT),
         (table + 28, 0, SILENT),
         (table + 92, 0, SILENT),
+        // In what the table says about itself.
+        (table + 43, 0, SILENT),
         // In the size of the sound, or in its name. The table knows better.
         (sound + 2, 0, None),
         (sound + 4, 0, None),
@@ -186,27 +189,172 @@ fn a_piece_keeps_its_time_when_another_one_is_lost() {
 }
 
 #[test]
+fn a_piece_is_heard_although_it_says_something_wrong() {
+    let folder = place("wrong");
+    let sound = |place: usize, bits| {
+        let path = changed(&folder, "pieces.m4a", |bytes| {
+            // The last piece, which tells how long each of its packets is, comes once more behind
+            // the end, right after itself.
+            let mut piece = bytes[5787..6615].to_vec();
+            assert_eq!(piece[84..88], 36864u32.to_be_bytes());
+            piece[84..88].copy_from_slice(&46080u32.to_be_bytes());
+            bytes.extend(piece);
+            bytes[place] ^= bits;
+        });
+        let (decoder, sides) = decode(&path);
+        assert_eq!(decoder.harm(), None, "{place}");
+        sides
+    };
+    let before = sound(0, 0);
+    assert_eq!(before[0].len(), 54 * 1024);
+    for (place, bits) in [
+        // The name of the first table, which becomes another one that there is, and that of the
+        // third one, and the number of its track.
+        (683, 0x10),
+        (2724, 1),
+        (2767, 1),
+        // How long its packets are, all of them, and when it begins, too late or too early.
+        (2777, 1),
+        (2805, 1),
+        (2806, 0x40),
+        // The time of the second one, which is too early, and its packets seem to have no length.
+        (932, 0x20),
+        (904, 4),
+        // How long a single packet of the fifth one is.
+        (5912, 1),
+        // From where the first one counts its places, and how far away the sound is.
+        (730, 1),
+        (782, 1),
+        // The size of all packets in the first one, and of a single one in the second.
+        (738, 1),
+        (967, 1),
+        (968, 8),
+    ] {
+        assert!(before == sound(place, bits), "{place}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Let the packets of `tones.m4a` lie in five chunks instead of a single one.
+fn split(bytes: &mut Vec<u8>) {
+    let number = |bytes: &[u8], place: usize| {
+        let bytes = bytes[place..place + 4].try_into().unwrap();
+        u32::from_be_bytes(bytes)
+    };
+    // Nine of the 45 packets are in each.
+    assert_eq!(
+        [7508, 7532, 7728].map(|place| number(bytes, place)),
+        [45, 45, 1]
+    );
+    bytes[7511] = 9;
+    bytes[7731] = 5;
+    let mut starts = Vec::new();
+    let mut start = number(bytes, 7732);
+    for packet in 0..36 {
+        start += number(bytes, 7536 + 4 * packet);
+        if packet % 9 == 8 {
+            starts.extend(start.to_be_bytes());
+        }
+    }
+    bytes.splice(7736..7736, starts);
+    // Everything that this is in gets longer.
+    for place in [6945, 7061, 7197, 7282, 7342, 7716] {
+        let size = number(bytes, place) + 16;
+        bytes[place..place + 4].copy_from_slice(&size.to_be_bytes());
+    }
+}
+
+#[test]
+fn a_single_number_of_a_table_does_no_harm() {
+    let folder = place("table");
+    let name = "tones.m4a";
+    let (_, before) = decode(&sounds().join(name));
+    // The size of the packet with this number, and the place of the third chunk.
+    let size = |packet: usize| 7536 + 4 * packet;
+    let chunk = 7732 + 4 * 2;
+    for (is_split, place, bits) in [
+        (true, 0, 0),
+        // The packet is too long, but not the longest one, or too long for the file.
+        (false, size(20) + 2, 1),
+        (false, size(20), 8),
+        (true, size(20) + 2, 1),
+        (true, size(20), 8),
+        // The only chunk begins too late, or behind the end.
+        (false, 7734, 1),
+        (false, 7732, 1),
+        // One of several chunks begins behind the next one, too late, or too early.
+        (true, chunk + 2, 0x10),
+        (true, chunk + 2, 4),
+        (true, chunk + 2, 8),
+    ] {
+        let mut whole = Vec::new();
+        let path = changed(&folder, name, |bytes| {
+            if is_split {
+                split(bytes);
+            }
+            whole.clone_from(bytes);
+            bytes[place] ^= bits;
+        });
+        let (decoder, after) = decode(&path);
+        assert_eq!(decoder.harm(), None, "{is_split}, {place}, {bits}");
+        assert!(before == after, "{is_split}, {place}, {bits}");
+        // Whoever goes to a packet directly needs the right number as well.
+        let view = chunks::view(&path, 0).unwrap();
+        let mut seen = Vec::new();
+        let mut source = Source::open(&path, view, Default::default()).unwrap();
+        source.read_to_end(&mut seen).unwrap();
+        assert!(whole == seen, "{is_split}, {place}, {bits}");
+    }
+    // The sizes of five packets are lost.
+    for (is_split, is_blank) in [(false, false), (false, true), (true, false), (true, true)] {
+        let path = changed(&folder, name, |bytes| {
+            if is_split {
+                split(bytes);
+            }
+            match is_blank {
+                true => bytes[size(19)..size(24)].fill(0),
+                false => scratch(bytes, size(19), 20),
+            }
+        });
+        let (decoder, after) = decode(&path);
+        assert_eq!(decoder.harm(), SILENT, "{is_split}, {is_blank}");
+        assert_eq!(before[0].len(), after[0].len(), "{is_split}, {is_blank}");
+        assert!(before[0][..19 * 1024] == after[0][..19 * 1024]);
+        // The decoder makes up some noise of its own.
+        let (worst, _) = apart(&before[0], &after[0], 25 * 1024, 0);
+        assert!(worst < 5e-3, "{is_split}, {is_blank}: off by {worst}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_single_bit_does_not_hide_a_cluster() {
     let folder = place("bits");
     // The only one there is, and the second of three that do not say how long they are, like those
     // of a browser that is still recording.
-    for (name, clusters, hurt) in [
-        ("voice.webm", vec![], 438),
-        ("tones.webm", vec![391, 1738, 5132], 1738),
+    for (name, clusters, hurt, time) in [
+        ("voice.webm", vec![], 438, 6),
+        ("tones.webm", vec![5132, 1738, 391], 1744, 12),
     ] {
         let (_, before) = decode(&sounds().join(name));
         // In its name, its size, the name of its time, and the size of that.
-        for place in 0..8 {
+        let bits = (0..time + 2).map(|place| (place, 0x10));
+        // The time gets another name that there is, it has no bytes, or it is much too late.
+        let more = [(time, 0x40), (time + 1, 0x02), (time + 2, 0x02)];
+        let more = more.iter().take(if clusters.is_empty() { 1 } else { 3 });
+        for (place, bit) in bits.chain(more.copied()) {
             let path = changed(&folder, name, |bytes| {
                 for cluster in &clusters {
-                    bytes[cluster + 4..cluster + 6].copy_from_slice(&[0x7F, 0xFF]);
+                    let unknown = [1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+                    bytes.splice(cluster + 4..cluster + 6, unknown);
                 }
                 assert_eq!(bytes[hurt..][..4], [0x1F, 0x43, 0xB6, 0x75]);
-                bytes[hurt + place] ^= 0x10;
+                assert_eq!(bytes[hurt + time], 0xE7);
+                bytes[hurt + place] ^= bit;
             });
             let (decoder, after) = decode(&path);
-            assert_eq!(decoder.harm(), None, "{name}, {place}");
-            assert!(before == after, "{name}, {place}");
+            assert_eq!(decoder.harm(), None, "{name}, {place}, {bit}");
+            assert!(before == after, "{name}, {place}, {bit}");
         }
     }
     std::fs::remove_dir_all(folder).unwrap();
@@ -232,6 +380,33 @@ fn delay(bytes: &mut [u8], late: impl Fn(usize) -> u16) -> Vec<usize> {
         packets.push(packet);
         place += 1 + width + size;
     }
+}
+
+#[test]
+fn what_follows_a_packet_that_is_wrong_is_heard() {
+    let folder = place("wrong-packet");
+    for (name, place, bits, told) in [
+        // This block says that it holds several packets.
+        ("tones.webm", 1754, 2, SILENT),
+        // This packet says that it has 2048 bytes more, so that it takes ten others with it. How
+        // many they are is a guess.
+        ("tones.aac", 3483, 1, MISSING),
+    ] {
+        let path = changed(&folder, name, |bytes| *bytes = bytes.repeat(2));
+        let (_, before) = decode(&path);
+        let path = changed(&folder, name, |bytes| {
+            *bytes = bytes.repeat(2);
+            bytes[place] ^= bits;
+        });
+        let (decoder, after) = decode(&path);
+        assert_eq!(decoder.harm(), told, "{name}");
+        if told == SILENT {
+            assert!(before[0][60_000..] == after[0][60_000..], "{name}");
+        } else {
+            assert!(after[0].len() > before[0].len() * 85 / 100, "{name}");
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
@@ -464,6 +639,18 @@ fn files_that_nobody_has_finished_are_read() {
             "{all:x} {data:x}"
         );
     }
+    // The highest number says that nobody knows how long this one is.
+    let path = changed(&folder, "pieces.m4a", |bytes| {
+        for place in [64, 280] {
+            assert_eq!(bytes[place..place + 4], [0; 4]);
+            bytes[place..place + 4].fill(0xFF);
+        }
+    });
+    let (decoder, sides) = decode(&path);
+    let (_, before) = decode(&sounds().join("pieces.m4a"));
+    assert_eq!(decoder.harm(), None);
+    assert!(before == sides);
+    let path = folder.join("sound.wav");
     // An end that is really missing is worth a word, a few bytes are not.
     for (missing, told) in [(10_000, SHORT), (30, None)] {
         std::fs::write(&path, &whole[..whole.len() - missing]).unwrap();

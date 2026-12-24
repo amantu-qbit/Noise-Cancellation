@@ -375,7 +375,8 @@ impl Part {
 
     /// Decode a packet into `samples`. Returns the rate and the number of channels.
     fn turn(&mut self, packet: &Packet) -> Option<(u32, usize)> {
-        let decoder = self.decoder.as_mut()?;
+        // Some decoders take a packet without bytes for silence.
+        let decoder = self.decoder.as_mut().filter(|_| !packet.data.is_empty())?;
         let sound = careful(|| decoder.decode(packet)).ok()?;
         let form = (sound.spec().rate(), sound.spec().channels().count());
         sound.copy_to_vec_interleaved(&mut self.samples);

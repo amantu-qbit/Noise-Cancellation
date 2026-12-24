@@ -3,8 +3,8 @@
 //! If such a file was cut off, or whoever wrote it was stopped, some of the sizes are wrong, and
 //! the readers of Symphonia give up. Here they are corrected.
 
-use super::pieces;
 use super::source::{Patch, View, Window};
+use super::{pieces, sizes};
 use std::io;
 use std::path::Path;
 
@@ -48,6 +48,8 @@ pub fn view(path: &Path, begin: u64) -> io::Result<View> {
             Kind::Caf => 8,
             Kind::Mp4 => 0,
         };
+    // Where MP4 files tell of their packets, and where these are.
+    let (mut tables, mut sounds) = (None, Vec::new());
     while let Some(chunk) = kind.chunk(&mut file, place)? {
         if place > begin && Kind::at(&mut file, place)? == Some(kind) {
             view.end = Some(place);
@@ -62,6 +64,7 @@ pub fn view(path: &Path, begin: u64) -> io::Result<View> {
             if let Some(view) = pieces::view(&mut file, begin, chunk.begin..next)? {
                 return Ok(view);
             }
+            tables = Some(chunk.begin..next);
         }
         let is_sound = [b"data", b"SSND", b"mdat"].contains(&&chunk.name);
         // If nothing seems to be in it, it may never have been finished. Another one that follows
@@ -70,6 +73,9 @@ pub fn view(path: &Path, begin: u64) -> io::Result<View> {
             let next = kind.chunk(&mut file, next)?;
             next.is_none_or(|next| next.count > Some(left))
         };
+        if chunk.name == *b"mdat" {
+            sounds.push(chunk.begin..next);
+        }
         if count > left || is_open {
             chunk.cut(kind, file.size(), &mut view);
             view.is_cut &= is_sound;
@@ -80,6 +86,15 @@ pub fn view(path: &Path, begin: u64) -> io::Result<View> {
         if matches!(kind, Kind::Wave | Kind::Aiff) {
             place += count % 2;
         }
+    }
+    if let Some(tables) = tables {
+        let is_lost = view.end.is_none() && place < file.size();
+        if let Some(last) = sounds.last_mut().filter(|_| is_lost) {
+            // Nothing follows that makes sense, so that its size is not to be trusted.
+            last.end = last.end.max(file.size());
+        }
+        sizes::tables(&mut file, tables, &sounds, &mut view)?;
+        view.patches.sort_by_key(|patch| patch.place);
     }
     let is_more = file.size().saturating_sub(place) > SLACK && !file.is_blank(place)?;
     view.has_more = view.end.is_none() && is_more;

@@ -122,7 +122,9 @@ struct Damage {
     begin: u64,
     /// Whether it is in a cluster, where the reader can be made to notice it.
     is_inside: bool,
-    /// The time of the cluster that has begun there, if one has.
+    /// Whether a cluster has begun there, outside of another one, whose time comes next.
+    is_front: bool,
+    /// The time of the cluster that has begun there, if that is lost as well.
     time: Option<i64>,
 }
 
@@ -144,6 +146,10 @@ struct Clock {
     /// The damage in which the present cluster has begun, the time of the one before, and that of
     /// its first block if nothing is missing. What is right is known when the next one begins.
     unknown: Option<(usize, i64, i64)>,
+    /// Where the time of the present cluster is written, and in how many bytes. The same with that
+    /// time, if there is a gap in front of the cluster.
+    written: (u64, usize),
+    late: Option<((u64, usize), i64)>,
 }
 
 /// What a reader has to see of the file that begins at `begin`, so that it finds everything that
@@ -188,6 +194,7 @@ pub fn view(path: &Path, begin: u64, track: Option<u32>) -> io::Result<View> {
                 // If the chain goes on before that, the block has said that it is too long.
                 begin: if sure < to { sure } else { from },
                 is_inside: is_open,
+                is_front: false,
                 time: None,
             });
             clock.is_lost = true;
@@ -218,16 +225,42 @@ pub fn view(path: &Path, begin: u64, track: Option<u32>) -> io::Result<View> {
                 (is_open, end) = (true, element.size.map(|size| next.saturating_add(size)));
                 (clock.is_new, clock.is_apart, cluster) = (true, false, Some(place));
             }
-            TIME => {
+            TIME if next > inside => {
                 cluster = None;
+                if let Some(damage) = damages.last_mut().filter(|_| clock.is_lost) {
+                    // The cluster has begun right before that, and nothing else has to be lost.
+                    damage.is_front = !is_open;
+                    if !damage.is_long() {
+                        (damage.from, damage.is_inside) = (damage.begin, false);
+                    }
+                    (is_open, clock.is_new, clock.is_lost) = (true, true, false);
+                }
                 let bytes = file.at(inside, (next - inside).min(8) as usize)?;
                 clock.cluster = bytes.iter().fold(0, |sum, &byte| sum << 8 | byte as i64);
+                clock.written = (inside, bytes.len());
             }
             BLOCK | GROUP => {
                 block = Some(place);
+                if let Some(from) = cluster.take() {
+                    // Its time has become something else.
+                    patches.retain(|patch| patch.place < from);
+                    damages.push(Damage {
+                        from,
+                        to: place,
+                        begin: from,
+                        is_inside: false,
+                        is_front: false,
+                        time: None,
+                    });
+                    (is_open, clock.is_new, clock.is_lost) = (false, false, true);
+                }
                 let stamp = stamp(file.at(inside, 24)?, element.id == GROUP);
                 let stamp = stamp.filter(|(number, _)| track.is_none_or(|track| track == *number));
                 if let Some((_, time)) = stamp {
+                    if let Some(patch) = track.and_then(|_| clock.correct(time as i64)) {
+                        patches.push(patch);
+                        is_right = false;
+                    }
                     let delays = &mut view.delays;
                     is_open |= clock.follow(time as i64, is_open, &mut damages, delays);
                 }
@@ -248,6 +281,24 @@ pub fn view(path: &Path, begin: u64, track: Option<u32>) -> io::Result<View> {
 }
 
 impl Clock {
+    /// Time never goes back. If a cluster, with its first block at `time`, begins before the last
+    /// block of the one in front of it, and that one came too late, it says a wrong time. Returns
+    /// what puts it right.
+    fn correct(&mut self, time: i64) -> Option<Patch> {
+        if !self.is_new {
+            return None;
+        }
+        let now = self.cluster.saturating_add(time);
+        let gap = now.saturating_sub(self.last.saturating_add(self.step));
+        let late = (gap > self.step / 2).then_some((self.written, self.cluster));
+        let ((place, width), wrong) = std::mem::replace(&mut self.late, late)?;
+        (now < self.last).then(|| {
+            let right = wrong.saturating_add(gap).min(wrong).max(0).to_be_bytes();
+            let bytes = right[8 - width..].to_vec();
+            Patch { place, bytes }
+        })
+    }
+
     /// Take note of a block at `time`, as it is counted in the cluster. Returns whether the cluster
     /// that it is in has begun in a damage.
     fn follow(
@@ -284,12 +335,15 @@ impl Clock {
             }
             self.unknown = Some((damages.len() - 1, self.cluster, due));
         }
-        if !self.is_lost {
-            self.step = now.saturating_sub(self.last);
-            if !self.is_new {
-                self.is_apart |= self.longest > 0 && self.step > self.longest + self.longest / 2;
-                self.longest = self.longest.max(self.step);
-            }
+        let step = now.saturating_sub(self.last);
+        if !self.is_lost && !self.is_new {
+            self.is_apart |= self.longest > 0 && step > self.longest + self.longest / 2;
+            self.longest = self.longest.max(step);
+        }
+        // In front of a cluster there may be a gap.
+        let is_usual = !self.is_new || self.step == 0 || (1..self.step).contains(&step);
+        if !self.is_lost && is_usual {
+            self.step = step;
         }
         (self.last, self.is_lost, self.is_new) = (now, false, false);
         is_lost
@@ -307,6 +361,7 @@ impl Damage {
         let size = (self.to - self.from) as usize;
         let fronts: Vec<_> = match self.time {
             Some(time) => (1..=8).filter_map(|width| front(time, width)).collect(),
+            None if self.is_front => (1..=8).map(opening).collect(),
             None => vec![Vec::new()],
         };
         let is_lost = self.is_inside && (self.time.is_none() || self.is_long());
@@ -325,15 +380,20 @@ impl Damage {
     }
 }
 
-/// The beginning of a cluster, with its time in `width` bytes if these are enough.
+/// The beginning of a cluster, which says in `width` bytes that nobody knows how long it is.
+fn opening(width: usize) -> Vec<u8> {
+    [&CLUSTER.to_be_bytes()[..], &unknown(0, width).bytes].concat()
+}
+
+/// The same with its time in `width` bytes, if these are enough.
 fn front(time: i64, width: usize) -> Option<Vec<u8>> {
     let time = time.max(0).to_be_bytes();
     let (more, time) = time.split_at(8 - width);
     if more.iter().any(|&byte| byte != 0) {
         return None;
     }
-    let mut bytes = CLUSTER.to_be_bytes().to_vec();
-    bytes.extend([0xFF, TIME as u8, 0x80 | width as u8]);
+    let mut bytes = opening(1);
+    bytes.extend([TIME as u8, 0x80 | width as u8]);
     bytes.extend(time);
     Some(bytes)
 }
@@ -354,8 +414,8 @@ fn stamp(mut bytes: &[u8], is_group: bool) -> Option<(u32, i16)> {
 fn search(file: &mut Window, mut place: u64) -> io::Result<u64> {
     while place < file.size() {
         let first = file.at(place, 1)?.first().copied().unwrap_or(0) as u32;
-        if (first == CLUSTER >> 24 || [BLOCK, GROUP].contains(&first)) && makes_sense(file, place)?
-        {
+        let is_likely = [CLUSTER >> 24, TIME, BLOCK, GROUP].contains(&first);
+        if is_likely && makes_sense(file, place)? {
             return Ok(place);
         }
         place += 1;
@@ -363,7 +423,7 @@ fn search(file: &mut Window, mut place: u64) -> io::Result<u64> {
     Ok(file.size())
 }
 
-/// Whether a cluster or a block begins at `place`.
+/// Whether a cluster, its time, or a block begins at `place`.
 fn makes_sense(file: &mut Window, mut place: u64) -> io::Result<bool> {
     for _ in 0..CERTAIN {
         if place == file.size() {
