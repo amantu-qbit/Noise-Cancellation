@@ -111,6 +111,63 @@ fn delay_from(early: &Heard, late: &Heard, from: f64, seconds: usize) -> f64 {
         / RATE as f64
 }
 
+/// Where the sound of a second is found again in what a microphone hears, from 0.3 s before to 1 s
+/// after it, and how much of what is there it explains, from 0 to 1.
+#[cfg(not(target_os = "linux"))]
+fn whereabouts(played: &Heard, heard: &Heard, from: usize) -> String {
+    let begin = played.begun.max(heard.begun) + from as f64;
+    let place = |heard: &Heard| ((begin - heard.begun) * RATE as f64).round() as usize;
+    let sound = &played.samples[place(played)..][..RATE];
+    let (mut best, mut most) = (0, 0.0);
+    for shift in (0..13 * RATE / 10).step_by(8) {
+        let first = place(heard) + shift;
+        let Some(there) = first
+            .checked_sub(3 * RATE / 10)
+            .and_then(|first| heard.samples.get(first..first + RATE))
+        else {
+            continue;
+        };
+        let sum = |x: &[f32], y: &[f32]| -> f32 {
+            let pairs = x.iter().zip(y).step_by(5);
+            pairs.map(|(x, y)| x * y).sum()
+        };
+        let alike = sum(sound, there) / (sum(sound, sound) * sum(there, there)).sqrt().max(1e-9);
+        if alike > most {
+            (best, most) = (shift, alike);
+        }
+    }
+    let late = 1e3 * best as f64 / RATE as f64 - 300.0;
+    format!("after {from} s the echo comes {late:.1} ms after the sound, {most:.2} alike")
+}
+
+/// By how much the engine alone lowers the echo, second by second.
+#[cfg(not(target_os = "linux"))]
+fn alone(played: &Heard, heard: &Heard) -> Vec<f32> {
+    let begin = played.begun.max(heard.begun) + 0.1;
+    let from = |heard: &Heard, begin: f64| {
+        let place = ((begin - heard.begun) * RATE as f64).round() as usize;
+        heard.samples[place..].to_vec()
+    };
+    // The loudspeakers come a little earlier, as the app hands them over.
+    let (far, near) = (from(played, begin - 0.015), from(heard, begin));
+    let config = quell::Config::new(RATE as u32).echo_cancellation(true);
+    let mut denoiser = quell::Denoiser::new(config).unwrap();
+    let mut clean = Vec::new();
+    let mut out = vec![0.0; RATE / 100];
+    for (far, near) in far
+        .chunks_exact(out.len())
+        .zip(near.chunks_exact(out.len()))
+    {
+        denoiser.play(far);
+        denoiser.process_frame(near, &mut out);
+        clean.extend_from_slice(&out);
+    }
+    let seconds = near.chunks(RATE).zip(clean.chunks(RATE));
+    let lower =
+        seconds.map(|(near, clean): (&[f32], &[f32])| 20.0 * (rms(near) / rms(clean)).log10());
+    lower.collect()
+}
+
 /// Level of the quietest tenth of a second.
 fn quietest(samples: &[f32]) -> f32 {
     samples
@@ -256,10 +313,11 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
             let late = delay(&played, &echo) - 0.1;
             println!("the echo comes {:.0} ms after the sound", 1e3 * late);
             let length = played.samples.len().min(echo.samples.len()) / RATE;
-            let late = (1..length - 2)
-                .map(|from| 1e3 * (delay_from(&played, &echo, from as f64, 1) - 0.1))
-                .map(|late| format!("{late:.1}"));
-            println!("second by second: {}", late.collect::<Vec<_>>().join(" "));
+            for from in [1, 4, 8, length - 9, length - 5] {
+                println!("{}", whereabouts(&played, &heard[0], from));
+            }
+            // What the engine makes of the same sound without the app around it.
+            println!("the engine alone: {:.0?} dB", alone(&played, &heard[0]));
         }
     }
     let seconds = heard.each_ref().map(|heard| heard.samples.chunks(RATE));
