@@ -108,8 +108,12 @@ const cases = {
 };
 
 function whoIsTooWide() {
-  const all = [...document.querySelectorAll("body *")].filter((one) => one.getBoundingClientRect().right > innerWidth);
-  return all.map((one) => `${one.tagName} ${one.id || one.className?.baseVal || one.className}: ${one.textContent.trim().slice(0, 40)}`).join("; ");
+  const name = (one) => `${one.tagName} ${one.id || one.className?.baseVal || one.className}`;
+  const all = [...document.querySelectorAll("body *")];
+  const boxes = all.filter((one) => one.getBoundingClientRect().right > innerWidth).map(name);
+  const inside = all.filter((one) => one.scrollWidth > one.clientWidth && one.clientWidth > 0);
+  const contents = inside.map((one) => `${name(one)} holds ${one.scrollWidth} in ${one.clientWidth}`);
+  return [...boxes, ...contents].join("; ");
 }
 
 for (const [name, [query, go]] of Object.entries(PAGES)) {
