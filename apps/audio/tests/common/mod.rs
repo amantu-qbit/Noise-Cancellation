@@ -111,10 +111,10 @@ fn delay_from(early: &Heard, late: &Heard, from: f64, seconds: usize) -> f64 {
         / RATE as f64
 }
 
-/// Where the sound of a second is found again in what a microphone hears, from 0.3 s before to 1 s
-/// after it, and how much of what is there it explains, from 0 to 1.
+/// How many seconds later the sound of a second is found again in what a microphone hears, where it
+/// may be from 0.3 s before to 1 s after it, and how much of what is there it explains, from 0 to 1.
 #[cfg(not(target_os = "linux"))]
-fn whereabouts(played: &Heard, heard: &Heard, from: usize) -> String {
+fn whereabouts(played: &Heard, heard: &Heard, from: usize) -> (f64, f32) {
     let begin = played.begun.max(heard.begun) + from as f64;
     let place = |heard: &Heard| ((begin - heard.begun) * RATE as f64).round() as usize;
     let sound = &played.samples[place(played)..][..RATE];
@@ -136,8 +136,7 @@ fn whereabouts(played: &Heard, heard: &Heard, from: usize) -> String {
             (best, most) = (shift, alike);
         }
     }
-    let late = 1e3 * best as f64 / RATE as f64 - 300.0;
-    format!("after {from} s the echo comes {late:.1} ms after the sound, {most:.2} alike")
+    (best as f64 / RATE as f64 - 0.3, most)
 }
 
 /// By how much the engine alone lowers the echo, second by second.
@@ -274,6 +273,14 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
 /// Somebody at the other end of a call speaks. The loudspeakers play it, and `real`, the microphone
 /// that hears what is played to `room`, hears it once more. From `ours` nobody shall.
 fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) {
+    let tries = 0..4;
+    let mut tries = tries.map(|_| hear_the_echo(app, loudspeakers, room, real, ours));
+    assert!(tries.any(|fair| fair), "the players never stay together");
+}
+
+/// Try that, and return whether it was a fair trial: on a busy computer one of the players may
+/// fall so far behind the other that the echo comes before its sound, which it does in no room.
+fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) -> bool {
     let voice = speech_like(&mut Rng::new(11), RATE as u32, 11 * RATE);
     let mut players = vec![Player::start(loudspeakers, voice.clone())];
     if loudspeakers != room {
@@ -299,9 +306,12 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
         thread::sleep(Duration::from_millis(500));
     }
     let heard = others.map(|other| other.heard());
+    #[cfg(target_os = "linux")]
+    let fair = true;
     // If something is wrong, this says where to look.
     #[cfg(not(target_os = "linux"))]
-    {
+    let fair = {
+        let mut fair = true;
         let (played, mut echo) = (played.heard(), heard[0].clone());
         println!(
             "loudspeakers: {}, microphone: {}",
@@ -314,12 +324,18 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
             println!("the echo comes {:.0} ms after the sound", 1e3 * late);
             let length = played.samples.len().min(echo.samples.len()) / RATE;
             for from in [1, 4, 8, length - 9, length - 5] {
-                println!("{}", whereabouts(&played, &heard[0], from));
+                let (late, alike) = whereabouts(&played, &heard[0], from);
+                println!(
+                    "after {from} s the echo comes {:.1} ms after the sound, {alike:.2} alike",
+                    1e3 * late
+                );
+                fair &= late > -0.04 || alike < 0.3;
             }
             // What the engine makes of the same sound without the app around it.
             println!("the engine alone: {:.0?} dB", alone(&played, &heard[0]));
         }
-    }
+        fair
+    };
     let seconds = heard.each_ref().map(|heard| heard.samples.chunks(RATE));
     let [before, after] = seconds;
     let lower = |(before, after)| 20.0 * (rms(before) / rms(after)).log10();
@@ -332,5 +348,9 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
         app.engine.figures().unwrap()
     );
     assert!(before > 1e-3, "the microphone hears no echo: {before}");
-    assert!(after < 0.03 * before, "{after} is left of {before}");
+    assert!(
+        after < 0.03 * before || !fair,
+        "{after} is left of {before}"
+    );
+    fair
 }
