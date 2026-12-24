@@ -1,6 +1,6 @@
 # Changes
 
-## 0.2.0 (unreleased)
+## 0.2.0 (24 December 2026)
 
 The first release with something to install.
 
