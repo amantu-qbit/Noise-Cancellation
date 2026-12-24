@@ -52,13 +52,14 @@ ones](docs/quality.md) were made.
 
 1. Give `Cargo.toml` and `apps/Cargo.toml` the new version, and `CHANGELOG.md`
    a section `## 1.2.3 (date)`. `packaging/version.sh` checks that they agree.
-2. Push that, and wait for CI.
-3. Push a tag:
-
-   ```bash git tag v1.2.3 && git push origin v1.2.3 ```
+2. Bring that to `main`, and wait for CI.
+3. On GitHub open **Actions**, **Release**, **Run workflow**, choose `main`,
+   tick **Publish** and start it.
 
 The [release workflow](.github/workflows/release.yml) then builds the
 installers, the programs and the container image, tries each installer on the
-systems that it is for, and publishes everything with checksums and a proof of
-where it was built. If any step fails, nothing is published. Start the workflow
-by hand to try all of it without publishing.
+systems that it is for, and only then sets the tag and publishes everything,
+with checksums and a proof of where it was built. If a build or a trial fails,
+nothing is published. Without the tick it does all of it except publishing.
+
+Pushing a tag such as `v1.2.3` does the same as the tick.

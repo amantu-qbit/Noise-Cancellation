@@ -1,21 +1,27 @@
 name: Release
 
-# A tag such as v0.2.0 builds everything, tries every installer on the systems
-# it is for, and publishes the lot. Started by hand, or by a change of this
-# pipeline itself, it does the same except for publishing.
+# Builds everything, tries every installer on the systems it is for, and then
+# publishes the lot, if it was asked to: by the box "Publish" when somebody
+# starts it by hand (Actions, Release, Run workflow), or by a tag such as
+# v0.2.0. Otherwise, and after a change of this pipeline, it only tries.
 on:
   push:
     tags: ["v*"]
     branches: ["**"]
     paths: [".github/workflows/release.yml", "packaging/**"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the version that Cargo.toml names (only from main)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: release-${{ github.ref }}-${{ inputs.publish && 'publish' || 'try' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && !inputs.publish }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,12 +36,34 @@ jobs:
   prepare:
     name: Version and licences
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
       - name: The tag, the crates and the change log agree
+        id: version
         env:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: packaging/version.sh "$TAG"
+        run: |
+          version=$(packaging/version.sh "$TAG")
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: This version may be published
+        if: inputs.publish && github.ref_type != 'tag'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are published from main, not from $GITHUB_REF_NAME."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG"; then
+            echo "::error::$TAG exists already. Give Cargo.toml, apps/Cargo.toml and CHANGELOG.md a new version."
+            exit 1
+          fi
+          if grep -q "^## ${TAG#v} (unreleased)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md still calls ${TAG#v} unreleased. Give it a date."
+            exit 1
+          fi
       - name: Collect the licences of all that goes into the app
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -207,11 +235,6 @@ jobs:
     name: Container image
     needs: [prepare, programs]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/quelld
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -233,25 +256,21 @@ jobs:
           docker exec quelld /quelld --check
           curl --fail --silent --show-error http://127.0.0.1:8080/v1/info
           docker stop quelld
-      - name: Publish
-        if: github.ref_type == 'tag'
-        env:
-          TOKEN: ${{ github.token }}
-          VERSION: ${{ github.ref_name }}
-        run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx create --use
-          docker buildx build -f packaging/Dockerfile --platform linux/amd64,linux/arm64 \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            -t "$IMAGE:${VERSION#v}" -t "$IMAGE:latest" --push image
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image
+          path: image
 
   publish:
     name: Publish
-    if: github.ref_type == 'tag'
-    needs: [windows, try-linux, try-macos, programs, container]
+    if: github.ref_type == 'tag' || inputs.publish
+    needs: [prepare, windows, try-linux, try-macos, programs, container]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     permissions:
       contents: write
+      packages: write
       id-token: write
       attestations: write
     steps:
@@ -268,10 +287,25 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: out/*
-      - name: Publish
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
+          path: image
+      - name: Publish the container image
+        env:
+          TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/quelld
+        run: |
+          # An artifact does not remember what may be run.
+          chmod +x image/*/quell*
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          docker buildx build -f packaging/Dockerfile --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:${TAG#v}" -t "$IMAGE:latest" --push image
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           packaging/notes.sh "$TAG" > notes.md
-          gh release create "$TAG" --verify-tag --title "Quell ${TAG#v}" --notes-file notes.md out/*
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Quell ${TAG#v}" --notes-file notes.md out/*
