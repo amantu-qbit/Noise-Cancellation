@@ -7,7 +7,9 @@
 //! ```no_run
 //! use quell_audio::{Choices, Engine, Event};
 //!
-//! let engine = Engine::new(Choices::default(), |event| {
+//! // Here the engine notes which microphone the system used before, in case it ends by force.
+//! let usual = "usual-microphone.json".into();
+//! let engine = Engine::new(Choices::default(), usual, |event| {
 //!     if let Event::State(state) = event {
 //!         println!("{:?}", state.live.status);
 //!     }

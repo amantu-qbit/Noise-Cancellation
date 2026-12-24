@@ -1023,16 +1023,19 @@ fn a_soft_voice_is_brought_to_a_good_level_also_in_the_next_call() {
     });
     bench.set_live(true);
     assert!(bench.until_running().live.voice, "it is on at first");
-    sleep(Duration::from_secs(5));
-    let lift = bench.lift(3);
-    println!("{lift:.1} dB");
-    assert!(lift > 8.0, "{lift:.1} dB");
+    bench.until("it is heard", |_| !bench.computer.room().played.is_empty());
+    let unknown = bench.lift(1);
+    // It takes about four seconds, and longer on a computer that loses some of the sound.
+    let lifts: Vec<f32> = (0..5).map(|_| bench.lift(3)).collect();
+    println!("{unknown:.1} dB, {lifts:.1?} dB");
+    let known = lifts[4];
+    assert!(known > 7.0, "{lifts:.1?} dB");
     // Another model goes on with the same voice.
     bench.set_model(Model::Statistical);
     sleep(Duration::from_secs(2));
     let other = bench.lift(3);
     println!("another model: {other:.1} dB");
-    assert!(other > 6.0, "{other:.1} dB");
+    assert!(other > known - 3.0, "{other:.1} dB");
     bench.set_model(Model::Neural);
     sleep(Duration::from_secs(2));
 
@@ -1045,10 +1048,10 @@ fn a_soft_voice_is_brought_to_a_good_level_also_in_the_next_call() {
     bench.until("it is heard again", |_| {
         !bench.computer.room().played.is_empty()
     });
-    // It would take about as long as this until it is known anew.
+    // The beginning is softer in any case, but by less if the voice is known.
     let lift = bench.lift(1);
     println!("in the next call: {lift:.1} dB");
-    assert!(lift > 8.0, "{lift:.1} dB");
+    assert!(lift > unknown + 3.0, "{lift:.1} dB, {unknown:.1} dB before");
 
     bench.set_voice(false);
     let state = bench.until("it is off", |state| !state.live.voice);

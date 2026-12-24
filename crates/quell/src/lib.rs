@@ -66,10 +66,11 @@ pub use voice::LearnedVoice;
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Compiles and runs the Rust examples of the README with the doc tests.
+/// Compiles and runs the Rust examples of the documentation with the doc tests.
 #[cfg(doctest)]
-#[doc = include_str!("../../../README.md")]
-struct ReadmeExamples;
+#[doc = include_str!("../../../docs/library.md")]
+#[doc = include_str!("../README.md")]
+struct DocumentationExamples;
 
 /// Errors reported when building a suppressor.
 #[derive(Clone, Debug, PartialEq, Eq)]

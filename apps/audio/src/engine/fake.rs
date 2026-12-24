@@ -18,10 +18,23 @@ pub const OURS: [&str; 2] = ["quell_sink", "quell_microphone"];
 pub const NOISE: f32 = 0.03;
 
 /// What a person says who speaks at [`SOFT`]. It begins anew after twenty seconds.
+///
+/// Every half second is about as loud as any other, so that it does not matter which one is heard.
 static SPOKEN: LazyLock<Vec<f32>> = LazyLock::new(|| {
-    let voice = speech_like(&mut Rng::new(5), 48_000, 960_000);
-    let level = SOFT / rms(&voice);
-    voice.iter().map(|sample| level * sample).collect()
+    const PART: usize = 24_000;
+    let mut voice = speech_like(&mut Rng::new(5), 48_000, 40 * PART);
+    let gains: Vec<f32> = voice
+        .chunks(PART)
+        .map(|x| SOFT / rms(x).max(1e-3))
+        .collect();
+    for (i, sample) in voice.iter_mut().enumerate() {
+        // From the middle of one part to the middle of the next.
+        let at = (i as f32 / PART as f32 - 0.5).clamp(0.0, 39.0);
+        let (part, share) = (at as usize, at.fract());
+        let next = gains[(part + 1).min(39)];
+        *sample *= gains[part] + share * (next - gains[part]);
+    }
+    voice
 });
 /// Level of a person who speaks softly, or far from the microphone.
 pub const SOFT: f32 = 0.02;
@@ -396,13 +409,16 @@ impl Sound for Computer {
         let mut capture = begin(Format { rate, channels });
         let mut rng = Rng::new(1);
         let name = id.clone();
+        let mut begin = None;
         Ok(self.run(id, quirks, lost, move |now, computer| {
             let Quirks { shares, speaks, .. } = *computer.room().quirks(&name);
             let count = rate as usize / 100;
             let first = (now * rate as f64).round() as usize - count;
+            // The voice begins with the stream, so that every call hears the same words.
+            let spoken = first - *begin.get_or_insert(first);
             let sample = |i: usize| match (shares, speaks) {
                 (true, _) => SHARED[(first + i / channels) % SHARED.len()],
-                (_, true) => SPOKEN[(first + i / channels) % SPOKEN.len()],
+                (_, true) => SPOKEN[(spoken + i / channels) % SPOKEN.len()],
                 _ => NOISE * rng.gaussian(),
             };
             let block: Vec<f32> = (0..count * channels).map(sample).collect();
