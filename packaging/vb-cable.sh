@@ -22,5 +22,10 @@ if ! echo "$sum *$package" | sha256sum --check --status; then
 fi
 rm -rf "$folder"
 mkdir -p "$folder"
-unzip -q "$package" -d "$folder"
+if command -v unzip >/dev/null; then
+    unzip -q "$package" -d "$folder"
+else
+    # The tar of Windows can do it; that of Git Bash cannot.
+    "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$package")" -C "$(cygpath -w "$folder")"
+fi
 [ -f "$folder/VBCABLE_Setup_x64.exe" ]
