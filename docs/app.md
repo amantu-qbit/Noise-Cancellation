@@ -13,7 +13,7 @@ work](#when-something-does-not-work) · [Remove it](#remove-it)
 ## Install
 
 Every file is on the [page of the latest
-release](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest).
+release](https://github.com/amantu-qbit/quell/releases/latest).
 
 Windows and macOS warn about programs whose maker has not bought a certificate.
 Quell has none yet, so both will warn you, and both let you go on. If you would
@@ -75,7 +75,7 @@ GitHub](https://cli.github.com) you can go further and prove that a file was
 built from this repository, by its workflow, and by nobody else:
 
 ```bash
-gh attestation verify Quell-macos.dmg --repo amantu-qbit/Noise-Cancellation
+gh attestation verify Quell-macos.dmg --repo amantu-qbit/quell
 ```
 
 ## Set it up
@@ -263,7 +263,7 @@ removal of the call app itself. Move the diamond down a little. If you like the
 sound of your microphone as it is, switch *Make my voice sound better* off.
 
 If none of this helps, [tell us about
-it](https://github.com/amantu-qbit/Noise-Cancellation/issues), with your system
+it](https://github.com/amantu-qbit/quell/issues), with your system
 and the app you were calling with.
 
 ## Remove it

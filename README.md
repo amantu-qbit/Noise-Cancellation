@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-windows-x64-setup.exe"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/get-windows-dark.svg"><img src="docs/images/get-windows-light.svg" height="76" alt="Download for Windows 10 and 11"></picture></a>
-  <a href="https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-macos.dmg"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/get-macos-dark.svg"><img src="docs/images/get-macos-light.svg" height="76" alt="Download for macOS 14.2 or newer"></picture></a>
+  <a href="https://github.com/amantu-qbit/quell/releases/latest/download/Quell-windows-x64-setup.exe"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/get-windows-dark.svg"><img src="docs/images/get-windows-light.svg" height="76" alt="Download for Windows 10 and 11"></picture></a>
+  <a href="https://github.com/amantu-qbit/quell/releases/latest/download/Quell-macos.dmg"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/get-macos-dark.svg"><img src="docs/images/get-macos-light.svg" height="76" alt="Download for macOS 14.2 or newer"></picture></a>
   <a href="#all-downloads"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/get-linux-dark.svg"><img src="docs/images/get-linux-light.svg" height="76" alt="Download for Linux"></picture></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/amantu-qbit/Noise-Cancellation/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/amantu-qbit/Noise-Cancellation?label=release&labelColor=12333b&color=b3195f"></a>
-  <a href="https://github.com/amantu-qbit/Noise-Cancellation/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/amantu-qbit/Noise-Cancellation/ci.yml?label=tests&labelColor=12333b"></a>
+  <a href="https://github.com/amantu-qbit/quell/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/amantu-qbit/quell?label=release&labelColor=12333b&color=b3195f"></a>
+  <a href="https://github.com/amantu-qbit/quell/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/amantu-qbit/quell/ci.yml?label=tests&labelColor=12333b"></a>
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-6f8d92?labelColor=12333b"></a>
 </p>
 
@@ -65,11 +65,11 @@
 
 | System | Download |
 | --- | --- |
-| **Windows** 10, 11 | [Installer](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-windows-x64-setup.exe) · [Installer for ARM](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-windows-arm64-setup.exe) |
-| **macOS** 14.2 or newer | [Disk image](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-macos.dmg), Apple silicon and Intel |
-| **Linux** x86-64 | [deb](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-linux-x86_64.deb) · [rpm](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-linux-x86_64.rpm) · [AppImage](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-linux-x86_64.AppImage) |
-| **Linux** ARM | [deb](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-linux-aarch64.deb) · [rpm](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-linux-aarch64.rpm) · [AppImage](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest/download/Quell-linux-aarch64.AppImage) |
-| **Command line, server, library** | [Latest release](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest) |
+| **Windows** 10, 11 | [Installer](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-windows-x64-setup.exe) · [Installer for ARM](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-windows-arm64-setup.exe) |
+| **macOS** 14.2 or newer | [Disk image](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-macos.dmg), Apple silicon and Intel |
+| **Linux** x86-64 | [deb](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-linux-x86_64.deb) · [rpm](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-linux-x86_64.rpm) · [AppImage](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-linux-x86_64.AppImage) |
+| **Linux** ARM | [deb](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-linux-aarch64.deb) · [rpm](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-linux-aarch64.rpm) · [AppImage](https://github.com/amantu-qbit/quell/releases/latest/download/Quell-linux-aarch64.AppImage) |
+| **Command line, server, library** | [Latest release](https://github.com/amantu-qbit/quell/releases/latest) |
 
 ## How it compares
 
@@ -170,7 +170,7 @@ quell_process(denoiser, input, output);
 | [Privacy](docs/app.md#privacy) | [Rust and C library](docs/library.md) | [Performance](docs/performance.md) |
 | [What is new](CHANGELOG.md) | [Contributing](CONTRIBUTING.md) | [Training the network](training/README.md) |
 
-Something does not work, or could be better? [Open an issue](https://github.com/amantu-qbit/Noise-Cancellation/issues).
+Something does not work, or could be better? [Open an issue](https://github.com/amantu-qbit/quell/issues).
 
 ## Licence
 

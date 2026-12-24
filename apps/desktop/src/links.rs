@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
-const SOURCE: &str = "https://github.com/amantu-qbit/Noise-Cancellation";
+const SOURCE: &str = "https://github.com/amantu-qbit/quell";
 /// Where VB-Audio offers the cable that serves as a microphone on Windows.
 const CABLE: &str = "https://vb-audio.com/Cable/";
 

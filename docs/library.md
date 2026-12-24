@@ -16,7 +16,7 @@ The crate is not on crates.io yet. Depend on it by git:
 
 ```toml
 [dependencies]
-quell = { git = "https://github.com/amantu-qbit/Noise-Cancellation" }
+quell = { git = "https://github.com/amantu-qbit/quell" }
 
 # Without optimisation the engine is some fifty times slower.
 [profile.dev.package.quell]

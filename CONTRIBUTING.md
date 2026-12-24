@@ -1,7 +1,7 @@
 # Contributing
 
 Reports, ideas and changes are welcome, in
-[issues](https://github.com/amantu-qbit/Noise-Cancellation/issues) and pull
+[issues](https://github.com/amantu-qbit/quell/issues) and pull
 requests. If something sounds wrong, a recording says more than any
 description; please only attach voices whose owners agree.
 

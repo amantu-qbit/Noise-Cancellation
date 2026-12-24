@@ -2,7 +2,7 @@
 
 `quell` cleans recordings and pipes, tells you what a machine can carry, and
 scores results. Download it from the [latest
-release](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest), or
+release](https://github.com/amantu-qbit/quell/releases/latest), or
 build it with Rust 1.89 or newer:
 
 ```bash
