@@ -118,7 +118,13 @@ for (const [name, [query, go]] of Object.entries(PAGES)) {
     await go?.(tab);
     for (const size of SIZES) {
       await tab.setViewportSize(size);
-      const beyond = await tab.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      const measure = () => tab.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      let beyond = await measure();
+      // What is painted follows a moment later.
+      for (let tries = 0; beyond > 0 && tries < 20; tries++) {
+        await tab.waitForTimeout(50);
+        beyond = await measure();
+      }
       assert.ok(beyond <= 0, `${size.width}: ${beyond} px too wide, by ${await tab.evaluate(whoIsTooWide)}`);
       assert.deepEqual(await tab.evaluate(brokenWords), [], `${size.width}: words are broken`);
       const all = await controls(tab);

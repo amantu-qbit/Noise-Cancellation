@@ -36,7 +36,7 @@ pub const HANDOVER: f64 = (LISTEN + BLEND) as f64 * FRAME + 0.1;
 /// Parts that can be on their way to the worker.
 const PARTS: usize = 16;
 /// Frames by which the microphone is held back at the most.
-const HELD: usize = 4;
+const HELD: usize = 5;
 /// Frames after which nothing is left of what the person has heard of themselves.
 const FORGOTTEN: u32 = 300;
 /// Frames after which an echo that could not be reached is one no longer, if nobody hears of it.

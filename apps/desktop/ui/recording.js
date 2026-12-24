@@ -80,7 +80,6 @@ export class Recording {
     this.#kind = KINDS[kind];
     this.#inks = inksOf(host);
     host.append(this.#canvas);
-    host.style.overflowX = "clip"; // the canvas follows its host a moment later
     const leave = whenLaidOut(host, () => this.#lay());
     const view = new IntersectionObserver((news) => {
       this.#near = news.at(-1).isIntersecting;

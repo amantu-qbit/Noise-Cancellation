@@ -60,28 +60,42 @@ jobs:
           foreach ($service in "AudioEndpointBuilder", "AudioSrv") { Restart-Service $service -Force }
           Start-Sleep 3
           Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName | Out-String | Write-Host
+      # It does not convert anything: what is played at 48 kHz and recorded at 44.1 kHz is slowed down
+      # and full of holes. Windows has no command for this, only what its settings use themselves.
+      - name: The same rate at both ends of that cable
+        run: |
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          [Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+          interface IPolicyConfig {
+            void GetMixFormat([MarshalAs(UnmanagedType.LPWStr)] string id, out IntPtr format);
+            void GetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id, int usual, out IntPtr format);
+            void ResetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id);
+            void SetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr format, IntPtr mix);
+          }
+          public static class Formats {
+            public static void Copy(string from, string to) {
+              var type = Type.GetTypeFromCLSID(new Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9"));
+              var config = (IPolicyConfig)Activator.CreateInstance(type);
+              IntPtr format, mix;
+              config.GetDeviceFormat(from, 0, out format);
+              config.GetMixFormat(from, out mix);
+              Console.WriteLine("{0} Hz", Marshal.ReadInt32(format, 4));
+              config.SetDeviceFormat(to, format, mix);
+            }
+          }
+          "@
+          $ends = Get-PnpDevice -Class AudioEndpoint | Where-Object FriendlyName -like "*VB-Audio Hi-Fi Cable*"
+          $ends | Format-Table FriendlyName, InstanceId | Out-String | Write-Host
+          $play, $record = "{0.0.0.", "{0.0.1." | ForEach-Object {
+            $way = $_; ($ends.InstanceId | ForEach-Object { $_.Split("\")[-1] } | Where-Object { $_.StartsWith($way) })
+          }
+          [Formats]::Copy($play, $record)
+          Start-Sleep 2
       - run: cargo test -p quell-audio --locked --test cables -- --nocapture
         env:
           QUELL_ROOM: VB-Audio Hi-Fi Cable
-          QUELL_KEEP: ${{ runner.temp }}
-      - name: What was heard
-        if: always()
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          for file in loudspeakers microphone ours; do
-            echo "FILE $file"; gzip -9 < $file.txt | base64 -w 4000
-            python - $file.wav <<'END' | base64 -w 4000
-          import array, struct, sys
-          data = open(sys.argv[1], "rb").read()
-          data = data[data.index(b"data") + 8:]
-          sound = array.array("f", data[: len(data) // 4 * 4])[48000 * 4: 48000 * 13]
-          sys.stdout.buffer.write(array.array("h", [round(32767 * max(-1, min(1, x))) for x in sound]).tobytes())
-          print(file=sys.stderr)
-          print("PEAK", max(map(abs, sound)), file=sys.stderr)
-          END
-            echo "END $file"
-          done
 
   mac:
     name: ${{ matrix.os }}

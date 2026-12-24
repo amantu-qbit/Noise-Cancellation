@@ -55,19 +55,6 @@ impl Heard {
         self.blocks.push((now, self.samples.len()));
     }
 
-    /// Write down what was recorded, and when each block came.
-    #[cfg(not(target_os = "linux"))]
-    fn keep(&self, path: &std::path::Path) {
-        use quell::wav::{WavSpec, WavWriter};
-        let file = std::fs::File::create(path.with_extension("wav")).unwrap();
-        let mut writer = WavWriter::new(file, WavSpec::float32(RATE as u32, 1)).unwrap();
-        writer.write_samples(&self.samples).unwrap();
-        writer.finalize().unwrap();
-        let line = |(now, count): &(f64, usize)| format!("{now:.6} {count}\n");
-        let lines: String = self.blocks.iter().map(line).collect();
-        std::fs::write(path.with_extension("txt"), lines).unwrap();
-    }
-
     /// In what blocks the sound came.
     #[cfg(not(target_os = "linux"))]
     fn pace(&self) -> String {
@@ -258,14 +245,6 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
             let late = delay(&played, &echo) - 0.1;
             println!("the echo comes {:.0} ms after the sound", 1e3 * late);
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    if let Some(folder) = std::env::var_os("QUELL_KEEP") {
-        let folder = std::path::PathBuf::from(folder);
-        for (name, one) in ["microphone", "ours"].into_iter().zip(&heard) {
-            one.keep(&folder.join(name));
-        }
-        played.heard().keep(&folder.join("loudspeakers"));
     }
     let seconds = heard.each_ref().map(|heard| heard.samples.chunks(RATE));
     let [before, after] = seconds;

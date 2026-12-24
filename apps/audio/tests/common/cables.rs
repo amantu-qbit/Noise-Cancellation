@@ -157,6 +157,14 @@ pub fn tour() {
         println!("skipped: QUELL_ROOM does not say which cable stands in for a microphone");
         return;
     };
+    let [input, output] =
+        [Device::supports_input, Device::supports_output].map(|fits| find(&room, fits));
+    let rates = [
+        input.default_input_config().unwrap().sample_rate(),
+        output.default_output_config().unwrap().sample_rate(),
+    ];
+    // Some cables do not convert, and then nothing would come out as it went in.
+    assert_eq!(rates[0], rates[1], "the ends of {room} differ");
     measure(&room);
     if cfg!(windows) {
         measure("VB-Audio Virtual Cable");
