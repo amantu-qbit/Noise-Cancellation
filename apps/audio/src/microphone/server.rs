@@ -296,9 +296,11 @@ fn send_others_away(server: &mut Connection) -> pulse::Result<()> {
         let moved = server.tell(away);
         // An output that plays to all others has a stream for each of them, which cannot be moved.
         // PipeWire takes ours in without being told to, and goes on without it if that stream is
-        // ended. PulseAudio does neither: the whole output would go.
+        // ended. PulseAudio does neither: the whole output would go. Such a stream belongs to a
+        // module, or to nobody if the output is made in the settings of PipeWire.
         if let Err(ProtocolError::ServerError(PulseError::Invalid)) = moved {
-            if is_pipewire && stream.owner_module_index.is_some() {
+            let is_part = stream.owner_module_index.is_some() || stream.client_index.is_none();
+            if is_pipewire && is_part {
                 let _ = server.tell(Command::KillSinkInput(stream.index));
             }
         }
@@ -447,6 +449,7 @@ mod tests {
             index,
             sink_index,
             owner_module_index: app.is_none().then_some(1),
+            client_index: app.map(|_| 1),
             ..Default::default()
         };
         if let Some(app) = app {
@@ -490,14 +493,23 @@ mod tests {
 
     #[test]
     fn a_part_of_an_output_that_plays_to_all_others_is_ended_where_the_rest_goes_on() {
-        for (name, app, expected) in [
-            ("PulseAudio (on PipeWire 1.0.5)", None, &[4][..]),
-            ("PulseAudio (on PipeWire 1.0.5)", Some("Music"), &[]),
-            ("pulseaudio", None, &[]),
+        let part = || stream(4, None, INNER);
+        // PipeWire makes such an output by itself if its settings say so.
+        let of_nobody = SinkInputInfo {
+            owner_module_index: None,
+            ..part()
+        };
+        let pipewire = "PulseAudio (on PipeWire 1.0.5)";
+        for (name, part, expected) in [
+            (pipewire, part(), &[4][..]),
+            (pipewire, of_nobody, &[4]),
+            (pipewire, stream(4, Some("Music"), INNER), &[]),
+            ("pulseaudio", part(), &[]),
         ] {
+            let case = format!("{name} {part:?}");
             let server = Fake {
                 name,
-                streams: vec![stream(1, Some("Quell"), INNER), stream(4, app, INNER)],
+                streams: vec![stream(1, Some("Quell"), INNER), part],
                 fixed: Some(4),
                 ..Default::default()
             };
@@ -506,7 +518,7 @@ mod tests {
                 .map(|&stream| Command::KillSinkInput(stream))
                 .collect();
             let told = server.told(send_others_away);
-            assert_eq!(told, expected, "{name} {app:?}");
+            assert_eq!(told, expected, "{case}");
         }
     }
 
