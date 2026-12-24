@@ -94,6 +94,12 @@ impl Shell {
         Ok(())
     }
 
+    /// Put right what an app that was ended by force has left behind.
+    pub fn tidy(app: &AppHandle) -> tauri::Result<()> {
+        Engine::tidy(app.path().app_config_dir()?.join(USUAL));
+        Ok(())
+    }
+
     /// Have the engine do something, unless the app is about to end. No order waits for anything.
     pub fn engine<T>(&self, order: impl FnOnce(&Engine) -> T) -> Option<T> {
         let engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);

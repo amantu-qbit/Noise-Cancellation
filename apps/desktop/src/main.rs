@@ -28,6 +28,10 @@ const HIDDEN: &str = "--hidden";
 /// every installer's app like this.
 const CHECK: &str = "--check";
 
+/// End the app that is running, if there is one, and give the person's own microphone back. The
+/// installer and the uninstaller on Windows run this, since they would end the app by force.
+const QUIT: &str = "--quit";
+
 fn given(argument: &str) -> bool {
     std::env::args().skip(1).any(|given| given == argument)
 }
@@ -52,10 +56,24 @@ fn main() {
         });
     }
 
+    if given(QUIT) {
+        // The uninstaller waits for the end.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+            std::process::exit(1);
+        });
+    }
+
     let app = tauri::Builder::default()
         // Has to come first. Whoever starts Quell again wants to see it.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            window::show(app)
+        .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
+            if arguments.iter().any(|argument| argument == QUIT) {
+                // On Windows the other one waits until this function returns.
+                app.state::<Shell>().close();
+                app.exit(0);
+            } else {
+                window::show(app);
+            }
         }))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -64,6 +82,11 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            if given(QUIT) {
+                // Nobody else was there who could have ended.
+                Shell::tidy(app.handle())?;
+                std::process::exit(0);
+            }
             #[cfg(unix)]
             end_on_request(app.handle())?;
             Shell::start(app.handle())?;
