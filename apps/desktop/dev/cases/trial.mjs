@@ -109,6 +109,20 @@ export default {
     assert.equal(await state(tab), "idle");
   },
 
+  async "a picture that nobody sees any more is not painted"({ open }) {
+    const tab = await open("trial=1");
+    await press(tab, "Hear the difference");
+    await tab.clock.runFor(1000);
+    await tab.waitForTimeout(300); // the browser tells what is in view in its own time
+    // The other side is to be painted with the next picture of the screen, but by then the page is gone.
+    await tab.evaluate(() => {
+      document.getElementById("trial-water").click();
+      document.getElementById("trial").hidden = true;
+    });
+    await tab.waitForTimeout(300);
+    await tab.clock.runFor(1000);
+  },
+
   async "the focus stays with somebody who has gone on"({ open }) {
     const tab = await open("");
     await press(tab, "Hear the difference");
