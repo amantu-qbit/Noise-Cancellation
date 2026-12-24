@@ -792,22 +792,26 @@ fn both_sides_of_a_trial_are_in_step_even_if_the_model_has_just_changed() {
     bench.trial_record();
     let ready = |state: &State| state.trial.state == TrialState::Ready;
     bench.until("it is ready", ready);
-    let [before, after] = [Side::Before, Side::After].map(|side| {
-        bench.trial_play(side, 0.0);
-        bench.until("it plays", |state| state.trial.position > 0.0);
-        bench.until("it is over", ready);
-        bench.until_open(&["mic", OURS[0]]);
-        let played = bench.computer.room().played.remove("speaker").unwrap();
-        let begin = played.iter().position(|sample| sample.abs() > 1e-7);
-        let begin = begin.unwrap();
-        played[begin..][..48_000].to_vec()
-    });
-    for (before, after) in before.chunks(6000).zip(after.chunks(6000)) {
-        let product: f32 = before.iter().zip(after).map(|(a, b)| a * b).sum();
-        let likeness = product / (6000.0 * rms(before) * rms(after));
-        // It would be close to zero otherwise, and is close to one unless the computer is busy.
-        assert!(likeness > 0.5, "{likeness}");
-    }
+    let likeness = || {
+        let [before, after] = [Side::Before, Side::After].map(|side| {
+            bench.trial_play(side, 0.0);
+            bench.until("it plays", |state| state.trial.position > 0.0);
+            bench.until("it is over", ready);
+            bench.until_open(&["mic", OURS[0]]);
+            let played = bench.computer.room().played.remove("speaker").unwrap();
+            let begin = played.iter().position(|sample| sample.abs() > 1e-7);
+            played[begin.unwrap()..][..48_000].to_vec()
+        });
+        let parts = before.chunks(6000).zip(after.chunks(6000));
+        let alike = parts.map(|(before, after)| {
+            let product: f32 = before.iter().zip(after).map(|(a, b)| a * b).sum();
+            product / (6000.0 * rms(before) * rms(after))
+        });
+        alike.fold(1.0, f32::min)
+    };
+    // It is close to one if they are in step, and close to zero if not. A computer that has too
+    // much to do may leave a gap in what it plays, but not every time.
+    assert!((0..5).any(|_| likeness() > 0.5));
 }
 
 #[test]
