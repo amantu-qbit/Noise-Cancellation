@@ -1,6 +1,6 @@
 # Changes
 
-## 0.2.1 (unreleased)
+## 0.2.1 (24 December 2026)
 
 - **Windows: the microphone comes with Quell.** One click in the setup adds it; there is nothing to
   download, unpack or run as administrator any more. It is VB-CABLE by VB-Audio
