@@ -32,23 +32,60 @@ foreach ($file in 'VBCABLE_Setup_x64.exe', 'vbaudio_cable64_win10.sys', 'readme.
 
 Invoke-Checked $app @('--check') 90
 
+# The app has helpers as well that nobody can see, but that count as visible: only the title tells
+# which one is the window of the app.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class AppWindow {
+    delegate bool Each(IntPtr window, IntPtr nothing);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr nothing);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessageTimeout(
+        IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint milliseconds, out IntPtr result);
+
+    static IntPtr Find(uint process) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((window, nothing) => {
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            var title = new StringBuilder(100);
+            GetWindowText(window, title, title.Capacity);
+            if (owner == process && title.ToString() == "Quell") found = window;
+            return found == IntPtr.Zero;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static bool Exists(int process) { return Find((uint)process) != IntPtr.Zero; }
+    public static bool IsShown(int process) { return IsWindowVisible(Find((uint)process)); }
+    public static bool Answers(int process) {
+        IntPtr result;
+        return SendMessageTimeout(Find((uint)process), 0, IntPtr.Zero, IntPtr.Zero, 0, 5000, out result) != IntPtr.Zero;
+    }
+}
+'@
+
 # It starts along with the computer, next to the clock. Whoever starts it again, or clicks twice,
 # gets its window.
 $running = Start-Process $app -ArgumentList '--hidden' -PassThru
 Start-Sleep 10
 if ($running.HasExited) { throw 'The app has ended by itself.' }
-$running.Refresh()
-if ($running.MainWindowHandle -ne 0) { throw 'The app shows its window although it was told not to.' }
+if (-not [AppWindow]::Exists($running.Id)) { throw 'The app has made no window.' }
+if ([AppWindow]::IsShown($running.Id)) { throw 'The app shows its window although it was told not to.' }
 foreach ($i in 1..3) {
     $again = @((Start-Process $app -PassThru), (Start-Process $app -PassThru))
     foreach ($process in $again) {
         if (-not $process.WaitForExit(20000)) { throw 'A second start does not come to an end.' }
     }
     Start-Sleep 2
-    $running.Refresh()
     if ($running.HasExited) { throw 'The app has ended when it was started again.' }
-    if ($running.MainWindowHandle -eq 0) { throw 'Starting the app again does not open its window.' }
-    if (-not $running.Responding) { throw 'The app does not answer after it was started again.' }
+    if (-not [AppWindow]::IsShown($running.Id)) { throw 'Starting the app again does not open its window.' }
+    if (-not [AppWindow]::Answers($running.Id)) { throw 'The app does not answer after it was started again.' }
 }
 
 # What the uninstaller does first.
