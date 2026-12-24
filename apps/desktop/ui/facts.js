@@ -8,6 +8,19 @@ export const isHearing = ({ live }) => live.on && (live.status === "running" || 
 /** Whether an app gets what it hears from Quell, on or off. */
 export const isCalled = ({ live, microphone }) => microphone.in_use && live.output === null;
 
+/** Whether every app uses Quell that was not told to use a certain microphone. */
+export const isEverywhere = ({ live }) => live.every_app && live.every_app_active;
+
+/** Whether the person wants that, and only the sound itself can keep Quell from it. */
+const claims = ({ live, microphone }) => live.every_app && live.output === null && microphone.state === "ready";
+
+/** Whether Quell has given its place back to the usual microphone, because it has no sound for the apps. It goes on trying, also while it is off. */
+export const hasGivenWay = (state) => claims(state) && !state.live.every_app_active && state.live.error !== null;
+
+/** Whether there is no reason why not every app uses Quell. If that lasts, the system has refused. */
+export const shouldBeEverywhere = (state) =>
+  claims(state) && !state.live.every_app_active && !state.live.error && state.devices.inputs.length > 0;
+
 /** Whether something is being done that Quell only has to wait for: the system asks a question, or adds the microphone. */
 export const isUnderWay = ({ live, microphone }) =>
   live.error?.code === "asking" || (live.error?.code === "no_output" && microphone.state === "installing");
@@ -27,11 +40,11 @@ export const unsavedOf = ({ files }) => files.filter((file) => file.state === "d
 
 /**
  * The engine tells everything that goes wrong in one place. In the window `live.error` is what keeps
- * the call from being heard, and `complaint` that a trial or a file could not be recorded or played.
+ * people from being heard, and `complaint` that a trial or a file could not be recorded or played.
  */
 export function sortOut(state) {
   const { live, microphone } = state;
-  const isComplaint = live.error && (live.on ? live.status !== "error" : !microphone.in_use);
+  const isComplaint = live.error && (live.on ? live.status !== "error" : !microphone.in_use && !hasGivenWay(state));
   if (!isComplaint) return { ...state, complaint: null };
   return { ...state, complaint: live.error, live: { ...live, error: null, status: live.on ? live.status : "off" } };
 }

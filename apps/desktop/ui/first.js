@@ -4,7 +4,7 @@
 import { ask, forget } from "./ask.js";
 import { copy } from "./controls.js";
 import { EXAMPLE } from "./example.js";
-import { isCalled, isHearing, isLooking, microphoneOf } from "./facts.js";
+import { isCalled, isEverywhere, isHearing, isLooking, microphoneOf } from "./facts.js";
 import { Hearing } from "./hearing.js";
 import { LiveWater } from "./live-water.js";
 import { axisOf, whenLaidOut } from "./look.js";
@@ -131,7 +131,7 @@ const STATIONS = {
     if (!live.on) {
       return {
         heading: "May Quell listen?",
-        words: "Quell takes the noise out of your microphone, so that others hear you, and not the noise around you.",
+        words: "Quell takes the noise out of your microphone, so that others hear you, and not the noise around you. And it adapts to your voice and your microphone, to make you sound better.",
         isDone: false,
       };
     }
@@ -164,10 +164,24 @@ const STATIONS = {
       const closing = settings.keep_in_tray ? ` You can close this window now. ${whenClosed(state)}.` : "";
       return { heading: "It works", words: `Your call hears you, without the noise.${closing}`, isDone: true };
     }
+    if (isEverywhere(state) && !setup) {
+      return {
+        heading: "Every app uses Quell now",
+        words: "Your call app, your browser and your games hear your clean voice as long as Quell runs.",
+        notice: {
+          title: "Only where you have picked a microphone yourself",
+          text: `Go to the settings of that app once, and pick Default or ${microphone.name}.`,
+          actions: [{ text: "Copy the name", run: (button) => copy(microphone.name, button) }],
+          wall: true,
+        },
+        isDone: true,
+      };
+    }
     const heading = "Pick it in your call app";
     if (isLooking(state)) return { heading, notice: LOOKING, isDone: false };
     if (setup) {
-      const text = "The next page shows what to do. After that, choose the new microphone in the settings of your call app.";
+      const then = live.every_app ? "every app uses Quell by itself" : "choose the new microphone in the settings of your call app";
+      const text = `The next page shows what to do. After that, ${then}.`;
       return { heading, notice: { title: setup.title, text, wall: true }, isDone: false };
     }
     return {

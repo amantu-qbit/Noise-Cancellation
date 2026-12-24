@@ -53,13 +53,19 @@ export class Hearing {
       this.#spoken = now;
       this.#speech++;
     }
-    const taken = mean(before.map((loudness, band) => Math.sqrt(Math.max(0, loudness ** 2 - after[band] ** 2))));
-    this.#taken = this.#taken === null ? taken : this.#taken + (taken - this.#taken) * SLOW;
-    // What is left can only be told from a voice while nobody speaks.
-    if (!this.#speaks(now)) this.#left += (mean(after) - this.#left) * SLOW;
+    // A voice that is made louder hides what was taken out beside it.
+    const isNoise = speech < SPEECH;
+    if (this.#taken === null || isNoise) this.#take(before, after);
+    // What is left can only be told from a voice while nobody speaks, nor just begins to.
+    if (isNoise && !this.#speaks(now)) this.#left += (mean(after) - this.#left) * SLOW;
     if (now - this.#told < PERIOD) return false;
     this.#told = now;
     return true;
+  }
+
+  #take(before, after) {
+    const taken = mean(before.map((loudness, band) => Math.sqrt(Math.max(0, loudness ** 2 - after[band] ** 2))));
+    this.#taken = this.#taken === null ? taken : this.#taken + (taken - this.#taken) * SLOW;
   }
 
   get isMuted() {

@@ -45,8 +45,9 @@ export default {
     await tab.evaluate(() => dispatchEvent(new Event("focus")));
     await tab.clock.runFor(500);
     await press(tab, "Next");
-    assert.equal(await text(tab, "h1:visible"), "Pick it in your call app");
-    assert.equal(await text(tab, "#first-notice h2"), "CABLE Output (VB-Audio Virtual Cable)");
+    assert.equal(await text(tab, "h1:visible"), "Every app uses Quell now");
+    assert.match(await text(tab, "#first-notice"), /pick Default or CABLE Output \(VB-Audio Virtual Cable\)\. Copy the name$/);
+    assert.equal(await isDone(tab), "true");
     assert.equal(await tab.locator("#first-apps tbody tr").count(), 7);
   },
 
@@ -57,11 +58,22 @@ export default {
     await tab.clock.runFor(1000);
     assert.match(await text(tab, "#first-notice"), /not allowed/);
     await press(tab, "Later");
-    assert.equal(await text(tab, "#first-title"), "Pick it in your call app");
+    assert.equal(await text(tab, "#first-title"), "Every app uses Quell now");
     await press(tab, "Back");
     assert.equal(await focused(tab), "first-title");
     await press(tab, "Skip");
     assert.equal(await text(tab, "#live h1"), "Quell can’t hear you");
+  },
+
+  async "the first run when Quell can't be everywhere"({ open }) {
+    const tab = await open("first=1&platform=linux&every=refused");
+    assert.match(await text(tab, "#first-note"), /adapts to your voice and your microphone/);
+    await press(tab, "Let Quell listen");
+    await tab.clock.runFor(3000);
+    await press(tab, "Next");
+    assert.equal(await text(tab, "#first-title"), "Pick it in your call app");
+    assert.match(await text(tab, "#first-notice"), /^Quell Microphone Choose this microphone in the settings of your call app\./);
+    assert.equal(await isDone(tab), "false");
   },
 
   async "nobody is taken to have said yes"({ open }) {

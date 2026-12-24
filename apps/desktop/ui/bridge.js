@@ -45,6 +45,8 @@ function complete(state) {
 // unless the engine refuses it.
 const PLACES = {
   set_echo: ({ on }) => ["live", "echo", on],
+  set_voice: ({ on }) => ["live", "voice", on],
+  set_every_app: ({ on }) => ["live", "every_app", on],
   set_limit: ({ db }) => ["live", "limit_db", db],
   set_listening: ({ on }) => ["live", "listening", on],
   set_model: ({ model }) => ["live", "model", model],

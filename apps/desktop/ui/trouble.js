@@ -1,7 +1,7 @@
 // What can keep a person from being heard, and what can be done about it.
 
 import { ask } from "./ask.js";
-import { isLooking, isUnderWay } from "./facts.js";
+import { hasGivenWay, isLooking, isUnderWay } from "./facts.js";
 import { outputOf } from "./words.js";
 
 const ALLOW = {
@@ -23,7 +23,7 @@ export function errorOf(error, state, again) {
   const { live, microphone, platform } = state;
   if (!error || (error.code === "no_output" && setupOf(state))) return null;
   // As long as somebody needs the sound, the engine tries again and again. It can't know when an app gives a device back.
-  const goesOn = live.on || microphone.in_use;
+  const goesOn = live.on || microphone.in_use || hasGivenWay(state);
   const then = goesOn ? "and Quell goes on by itself" : "then try again";
   const helps = again && (!goesOn || error.code === "busy" || error.code === "other");
   const retry = (main) => helps && { text: "Try again", main, run: again };
@@ -95,7 +95,7 @@ const UNFINISHED = {
     text: `This takes a few seconds.${platform === "macos" ? " Your Mac asks for your password." : ""}`,
     busy: true,
   }),
-  needs_restart: () => ({ title: "Restart the computer once", text: "After that, your call app can pick the Quell microphone." }),
+  needs_restart: () => ({ title: "Restart the computer once", text: "After that, your apps can use the Quell microphone." }),
   refused: () => ({
     title: "macOS does not load the Quell microphone",
     text: "A free cable driver such as BlackHole can take its place: choose it under “Clean sound goes to”, and as the microphone in your call app.",

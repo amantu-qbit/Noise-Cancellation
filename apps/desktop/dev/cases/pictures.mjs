@@ -1,6 +1,7 @@
 // What is drawn, and when.
 
 import assert from "node:assert/strict";
+import { Sound } from "../../ui/sound.js";
 import { MOVING, press, pressAt } from "./common.mjs";
 
 /** Shares of the pictures below `selector` that are drawn in ink, and in the colour of noise. */
@@ -21,12 +22,38 @@ const inks = (tab, selector) =>
     return shares;
   }, selector);
 
+/** How much noise is drawn beside a voice that comes out by `lift` louder than it went in. */
+function noiseBeside(lift) {
+  const sound = new Sound();
+  let [sum, count] = [0, 0];
+  for (let column = 1; column < 400; column++) {
+    const speech = Number(column % 30 < 20);
+    const voice = Array.from({ length: 48 }, (_, band) => 0.7 * speech * Math.exp(-(((band - 12) / 9) ** 2)));
+    const before = voice.map((loudness) => Math.hypot(loudness, 0.3));
+    const after = voice.map((loudness) => (loudness > 0.05 ? Math.max(0, loudness + lift) : 0.05));
+    sound.add({ before, after, speech }, column);
+    if (column < 100 || !speech || column % 30 < 9) continue;
+    const [, noise] = sound.rowsAt(sound.newest * 2, 12);
+    sum += noise.reduce((all, loudness) => all + loudness) / 12;
+    count++;
+  }
+  return sum / count;
+}
+
 export default {
+  async "a voice that is made louder or softer changes nothing about the noise"() {
+    const usual = noiseBeside(0);
+    for (const lift of [0.18, -0.12]) {
+      const noise = noiseBeside(lift);
+      assert.ok(Math.abs(noise / usual - 1) < 0.25, `${lift}: ${noise} instead of ${usual}`);
+    }
+  },
+
   async "pictures show what there is to hear"({ open }) {
     const live = await open("on=1&theme=light", MOVING);
     await live.clock.runFor(4000);
     const now = await inks(live, "#live-water");
-    assert.ok(now.ink > 0.05 && now.noise > 0.01, JSON.stringify(now));
+    assert.ok(now.ink > 0.05 && now.noise > 0.008, JSON.stringify(now));
 
     for (const [name, open_, selector, lever] of [
       ["trial=1", "Hear the difference", "#trial-water", "#trial-side"],
@@ -40,7 +67,7 @@ export default {
       await pressAt(tab, lever, 0.75);
       await tab.clock.runFor(500);
       const after = await inks(tab, selector);
-      assert.ok(before.noise > 0.01 && before.ink > 0.05, `${name}, before: ${JSON.stringify(before)}`);
+      assert.ok(before.noise > 0.015 && before.ink > 0.05, `${name}, before: ${JSON.stringify(before)}`);
       assert.ok(after.noise < 0.001 && after.ink > 0.05, `${name}, after: ${JSON.stringify(after)}`);
     }
   },

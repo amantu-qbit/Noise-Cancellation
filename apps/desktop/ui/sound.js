@@ -7,6 +7,7 @@ import { POINTS } from "./engraving.js";
 const BANDS = 48;
 const LENGTH = 1024; // points that are remembered; more than ever fit in the window
 const SWELLING = 0.38; // the part of a change in the voice that is taken up at once
+const SPEAKING = 0.9; // probability of speech from which on it can be told how much louder a voice was made
 const FAINTEST = 0.01; // loudness that would not bend a line by a pixel
 
 const indexOf = (point) => (((point % LENGTH) + LENGTH) % LENGTH) * BANDS;
@@ -45,12 +46,14 @@ export class Sound {
   newest = 0; // the last column whose curves are drawn
   audible = 0; // the last column in which there was any sound
   #next = 0; // the column of the last meter
+  #lift = 0; // by how much louder a voice comes out than it went in
   #spoken = new Float32Array(BANDS); // the voice, evened out once
   #voice = new Curves();
   #noise = new Curves();
 
   /** Everything before the next meter was silence. */
   clear() {
+    this.#lift = 0;
     this.#spoken.fill(0);
     this.#voice.clear();
     this.#noise.clear();
@@ -59,14 +62,20 @@ export class Sound {
   }
 
   /** What was measured at `column`. */
-  add({ before, after }, column) {
+  add({ before, after, speech }, column) {
+    // Where a voice is loudest, there is hardly any noise in it. Without this, a voice that is made louder would
+    // hide the noise taken out beside it, and one that is made softer would look like noise.
+    if (speech > SPEAKING) {
+      const top = after.indexOf(Math.max(...after));
+      this.#lift += (after[top] - before[top] - this.#lift) * 0.1;
+    }
     const count = (this.#next - this.newest) * POINTS;
     const coming = (column - this.#next) * POINTS;
     const base = this.newest * POINTS;
     for (let band = 0; band < BANDS; band++) {
       const kept = after[band];
       const spoken = Math.max(0, (kept - 0.08) / 0.92);
-      const taken = Math.sqrt(Math.max(0, before[band] ** 2 - kept ** 2));
+      const taken = Math.sqrt(Math.max(0, before[band] ** 2 - Math.max(0, kept - this.#lift) ** 2));
       // Noise breaks: quickly up, slowly down. A voice swells, so it is evened out twice.
       this.#spoken[band] += (spoken - this.#spoken[band]) * SWELLING;
       const voice = this.#voice.last[band];

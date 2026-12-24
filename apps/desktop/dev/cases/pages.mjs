@@ -48,6 +48,9 @@ const PAGES = {
   setup: ["on=1&platform=windows&microphone=missing", null],
   "a newer microphone": ["on=1&microphone=outdated", null],
   "another output": ["on=1&call=1", (tab) => tab.selectOption("#output", "out-1")],
+  "a cable for every app": ["on=1&platform=windows&call=1", null],
+  "without every app": ["platform=windows&every=refused", (tab) => tab.clock.runFor(6000)],
+  "no sound for the apps": ["on=1&error=other", (tab) => tab.clock.runFor(4000)],
   trial: ["trial=1", openTrial],
   "trial before it": ["", openTrial],
   files: ["files=1", (tab) => press(tab, "Files")],
@@ -56,7 +59,8 @@ const PAGES = {
   "first run": ["first=1", null],
   "first run, the microphone": ["first=1", (tab) => press(tab, "Let Quell listen")],
   "first run, the cable": ["first=1&platform=windows&microphone=missing", (tab) => press(tab, "Later")],
-  "first run, call apps": ["first=1&platform=linux", (tab) => press(tab, "Later")],
+  "first run, one app": ["first=1&platform=linux&every=0", (tab) => press(tab, "Later")],
+  "first run, every app": ["first=1&platform=linux", (tab) => press(tab, "Later")],
 };
 
 const cases = {

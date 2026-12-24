@@ -519,20 +519,18 @@ nav button:active, #first-skip:active { background: color-mix(in srgb, var(--ink
 #live .lettering { grid-column: 2; }
 #live .shore { display: grid; grid-template-columns: repeat(auto-fit, minmax(12.5rem, 1fr)); gap: 1rem var(--beside); }
 #live .toggle, #call-links { margin-top: 0.75rem; }
+#live .toggle ~ .toggle, #live .toggle + #call-links { margin-top: 0.5rem; }
 #output-hint { margin-top: 0.375rem; }
 #call-name { padding: 0.375rem 0 0.125rem; font-weight: 500; }
 #call-links { min-height: 1.75rem; }
 #call .label + .label { margin-top: 0.125rem; }
-/* Beside each other, all three stand on the same lines. The last one has room for the name of the cable. */
+/* Beside each other, all three stand on the same lines, down to the first switch. The last one has room for the name of the cable. */
 @media (width >= 40rem) {
-  #live .shore { grid-template: repeat(3, auto) minmax(2.5rem, auto) repeat(2, auto) / var(--axis) minmax(0, 1fr) minmax(13.5rem, 1fr); gap: 0; padding-inline: 0; }
+  #live .shore { grid-template: repeat(3, auto) 1fr / var(--axis) minmax(0, 1fr) minmax(13.5rem, 1fr); gap: 0; padding-inline: 0; }
   #live .shore > * { grid-row: 1 / -1; display: grid; grid-template: subgrid / minmax(0, 1fr); align-items: start; padding: 0 calc(var(--margin) / 2) 0 var(--beside); }
   #live .shore > :first-child { padding: 0 var(--beside) 0 var(--margin); }
   #live .shore > :last-child { padding: 0 var(--margin) 0 calc(var(--margin) / 2); }
-  #live .toggle { grid-row: 4 / 6; grid-template-rows: subgrid; }
-  #call-links { grid-row: 4; }
-  #call-use, #call-renew { grid-row: 5; }
-  #call-outdated { grid-row: 6; }
+  .switches { grid-row: 4; }
 }
 
 /* Hear the difference ------------------------------------------------------ */
@@ -751,6 +749,7 @@ dialog .actions { margin-top: 1rem; }
   #trial .caption { padding-left: var(--margin); }
   #files .caption { grid-column: 1 / 4; padding-left: var(--margin); }
   #files .caption + .caption { grid-row: 5; }
+  #live .shore > :first-child { grid-row: span 2; }
   #files-list .links { grid-area: 3 / 2; }
   [data-part="strip"] { grid-row: 4; }
   #settings .scroll { grid-template-columns: minmax(0, 1fr); }

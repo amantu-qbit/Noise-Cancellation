@@ -4,8 +4,11 @@ import assert from "node:assert/strict";
 import { CANT_PICK, EXCLUSIVE, focused, isOn, plain, press, pressAt, text } from "./common.mjs";
 
 const HEARS = "Your microphone hears your voice, and a lot of noise";
-const CALL = "In your call app, pick Quell Microphone Copy the name Where?";
-const CABLE = "In your call app, pick CABLE Output (VB-Audio Virtual Cable) Copy the name Where?";
+const EVERY = "Use Quell in every app If an app uses another one, pick this one there";
+const CALL = `Microphone of every app Quell Microphone ${EVERY} Copy the name Where?`;
+const CABLE = `Microphone of every app CABLE Output (VB-Audio Virtual Cable) ${EVERY} Copy the name Where?`;
+const byHand = (hint) => `In your call app, pick Quell Microphone Use Quell in every app ${hint} Copy the name Where?`;
+const SILENT = "The Quell microphone is silent now Use Quell in every app";
 
 // What the page says and offers: address, and what is different from Quell that is off, or on.
 const OFF = { title: "Quell is off", sign: "off", heard: "", sent: "", lettering: "not listening", notice: "", offers: "", call: CALL };
@@ -28,9 +31,10 @@ const LIVE = {
   "on=1&error=busy": { ...BROKEN, notice: EXCLUSIVE, offers: "Try again" },
   "on=1&error=other": { ...BROKEN, title: "Quell has stopped", notice: "The device does not answer.", offers: "Try again Get help" },
   "on=1&error=no_output": {
-    ...UNHEARD, sent: "What comes out nothing at the moment", call: "The Quell microphone is silent now", notice: "The output “Jabra Evolve2 65” was disconnected.",
+    ...UNHEARD, sent: "What comes out nothing at the moment", call: `${SILENT} Not while the clean sound goes somewhere else`, notice: "The output “Jabra Evolve2 65” was disconnected.",
   },
   "call=1&error=busy": { ...OFF, sign: "trouble", sent: "Others hear nothing at the moment", lettering: "", notice: EXCLUSIVE, call: `${CALL} In use now` },
+  "every=0": { ...OFF, call: byHand("Then you don’t have to pick it") },
   "microphone=missing": { ...OFF, lettering: "", notice: CANT_PICK, offers: "Add the Quell microphone", call: "" },
   "on=1&microphone=missing": { ...UNHEARD, notice: CANT_PICK, offers: "Add the Quell microphone" },
   "on=1&microphone=missing&platform=windows": { ...UNHEARD, notice: CANT_PICK, offers: "Open VB-Audio’s page" },
@@ -112,6 +116,8 @@ const cases = {
       choose_input: [(tab) => tab.selectOption("#input", "in-2"), (tab) => tab.inputValue("#input"), ""],
       choose_output: [(tab) => tab.selectOption("#output", "out-2"), (tab) => tab.inputValue("#output"), ""],
       set_echo: [(tab) => tab.click("#echo"), (tab) => tab.isChecked("#echo"), true],
+      set_voice: [(tab) => tab.click("#voice"), (tab) => tab.isChecked("#voice"), true],
+      set_every_app: [(tab) => tab.click("#every"), (tab) => tab.isChecked("#every"), true],
       set_listening: [(tab) => tab.click("#listening"), (tab) => tab.isChecked("#listening"), false],
       set_limit: [(tab) => tab.press("#staff [role=slider]", "PageDown"), (tab) => tab.getAttribute("#staff [role=slider]", "aria-valuenow"), "60"],
     };
@@ -188,6 +194,57 @@ const cases = {
     assert.equal(await hint(), "Can’t hear the loudspeakers just now");
   },
 
+  async "why not every app uses Quell"({ open }) {
+    const call = (tab) => text(tab, "#call");
+    const refused = await open("every=refused");
+    await refused.clock.runFor(3000);
+    assert.equal(await call(refused), byHand("This takes a moment"));
+    await refused.clock.runFor(3000);
+    assert.equal(await call(refused), byHand("Your system doesn’t allow it. Pick it in your app yourself."));
+
+    // Off by hand, on again, and then taken by somebody else.
+    const taken = await open("every=taken");
+    await taken.click("#every");
+    assert.equal(await call(taken), byHand("Then you don’t have to pick it"));
+    await taken.click("#every");
+    assert.equal(await call(taken), CALL);
+    await taken.clock.runFor(4500);
+    assert.equal(await call(taken), byHand("Another microphone was chosen for all apps, so Quell has stepped back"));
+    assert.equal(await text(taken, "#spoken"), "Another microphone was chosen for all apps, so Quell has stepped back");
+    assert.equal(await taken.isChecked("#every"), false);
+
+    // Without sound the apps get their usual microphone back.
+    for (const [query, title, hint] of [
+      ["on=1&error=busy", "Quell can’t hear you", "Until Quell hears you, your apps use your own microphone"],
+      ["error=no_microphone", "Quell is off", "As soon as a microphone is connected"],
+    ]) {
+      const tab = await open(query);
+      await tab.clock.runFor(4000);
+      assert.equal(await call(tab), `${SILENT} ${hint}`);
+      assert.equal(await text(tab, "#live h1"), title);
+      assert.equal(await tab.getAttribute("#sign", "data-is"), "trouble");
+      assert.equal(await text(tab, "#live-sent"), "Others hear you without Quell");
+      assert.match(await text(tab, "#live-notice"), /, and Quell goes on by itself\./);
+    }
+  },
+
+  async "a voice that is made louder is not taken for noise"({ open }) {
+    const tab = await open("on=1");
+    for (let second = 0; second < 25; second++) {
+      await tab.clock.runFor(1000);
+      assert.doesNotMatch(await text(tab, "#live-sent"), /noise/, `after ${second} seconds more`);
+    }
+  },
+
+  async "the voice is made better only if somebody wants that"({ open }) {
+    const tab = await open("on=1&lag=60");
+    assert.equal(await tab.isChecked("#voice"), true);
+    await tab.click("#voice");
+    await tab.clock.runFor(1500);
+    assert.equal(await tab.isChecked("#voice"), false);
+    assert.equal(await tab.evaluate(() => engine.state.live.voice), false);
+  },
+
   async "where to pick the microphone"({ open }) {
     const tab = await open("");
     await press(tab, "Copy the name");
@@ -196,6 +253,7 @@ const cases = {
     assert.equal(await tab.inputValue("#paste"), "Quell Microphone");
     await press(tab, "Where?");
     assert.equal(await text(tab, "#where-title"), "In your call app, pick Quell Microphone");
+    assert.match(await text(tab, "#where-every"), /^Apps that are set to Default use Quell by themselves\./);
     assert.equal(await tab.locator("#where tbody tr").count(), 7, "six apps, and any other");
     const { y } = await tab.locator("#where").boundingBox();
     const header = await tab.locator("#live header").boundingBox();
@@ -205,6 +263,9 @@ const cases = {
     await press(tab, "Where?");
     await press(tab, "Done");
     assert.equal(await focused(tab), "call-where");
+    await tab.click("#every");
+    await press(tab, "Where?");
+    assert.equal(await tab.isVisible("#where-every"), false);
   },
 
   async "a call that hears nothing"({ open }) {
