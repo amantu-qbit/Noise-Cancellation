@@ -12,6 +12,9 @@
 //   ?trial=1                        begin with a finished recording
 //   ?microphone=missing|installing|needs_restart|refused|outdated|plays_system
 //                                   what is the matter with the Quell microphone
+//   ?every=0|refused|taken          the Quell microphone isn't the default of the system because
+//                                   the person doesn't want that, or the system doesn't, or
+//                                   because another app insists on another one after four seconds
 //   ?install=fails                  nobody types the password or installs the cable
 //   ?error=asking|permission|busy|other|no_microphone|microphone_lost|no_output
 //                                   what goes wrong as soon as somebody needs the sound
@@ -30,6 +33,7 @@ const query = new URLSearchParams(location.search);
 const platform = query.get("platform") ?? "macos";
 const matter = query.get("microphone");
 const wrong = query.get("error");
+const every = query.get("every");
 const sound = query.get("sound");
 const lag = Number(query.get("lag"));
 
@@ -93,6 +97,7 @@ const state = {
     on: query.has("on"), status: "off", error: null,
     input: wrong === "microphone_lost" ? "in-2" : null,
     output: wrong === "no_output" ? "out-2" : null,
+    every_app: every !== "0", every_app_active: false,
     limit_db: 60, echo: true, echo_active: false, model: "neural", listening: false,
   },
   names: { input: null, output: null },
@@ -193,6 +198,8 @@ function judge() {
   if (problem && live.status !== "error") complaint = null;
   live.error = complaint ?? problem;
   live.status = problem || (complaint && !live.on) ? "error" : !live.on ? "off" : !needed ? "waiting" : open && known ? "running" : "starting";
+  live.every_app_active =
+    live.every_app && every !== "refused" && known && live.output === null && microphone.state === "ready" && devices.inputs.length > 0;
   live.echo_active = live.on && open && live.echo && query.get("echo") !== "deaf";
 }
 const hears = () => state.live.on && watched && open && known && !inputProblem();
@@ -212,6 +219,12 @@ if (!known) {
 if (query.get("call") === "later") {
   setTimeout(() => {
     state.microphone.in_use = true;
+    changed();
+  }, 4000);
+}
+if (every === "taken") {
+  setTimeout(() => {
+    state.live.every_app = false;
     changed();
   }, 4000);
 }
@@ -249,6 +262,7 @@ const commands = {
     complaint = null;
     state.live.output = id;
   },
+  set_every_app: ({ on }) => void (state.live.every_app = on),
   set_limit: ({ db }) => void (state.live.limit_db = db),
   set_echo: ({ on }) => void (state.live.echo = on),
   set_model: ({ model }) => void (state.live.model = model),

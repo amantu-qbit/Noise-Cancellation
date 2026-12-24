@@ -8,8 +8,9 @@
 //! PulseAudio prefers it also to a real output whose jacks say that nothing is plugged in. Some say
 //! so although somebody listens there, so what goes to nobody is passed on to such an output.
 //!
-//! What is the default is the server's business. It remembers what the person has chosen, also
-//! while that is not there, and lets the Quell microphone be the default again only if it was.
+//! What is the default is not decided here. The server remembers what was chosen, also while that is
+//! not there, and lets the Quell microphone be the default again by itself only if it was. It is
+//! chosen by the person, or for him by `everywhere`, which takes that back before the modules go.
 
 use super::VirtualMicrophone;
 use crate::clock;
@@ -188,6 +189,10 @@ impl VirtualMicrophone for Modules {
             state,
             ..Default::default()
         }
+    }
+
+    fn input(&self) -> Option<String> {
+        Some(SOURCE.into())
     }
 
     fn is_used(&self) -> bool {

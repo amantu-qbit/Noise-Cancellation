@@ -9,15 +9,14 @@ mod files;
 mod play;
 
 use crate::clock;
+use crate::everywhere::{default, Everywhere};
 use crate::live::{Input, Loopback, Output};
 use crate::microphone::VirtualMicrophone;
 use crate::player::Player;
 use crate::scout::{settle, Scout, Then, View};
 use crate::slot::{Key, Moving, Slot};
 use crate::sound::{mute, Lost, Own, Sound};
-use crate::state::{
-    Choices, Code, Device, Devices, Event, MicrophoneState, Model, Problem, State, Status, LIMITS,
-};
+use crate::state::{Choices, Code, Event, MicrophoneState, Model, Problem, State, Status, LIMITS};
 use crate::trial::{Recording, Take};
 use crate::work::{Outlet, FRAME};
 use std::collections::HashMap;
@@ -109,12 +108,13 @@ pub struct Controller {
     sound: Arc<dyn Sound>,
     microphone: Arc<dyn VirtualMicrophone>,
     scout: Scout,
+    everywhere: Arc<Everywhere>,
     /// What came of the last look for devices, if there was one.
     seen: Option<Result<(), Problem>>,
     /// Names of all devices that were ever seen, by id.
     names: HashMap<String, String>,
-    /// The devices that were the default before.
-    usual: [Option<String>; 2],
+    /// The output that was the default before.
+    usual: Option<String>,
     /// By how many frames a microphone had to be held back for the echo of an output.
     held: HashMap<[String; 2], u32>,
     /// Whether the Quell microphone is being installed or removed, and which of both.
@@ -153,11 +153,11 @@ pub struct Controller {
 
 impl Controller {
     /// Start the thread. The last channel is closed when it has ended. Clean files are kept in
-    /// `base`.
+    /// `base`, and in the file `usual` what was the default microphone before ours.
     pub fn start(
         sound: Arc<dyn Sound>,
         microphone: Arc<dyn VirtualMicrophone>,
-        base: PathBuf,
+        [base, usual]: [PathBuf; 2],
         choices: &Choices,
         on_event: Box<dyn FnMut(Event) + Send>,
     ) -> (Mail, Arc<Mutex<Shared>>, Receiver<()>) {
@@ -170,17 +170,25 @@ impl Controller {
         let shared = Arc::new(Mutex::new(shared));
         let (sender, inbox) = channel();
         let mail = Mail(sender);
+        let everywhere = Everywhere::new(sound.clone(), usual, claims(&state));
+        let everywhere = Arc::new(everywhere);
         let controller = Self {
             state,
             shared: shared.clone(),
             on_event,
-            scout: Scout::start(sound.clone(), microphone.clone(), mail.clone()),
+            scout: Scout::start(
+                sound.clone(),
+                microphone.clone(),
+                everywhere.clone(),
+                mail.clone(),
+            ),
+            everywhere,
             mail: mail.clone(),
             sound,
             microphone,
             seen: None,
             names: HashMap::new(),
-            usual: [None, None],
+            usual: None,
             held: HashMap::new(),
             changing: None,
             then: Vec::new(),
@@ -252,19 +260,22 @@ impl Controller {
             speakers,
             player,
             microphone,
+            everywhere,
             files,
             ..
         } = self;
         let (done, wait) = channel::<()>();
         // Outputs and players fade out, all at the same time.
-        let outputs: [Box<dyn FnOnce() + Send>; 4] = [
+        let streams: [Box<dyn FnOnce() + Send>; 5] = [
+            // Does not wait for any of them: people would record nothing afterwards.
+            Box::new(move || everywhere.release()),
             Box::new(|| drop(main)),
             Box::new(|| drop(listening)),
             Box::new(|| drop(player)),
             Box::new(|| drop((input, speakers))),
         ];
         let close = move || {
-            thread::scope(|scope| outputs.map(|close| scope.spawn(close)).map(|_| ()));
+            thread::scope(|scope| streams.map(|close| scope.spawn(close)).map(|_| ()));
             microphone.close();
             files.close();
             drop(done);
@@ -331,6 +342,10 @@ impl Controller {
 
     /// Compare what should be open with what is.
     fn arrange(&mut self, now: f64) {
+        let claims = claims(&self.state) && self.changing.is_none();
+        if self.everywhere.want(claims) {
+            self.scout.look(None);
+        }
         let live = self.state.live.on;
         let flows = live || self.is_called(now);
         let output = self.wanted_output();
@@ -625,8 +640,8 @@ impl Controller {
     pub fn see(&mut self, news: Option<View>, then: Option<Then>) {
         self.then.extend(then);
         let Some(view) = news else { return };
-        let (mut devices, mut microphone, seen) = match view {
-            Ok((devices, microphone)) => (devices, microphone, Ok(())),
+        let (mut devices, mut microphone, outcome, seen) = match view {
+            Ok((devices, microphone, outcome)) => (devices, microphone, outcome, Ok(())),
             Err(problem) => {
                 let missing = MicrophoneState::Missing;
                 let microphone = self.state.microphone.clone();
@@ -634,13 +649,12 @@ impl Controller {
                     state: missing,
                     ..microphone
                 };
-                (Devices::default(), microphone, Err(problem))
+                let (devices, outcome) = Default::default();
+                (devices, microphone, outcome, Err(problem))
             }
         };
         self.seen = Some(seen);
-        let [input, output] = &mut self.usual;
-        settle(&mut devices.inputs, input);
-        settle(&mut devices.outputs, output);
+        settle(&mut devices.outputs, &mut self.usual);
         for device in devices.inputs.iter().chain(&devices.outputs) {
             self.names.insert(device.id.clone(), device.name.clone());
         }
@@ -649,6 +663,9 @@ impl Controller {
         }
         self.state.devices = devices;
         self.state.microphone = microphone;
+        let live = &mut self.state.live;
+        live.every_app &= !outcome.given_in;
+        live.every_app_active = outcome.active;
         self.hurry();
     }
 
@@ -680,6 +697,10 @@ impl Controller {
         self.state.live.output = id;
     }
 
+    pub fn set_every_app(&mut self, on: bool) {
+        self.state.live.every_app = on;
+    }
+
     pub fn set_limit(&mut self, db: f32) {
         if db.is_finite() {
             self.state.live.limit_db = db.clamp(LIMITS[0], LIMITS[1]);
@@ -701,7 +722,9 @@ impl Controller {
             self.state.microphone.state = MicrophoneState::Installing;
         }
         let (microphone, mail) = (self.microphone.clone(), self.mail.clone());
+        let everywhere = self.everywhere.clone();
         let run = move || {
+            everywhere.release();
             let result = match change {
                 Change::Install => microphone.install(),
                 Change::Remove => microphone.remove(),
@@ -727,12 +750,10 @@ impl Controller {
     }
 }
 
-/// The id of the device that stands for the default.
-fn default(devices: &[Device]) -> Option<String> {
-    devices
-        .iter()
-        .find(|device| device.default)
-        .map(|device| device.id.clone())
+/// Whether the Quell microphone shall be the default, as far as that is up to the person. Without
+/// any sound on its way there everybody would record nothing.
+fn claims(state: &State) -> bool {
+    state.live.every_app && state.live.output.is_none()
 }
 
 /// Seconds until the slot has to be looked at again.

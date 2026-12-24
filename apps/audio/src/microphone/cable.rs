@@ -2,8 +2,11 @@
 //! played into one end comes out of the other, and apps see that as a microphone.
 
 use super::VirtualMicrophone;
+use crate::everywhere::{default, Defaults};
+use crate::scout::settle;
 use crate::sound::{Begin, Lost, Sound, Stream, Supply};
-use crate::state::{Code, Device, Devices, Microphone, MicrophoneState, Problem};
+use crate::state::{Code, Device, Devices, Kind, Microphone, MicrophoneState, Problem};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// A cable of the kind that people have.
@@ -66,6 +69,10 @@ impl Make {
 pub struct Cable {
     sound: Arc<dyn Sound>,
     ends: Mutex<Option<Ends>>,
+    /// The output that was the default before the cable.
+    usual: Mutex<Option<String>>,
+    /// Whether the cable has been the default output since the app began, and was put aside.
+    put_right: AtomicBool,
 }
 
 /// The ids of the end to play into, and of the one that others record from.
@@ -80,11 +87,49 @@ impl Cable {
         Self {
             sound,
             ends: Mutex::new(None),
+            usual: Mutex::new(None),
+            put_right: AtomicBool::new(false),
         }
     }
 
     fn ends(&self) -> MutexGuard<'_, Option<Ends>> {
         self.ends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Make another one of the `outputs` the default wherever one of the `cables` is it: the setup
+    /// of a cable does that, and then nobody hears the computer any more. It is done only once.
+    /// Whoever chooses the cable again after that knows why. Returns whether anything was changed.
+    fn put_right(&self, cables: &[String], outputs: &[Device]) -> bool {
+        let mut outputs = outputs.to_vec();
+        let mut usual = self.usual.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nobody hears what is played to another cable either.
+        outputs.retain(|device| {
+            let is_usual = device.default || Some(&device.id) == usual.as_ref();
+            is_usual || device.kind != Kind::Virtual
+        });
+        settle(&mut outputs, &mut usual);
+        let Some(output) = default(&outputs) else {
+            return false;
+        };
+        if self.put_right.load(Relaxed) {
+            return false;
+        }
+        let Ok(now) = self.sound.default_outputs() else {
+            return false;
+        };
+        let instead = |now: Option<String>| {
+            now.filter(|now| cables.contains(now))
+                .map(|_| output.clone())
+        };
+        let defaults = Defaults {
+            general: instead(now.general),
+            calls: instead(now.calls),
+        };
+        if defaults == Defaults::default() {
+            return false;
+        }
+        self.put_right.store(true, Relaxed);
+        self.sound.set_defaults(&defaults).is_ok()
     }
 }
 
@@ -101,21 +146,26 @@ impl VirtualMicrophone for Cable {
             *ends = None;
             return Microphone::default();
         };
+        let owned = devices.outputs.iter().filter(|device| make.owns(device));
         // Windows does this now and then when a cable is installed.
-        let plays_system = devices
-            .outputs
-            .iter()
-            .any(|device| device.default && make.owns(device));
+        let mut plays_system = owned.clone().any(|device| device.default);
+        let owned: Vec<String> = owned.map(|device| device.id.clone()).collect();
         *ends = Some(found);
         // Else the clean sound could go round in a circle.
         devices.inputs.retain(|device| !make.owns(device));
         devices.outputs.retain(|device| !make.owns(device));
+        drop(ends);
+        plays_system &= !self.put_right(&owned, &devices.outputs);
         Microphone {
             state: MicrophoneState::Ready,
             name,
             plays_system,
             ..Default::default()
         }
+    }
+
+    fn input(&self) -> Option<String> {
+        self.ends().as_ref().map(|ends| ends.record.clone())
     }
 
     fn is_used(&self) -> bool {
@@ -257,5 +307,57 @@ mod tests {
         );
         assert_eq!(name.unwrap(), "CABLE Output (VB-Audio Virtual Cable)");
         assert_eq!(left.len(), 4);
+    }
+
+    #[test]
+    fn a_cable_that_the_computer_plays_into_is_put_aside_once() {
+        let computer = Computer::default();
+        let device = |id: &str, name: &str, kind| Device {
+            id: id.into(),
+            name: name.into(),
+            default: false,
+            kind,
+        };
+        let cable = "CABLE Input (VB-Audio Virtual Cable)";
+        let mixer = "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)";
+        computer.room().devices = Devices {
+            inputs: vec![device(
+                "record",
+                "CABLE Output (VB-Audio Virtual Cable)",
+                Kind::Virtual,
+            )],
+            outputs: vec![
+                device("cable", cable, Kind::Virtual),
+                device("mixer", mixer, Kind::Virtual),
+            ],
+        };
+        computer.room().set_default_output("cable");
+        let microphone = Cable::new(Arc::new(computer.clone()));
+        let plays_system = |microphone: &Cable| {
+            let mut devices = computer.room().devices.clone();
+            microphone.check(&mut devices).plays_system
+        };
+        let now = || {
+            let [_, output] = computer.room().defaults();
+            [output.general, output.calls].map(Option::unwrap)
+        };
+        assert!(plays_system(&microphone), "nobody would hear the mixer");
+        let speakers = device("speakers", SPEAKERS, Kind::Builtin);
+        computer.room().devices.outputs.push(speakers);
+        assert!(!plays_system(&microphone));
+        assert_eq!(now(), ["speakers", "speakers"]);
+        // Somebody wants it like that.
+        computer.room().set_default_output("cable");
+        assert!(plays_system(&microphone));
+        assert_eq!(now(), ["cable", "cable"]);
+
+        // Where only calls are lost in the cable, nothing else is changed. What was the default
+        // before is taken, be it a mixer.
+        let microphone = Cable::new(Arc::new(computer.clone()));
+        computer.room().set_default_output("mixer");
+        assert!(!plays_system(&microphone));
+        computer.room().for_calls[1] = Some("cable".into());
+        assert!(!plays_system(&microphone));
+        assert_eq!(now(), ["mixer", "mixer"]);
     }
 }

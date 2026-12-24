@@ -33,6 +33,7 @@ pub fn all() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         set_live,
         choose_input,
         choose_output,
+        set_every_app,
         set_limit,
         set_echo,
         set_model,
@@ -110,6 +111,11 @@ fn choose_input(id: Option<String>, quell: Quell) {
 #[tauri::command]
 fn choose_output(id: Option<String>, quell: Quell) {
     quell.engine(|engine| engine.choose_output(id));
+}
+
+#[tauri::command]
+fn set_every_app(on: bool, quell: Quell) {
+    quell.engine(|engine| engine.set_every_app(on));
 }
 
 #[tauri::command]

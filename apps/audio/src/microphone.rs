@@ -27,6 +27,9 @@ pub trait VirtualMicrophone: Send + Sync {
     /// of the lists.
     fn check(&self, devices: &mut Devices) -> Microphone;
 
+    /// The id of the input that others record from, if it was there at the last check.
+    fn input(&self) -> Option<String>;
+
     /// Whether an app records from it right now, as in [`Sound::is_recorded`].
     fn is_used(&self) -> bool;
 

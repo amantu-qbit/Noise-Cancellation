@@ -1,8 +1,10 @@
 //! What the shell of the app calls.
 
 use crate::controller::{lock, Change, Controller, Figures, Mail, Shared};
+use crate::everywhere::Everywhere;
 use crate::files;
 use crate::microphone::{self, VirtualMicrophone};
+use crate::scout;
 use crate::sound::{self, Sound};
 use crate::state::{Choices, Event, Model, Problem, Side, State};
 use std::path::PathBuf;
@@ -18,8 +20,9 @@ mod tests;
 /// The engine room of the app.
 ///
 /// No method waits for anything: what a call leads to is seen in the state, and what has gone
-/// wrong as well. Dropping the engine closes all devices, takes the Quell microphone away where
-/// it was made on the fly, and removes clean files that nobody has saved.
+/// wrong as well. Dropping the engine closes all devices, makes the microphone of the person the
+/// default again, takes the Quell microphone away where it was made on the fly, and removes clean
+/// files that nobody has saved.
 pub struct Engine {
     mail: Mail,
     shared: Arc<Mutex<Shared>>,
@@ -32,21 +35,39 @@ const FAREWELL: Duration = Duration::from_secs(3);
 impl Engine {
     /// Start with what the person has chosen last time. `on_event` is called from a thread of the
     /// engine whenever there is news for the window, and should not wait for anything either.
-    pub fn new(choices: Choices, on_event: impl FnMut(Event) + Send + 'static) -> Self {
+    ///
+    /// `usual` is a file, the same one at each start, in which the engine keeps what the default
+    /// microphone was before it made its own the default.
+    pub fn new(
+        choices: Choices,
+        usual: PathBuf,
+        on_event: impl FnMut(Event) + Send + 'static,
+    ) -> Self {
         let sound = sound::system();
         let microphone = microphone::system(sound.clone());
-        Self::with(sound, microphone, files::base(), choices, on_event)
+        Self::with(sound, microphone, [files::base(), usual], choices, on_event)
+    }
+
+    /// Make the microphone of the person the default again if an engine with the same file `usual`
+    /// had no opportunity to do so, and none is running. Returns when that is done.
+    pub fn tidy(usual: PathBuf) {
+        let sound = sound::system();
+        let microphone = microphone::system(sound.clone());
+        let everywhere = Everywhere::new(sound.clone(), usual, false);
+        // Whatever is not possible now has to be done by hand.
+        let _ = scout::scan(&*sound, &*microphone, &everywhere);
+        microphone.close();
     }
 
     fn with(
         sound: Arc<dyn Sound>,
         microphone: Arc<dyn VirtualMicrophone>,
-        base: PathBuf,
+        places: [PathBuf; 2],
         choices: Choices,
         on_event: impl FnMut(Event) + Send + 'static,
     ) -> Self {
         let (mail, shared, end) =
-            Controller::start(sound, microphone, base, &choices, Box::new(on_event));
+            Controller::start(sound, microphone, places, &choices, Box::new(on_event));
         Self { mail, shared, end }
     }
 
@@ -78,6 +99,13 @@ impl Engine {
     pub fn choose_output(&self, id: Option<String>) {
         self.mail
             .send(move |controller| controller.choose_output(id));
+    }
+
+    /// Have the Quell microphone be the default of the system, so that all programs record from it
+    /// that have not been told to use another one.
+    pub fn set_every_app(&self, on: bool) {
+        self.mail
+            .send(move |controller| controller.set_every_app(on));
     }
 
     /// Lower noise by `db` at the most, from 6 to 60.

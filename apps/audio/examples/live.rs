@@ -6,7 +6,7 @@
 //!
 //! Without a number it runs until the input ends (Ctrl-D). The options:
 //! `input=ID` and `output=ID` choose devices, `limit=DB`, `model=neural|statistical`,
-//! `echo=on|off`, `listen=on`, `trial=on` records and plays a trial first. With `meter=off` it is as
+//! `echo=on|off`, `every=on` (make the microphone of Quell the default), `listen=on`, `trial=on` records and plays a trial first. With `meter=off` it is as
 //! if the window were closed: the microphone is open only while an app uses the one of Quell.
 
 use quell_audio::{Choices, Engine, Event, Meter, Model, Side, State, Status, TrialState};
@@ -15,7 +15,10 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 fn main() {
-    let mut choices = Choices::default();
+    let mut choices = Choices {
+        every_app: false,
+        ..Default::default()
+    };
     let (mut seconds, mut listen, mut meter, mut trial) = (None, false, true, false);
     for argument in std::env::args().skip(1) {
         let (name, value) = argument.split_once('=').unwrap_or(("seconds", &argument));
@@ -27,6 +30,7 @@ fn main() {
             ("model", "neural") => choices.model = Model::Neural,
             ("model", "statistical") => choices.model = Model::Statistical,
             ("echo", value) => choices.echo = value == "on",
+            ("every", value) => choices.every_app = value == "on",
             ("listen", value) => listen = value == "on",
             ("meter", value) => meter = value == "on",
             ("trial", value) => trial = value == "on",
@@ -36,7 +40,8 @@ fn main() {
 
     let (sender, events) = channel();
     let ended = sender.clone();
-    let engine = Engine::new(choices, move |event| {
+    let usual = std::env::temp_dir().join("quell-usual-microphone.json");
+    let engine = Engine::new(choices, usual, move |event| {
         let _ = sender.send(Some(event));
     });
     engine.set_watched(meter);

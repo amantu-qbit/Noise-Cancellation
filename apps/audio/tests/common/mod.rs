@@ -12,6 +12,7 @@ use quell::synth::{mix_at_snr, rms, speech_like, white_noise, Rng};
 use quell_audio::{Choices, Engine, State, Status};
 #[cfg(target_os = "linux")]
 use server::{Listener, Player};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -122,8 +123,17 @@ struct App {
 }
 
 impl App {
+    /// One that leaves the default microphone alone.
     fn new() -> Self {
-        let engine = Engine::new(Choices::default(), |_| {});
+        Self::with(false)
+    }
+
+    fn with(every_app: bool) -> Self {
+        let choices = Choices {
+            every_app,
+            ..Default::default()
+        };
+        let engine = Engine::new(choices, usual(), |_| {});
         Self { engine }
     }
 
@@ -139,6 +149,11 @@ impl App {
             thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+/// The file for what the default microphone was before.
+fn usual() -> PathBuf {
+    std::env::temp_dir().join(format!("quell-test-usual-{}.json", std::process::id()))
 }
 
 fn running(state: &State) -> bool {
@@ -207,6 +222,28 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
     assert!(quiet[1] < 0.03 * quiet[0], "{quiet:?}");
     assert!(loud[1] > 0.5 * loud[0], "{loud:?}");
     assert!((0.01..0.2).contains(&delay));
+}
+
+/// How much louder the pauses are for a program that has not been told what to record from than for
+/// `real`, the microphone, while that hears a voice in noise.
+fn noise_by_default(real: &str) -> f32 {
+    let clock = Instant::now();
+    let both = [Listener::to_default(clock), Listener::start(real, clock)];
+    until("twelve seconds are heard", || {
+        both.iter()
+            .all(|listener| listener.heard().samples.len() > 12 * RATE)
+    });
+    let [default, real] = both.map(|listener| {
+        let samples = listener.heard().samples;
+        // Somebody speaks for most of the time. That is not to be missing.
+        assert!(rms(&samples[RATE..]) > 1e-3, "nothing is heard");
+        quietest(&samples[RATE..])
+    });
+    println!(
+        "the pauses are {:.0} dB louder by default",
+        20.0 * (default / real).log10()
+    );
+    default / real
 }
 
 /// Somebody at the other end of a call speaks. The loudspeakers play it, and `real`, the microphone

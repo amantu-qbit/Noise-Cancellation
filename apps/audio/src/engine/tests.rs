@@ -15,10 +15,11 @@ use std::thread::sleep;
 /// The longest that anything may take on a computer that has other things to do as well.
 const LONG: f64 = 20.0;
 
-/// Choices that leave the speakers alone.
+/// Choices that leave the speakers and the default microphone alone.
 fn quiet() -> Choices {
     Choices {
         echo: false,
+        every_app: false,
         ..Default::default()
     }
 }
@@ -54,7 +55,8 @@ impl Bench {
         let events = told.clone();
         let on_event = move |event| events.lock().unwrap().push((clock::now(), event));
         let (sound, microphone) = (Arc::new(computer.clone()), Arc::new(computer.clone()));
-        let engine = Engine::with(sound, microphone, folder.join("unsaved"), choices, on_event);
+        let places = [folder.join("unsaved"), folder.join("usual.json")];
+        let engine = Engine::with(sound, microphone, places, choices, on_event);
         let (sender, done) = channel();
         engine.microphone_check(move || sender.send(()).unwrap());
         done.recv_timeout(Duration::from_secs_f64(LONG))
@@ -430,6 +432,110 @@ fn the_default_is_followed_but_never_to_our_own_microphone() {
     bench.computer.room().unplug("usb");
     bench.until_open(&["mic", OURS[0]]);
     bench.until_running();
+}
+
+/// Choices with which the Quell microphone is the default.
+fn everywhere() -> Choices {
+    Choices {
+        every_app: true,
+        ..quiet()
+    }
+}
+
+fn default_input(bench: &Bench) -> String {
+    let [inputs, _] = bench.computer.room().defaults();
+    assert_eq!(inputs.general, inputs.calls);
+    inputs.general.unwrap()
+}
+
+#[test]
+fn every_app_hears_the_clean_voice_until_quell_ends() {
+    let mut bench = Bench::with(everywhere(), |_| {});
+    let state = bench.state();
+    assert!(state.live.every_app && state.live.every_app_active);
+    assert_eq!(default_input(&bench), OURS[1]);
+    // Off or on, with an app that records from the default: never from ourselves.
+    bench.computer.room().used = true;
+    bench.until_open(&["mic", OURS[0]]);
+    bench.set_live(true);
+    bench.until_running();
+    bench.until_quieter(OURS[0], 20.0..f32::INFINITY);
+    let state = bench.state();
+    let default = state.devices.inputs.iter().find(|device| device.default);
+    assert_eq!(default.unwrap().id, "mic", "it is still the usual one");
+    assert!(state.live.input.is_none() && state.live.every_app_active);
+
+    // A headset is plugged in, and Windows turns to it.
+    bench.computer.room().set_default_input("usb");
+    bench.until_open(&["usb", OURS[0]]);
+    bench.until("it is the default again", |state| {
+        state.live.every_app_active
+    });
+    assert_eq!(default_input(&bench), OURS[1]);
+    bench.quit();
+    assert_eq!(default_input(&bench), "usb");
+}
+
+#[test]
+fn ours_is_the_default_only_while_it_has_sound() {
+    let bench = Bench::with(everywhere(), |room| {
+        room.microphone = MicrophoneState::Missing;
+    });
+    let active = |on: bool| {
+        bench.until(&format!("it is the default: {on}"), |state| {
+            state.live.every_app_active == on
+        });
+        assert!(bench.state().live.every_app);
+        assert_eq!(default_input(&bench), if on { OURS[1] } else { "mic" });
+    };
+    active(false);
+    let (sender, done) = channel::<Result<(), Problem>>();
+    let wait = || {
+        let done = done.recv_timeout(Duration::from_secs_f64(LONG));
+        done.unwrap().unwrap();
+    };
+    let installed = sender.clone();
+    bench.microphone_install(move |result| installed.send(result).unwrap());
+    wait();
+    active(true);
+    bench.choose_output(Some("headset".into()));
+    active(false);
+    bench.choose_output(None);
+    active(true);
+    bench.microphone_remove(move |result| sender.send(result).unwrap());
+    wait();
+    active(false);
+}
+
+#[test]
+fn the_choice_is_off_when_the_person_or_somebody_else_wants_so() {
+    let bench = Bench::with(everywhere(), |_| {});
+    bench.set_every_app(false);
+    let off = |state: &State| !state.live.every_app_active;
+    bench.until("it is off", off);
+    assert_eq!(default_input(&bench), "mic");
+    bench.set_every_app(true);
+    bench.until("it is on", |state| state.live.every_app_active);
+
+    bench.computer.room().insists = Some("usb".into());
+    bench.computer.room().set_default_input("usb");
+    let state = bench.until("Quell gives in", |state| !state.live.every_app);
+    assert!(!state.live.every_app_active && !state.choices().every_app);
+    assert_eq!(default_input(&bench), "usb");
+    bench.computer.room().insists = None;
+    bench.set_every_app(true);
+    bench.until("it is on again", |state| state.live.every_app_active);
+}
+
+#[test]
+fn the_usual_microphone_is_put_back_even_if_a_device_hangs() {
+    let mut bench = Bench::with(everywhere(), |room| room.quirks("mic").hangs = true);
+    bench.set_live(true);
+    bench.until("it tries", |state| state.live.status == Status::Starting);
+    let begun = clock::now();
+    bench.engine = None;
+    assert!(clock::now() - begun < 3.0);
+    assert_eq!(default_input(&bench), "mic");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! What Quell needs from the sound system of a computer.
 
+use crate::everywhere::Defaults;
 use crate::pipe::Outflow;
 use crate::ring::{ring, Reader, Writer};
 use crate::state::{Code, Devices, Problem};
@@ -55,6 +56,19 @@ pub trait Sound: Send + Sync {
     ) -> Result<Stream, Problem> {
         self.play(output, begin, lost)
     }
+
+    /// The inputs that are the default at this very moment.
+    fn default_inputs(&self) -> Result<Defaults, Problem>;
+
+    /// The same for outputs. Only on Windows does anybody else get them wrong.
+    #[cfg(any(target_os = "windows", test))]
+    fn default_outputs(&self) -> Result<Defaults, Problem> {
+        Ok(Defaults::default())
+    }
+
+    /// Make these inputs the default, or on Windows outputs as well. Where there is none in
+    /// `defaults`, nothing is changed. The system may need a moment until it is so.
+    fn set_defaults(&self, defaults: &Defaults) -> Result<(), Problem>;
 
     /// Whether an app records from the input with the id `input` right now. If nobody can tell,
     /// the answer is yes: it is better to listen for nothing than to leave a call without sound.

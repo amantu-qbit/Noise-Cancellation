@@ -11,6 +11,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 
 const FILE: &str = "settings.json";
+/// What the default microphone was before the one of Quell. The engine writes it.
+const USUAL: &str = "usual-microphone.json";
 
 pub struct Shell {
     app: AppHandle,
@@ -53,7 +55,8 @@ struct Picture<'a> {
 
 impl Shell {
     pub fn start(app: &AppHandle) -> tauri::Result<()> {
-        let path = app.path().app_config_dir()?.join(FILE);
+        let folder = app.path().app_config_dir()?;
+        let path = folder.join(FILE);
         let kept = store::read(&path);
         let choices = kept.choices.clone();
         // Only what really is the case is shown.
@@ -62,7 +65,7 @@ impl Shell {
         let on = settings.start_on && settings.first_run_done;
 
         let told = app.clone();
-        let engine = Engine::new(choices, move |event| {
+        let engine = Engine::new(choices, folder.join(USUAL), move |event| {
             if let Some(shell) = told.try_state::<Self>() {
                 shell.hear(event);
             }
@@ -187,7 +190,7 @@ impl Shell {
         }
     }
 
-    /// The app ends.
+    /// The app ends. When this returns, nothing of it is left in the sound system.
     pub fn close(&self) {
         let mut engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
         let engine = engine.take();

@@ -3,6 +3,7 @@
 use super::{busy, denied, gone, mute};
 use super::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::clock;
+use crate::everywhere::Defaults;
 use crate::pulse::{self, text, Connection, End, Layout, Line};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
@@ -19,6 +20,27 @@ pub struct Server {
 impl Sound for Server {
     fn scan(&self) -> Result<Devices, Problem> {
         self.line.ask(scan).map_err(|_| mute())
+    }
+
+    fn default_inputs(&self) -> Result<Defaults, Problem> {
+        // An old line may get an old answer, which would look as if somebody else had chosen.
+        self.line.renew();
+        let info = |server: &mut Connection| server.ask(Command::GetServerInfo);
+        let info: protocol::ServerInfo = self.line.ask(info).map_err(|_| mute())?;
+        let name = info.default_source_name;
+        let name = name.map(|name| name.to_string_lossy().into_owned());
+        Ok(Defaults {
+            general: name.clone(),
+            calls: name,
+        })
+    }
+
+    fn set_defaults(&self, defaults: &Defaults) -> Result<(), Problem> {
+        let Some(input) = &defaults.general else {
+            return Ok(());
+        };
+        let change = |server: &mut Connection| server.tell(Command::SetDefaultSource(text(input)));
+        self.line.ask(change).map_err(told)
     }
 
     fn is_recorded(&self, input: &str) -> bool {

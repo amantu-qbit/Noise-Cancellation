@@ -1,6 +1,7 @@
 //! A computer that exists only in tests. Its devices run in real time and do whatever is bad.
 
 use crate::clock;
+use crate::everywhere::{default, Defaults};
 use crate::microphone::VirtualMicrophone;
 use crate::sound::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::state::{Code, Device, Devices, Kind, Microphone, MicrophoneState, Problem};
@@ -37,6 +38,14 @@ pub struct Room {
     pub opened: usize,
     /// The outputs of the streams that the person alone hears.
     pub own: Vec<(Own, String)>,
+    /// The default input and output for calls, if that is another one than for all else.
+    pub for_calls: [Option<String>; 2],
+    /// A program that makes this input the default whenever Quell has chosen another one.
+    pub insists: Option<String>,
+    /// Nobody may change what the default is.
+    pub fixed: bool,
+    /// How often that was tried.
+    pub changes: usize,
     /// What the outputs have played.
     pub played: HashMap<String, Vec<f32>>,
 }
@@ -100,6 +109,10 @@ impl Default for Room {
             open: Vec::new(),
             opened: 0,
             own: Vec::new(),
+            for_calls: [None, None],
+            insists: None,
+            fixed: false,
+            changes: 0,
             played: HashMap::new(),
         }
     }
@@ -121,7 +134,9 @@ impl Room {
         list.remove(list.iter().position(|device| device.id == id).unwrap())
     }
 
+    /// For calls as well, as when a headset is plugged in.
     pub fn set_default_input(&mut self, id: &str) {
+        self.for_calls[0] = None;
         self.devices
             .inputs
             .iter_mut()
@@ -129,10 +144,22 @@ impl Room {
     }
 
     pub fn set_default_output(&mut self, id: &str) {
+        self.for_calls[1] = None;
         self.devices
             .outputs
             .iter_mut()
             .for_each(|device| device.default = device.id == id);
+    }
+
+    pub fn defaults(&self) -> [Defaults; 2] {
+        let Devices { inputs, outputs } = &self.devices;
+        let general = [inputs, outputs].map(|devices| default(devices));
+        let [input, output] = &self.for_calls;
+        let pair = |general: &Option<String>, calls: &Option<String>| Defaults {
+            general: general.clone(),
+            calls: calls.clone().or(general.clone()),
+        };
+        [pair(&general[0], input), pair(&general[1], output)]
     }
 
     fn there(&self, id: &str) -> bool {
@@ -239,6 +266,44 @@ impl Sound for Computer {
             .map_or_else(|| Ok(room.devices.clone()), Err)
     }
 
+    fn default_inputs(&self) -> Result<Defaults, Problem> {
+        Ok(self.room().defaults()[0].clone())
+    }
+
+    fn default_outputs(&self) -> Result<Defaults, Problem> {
+        Ok(self.room().defaults()[1].clone())
+    }
+
+    fn set_defaults(&self, defaults: &Defaults) -> Result<(), Problem> {
+        let mut room = self.room();
+        room.changes += 1;
+        if room.fixed {
+            return Err(Problem::new(Code::Other, "Nobody may do that."));
+        }
+        let before = room.defaults();
+        for id in [&defaults.general, &defaults.calls].into_iter().flatten() {
+            assert!(room.there(id), "{id} cannot be the default");
+        }
+        let Devices { inputs, outputs } = &mut room.devices;
+        let mut is_input = false;
+        for (list, is_ours) in [(inputs, &mut is_input), (outputs, &mut false)] {
+            let there =
+                |id: &Option<String>| list.iter().any(|device| Some(&device.id) == id.as_ref());
+            *is_ours = there(&defaults.general) || there(&defaults.calls);
+            if *is_ours && defaults.general.is_some() {
+                for device in list {
+                    device.default = Some(&device.id) == defaults.general.as_ref();
+                }
+            }
+        }
+        let way = usize::from(!is_input);
+        room.for_calls[way] = defaults.calls.clone().or(before[way].calls.clone());
+        if let Some(id) = room.insists.clone().filter(|_| is_input) {
+            room.set_default_input(&id);
+        }
+        Ok(())
+    }
+
     fn record(
         &self,
         source: &Source,
@@ -302,6 +367,10 @@ impl VirtualMicrophone for Computer {
             state: self.room().microphone,
             ..Default::default()
         }
+    }
+
+    fn input(&self) -> Option<String> {
+        Some(OURS[1].into())
     }
 
     fn is_used(&self) -> bool {
