@@ -1,23 +1,25 @@
 //! The cleaning itself.
 
 use crate::state::Model;
-use quell::{Config, Denoiser, Error, FrameInfo};
+use quell::{Config, Denoiser, Error, FrameInfo, LearnedVoice};
 
 /// The engine set up for the sound of one microphone.
 pub struct Cleaner {
     denoiser: Denoiser,
     model: Model,
     limit_db: f32,
+    voice: bool,
 }
 
 impl Cleaner {
     /// With `echo` it removes what comes from the loudspeakers, whose sound it needs for that.
     pub fn new(rate: u32, model: Model, limit_db: f32, echo: bool) -> Result<Self, Error> {
-        let config = config(rate, model, limit_db).echo_cancellation(echo);
+        let config = config(rate, model, limit_db, false).echo_cancellation(echo);
         Ok(Self {
             denoiser: Denoiser::new(config)?,
             model,
             limit_db,
+            voice: false,
         })
     }
 
@@ -36,6 +38,25 @@ impl Cleaner {
         }
     }
 
+    /// Whether the voice is to sound better than the microphone lets it. This comes and goes within
+    /// a tenth of a second.
+    pub fn set_voice(&mut self, on: bool) {
+        if on != self.voice {
+            self.voice = on;
+            self.denoiser.set_voice_enhancement(on);
+        }
+    }
+
+    /// What is known by now about the voice and the microphone.
+    pub fn learned(&self) -> LearnedVoice {
+        self.denoiser.voice()
+    }
+
+    /// Go on with what another cleaner has learned.
+    pub fn recall(&mut self, learned: &LearnedVoice) {
+        self.denoiser.set_voice(learned);
+    }
+
     /// Clean a frame of 10 ms, and tell what has been learned about it.
     ///
     /// `speaker` is what the loudspeakers play, on the clock of the microphone and always the same
@@ -52,9 +73,10 @@ impl Cleaner {
 }
 
 /// The settings of the engine for what the person has chosen.
-pub fn config(rate: u32, model: Model, limit_db: f32) -> Config {
+pub fn config(rate: u32, model: Model, limit_db: f32, voice: bool) -> Config {
     Config::new(rate)
         .model(model.into())
+        .voice_enhancement(voice)
         .attenuation_limit_db(suited(model, limit_db))
 }
 

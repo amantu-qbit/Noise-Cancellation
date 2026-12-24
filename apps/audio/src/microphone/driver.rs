@@ -47,6 +47,10 @@ impl VirtualMicrophone for Driver {
         }
     }
 
+    fn input(&self) -> Option<String> {
+        Some(feed::MICROPHONE_UID.into())
+    }
+
     fn is_used(&self) -> bool {
         feed::is_in_use()
     }

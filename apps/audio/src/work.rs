@@ -17,6 +17,7 @@ use crate::resample::{Resampler, LIVE};
 use crate::ring::Writer;
 use crate::sound::{Alarm, Recorded};
 use crate::timeline::Timeline;
+use quell::LearnedVoice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
@@ -83,6 +84,7 @@ pub struct Worker {
 #[derive(Default)]
 struct Controls {
     limit_db: Number,
+    voice: AtomicBool,
     raw: AtomicBool,
     overheard: AtomicBool,
     watched: AtomicBool,
@@ -94,12 +96,20 @@ struct Controls {
 }
 
 impl Worker {
-    /// Begin to work on what `recorded` holds. `alarm` is what its callback rings.
-    pub fn start(recorded: Recorded, alarm: Alarm, cleaner: Cleaner, limit_db: f32) -> Self {
+    /// Begin to work on what `recorded` holds. `alarm` is what its callback rings. `end` is given
+    /// what has been learned about the voice when the work is over.
+    pub fn start(
+        recorded: Recorded,
+        alarm: Alarm,
+        cleaner: Cleaner,
+        (limit_db, voice): (f32, bool),
+        end: impl FnOnce(LearnedVoice) + Send + 'static,
+    ) -> Self {
         let (parts, incoming) = sync_channel(PARTS);
         let (outgoing, spent) = sync_channel(4 * PARTS);
         let controls = Arc::new(Controls::default());
         controls.limit_db.set(limit_db as f64);
+        controls.voice.store(voice, Relaxed);
         let (mut core, pictures) =
             Core::new(recorded, cleaner, controls.clone(), incoming, outgoing);
         let shared = controls.clone();
@@ -118,6 +128,7 @@ impl Worker {
                     }
                     thread::park_timeout(Duration::from_millis(50));
                 }
+                end(core.cleaner.learned());
             });
         let thread = thread.expect("the system has room for a thread");
         let _ = alarm.set(thread.thread().clone());
@@ -148,6 +159,11 @@ impl Worker {
 
     pub fn set_limit(&self, limit_db: f32) {
         self.controls.limit_db.set(limit_db as f64);
+    }
+
+    /// Whether the voice is to sound better than the microphone lets it.
+    pub fn set_voice(&self, on: bool) {
+        self.controls.voice.store(on, Relaxed);
     }
 
     /// Whether others get the sound as it was recorded, instead of the clean sound.
@@ -373,13 +389,22 @@ impl Core {
             }
             None => self.speaker.fill(0.0),
         }
-        self.cleaner.set_limit(self.controls.limit_db.get() as f32);
+        let limit_db = self.controls.limit_db.get() as f32;
+        let voice = self.controls.voice.load(Relaxed);
+        self.cleaner.set_limit(limit_db);
+        self.cleaner.set_voice(voice);
         let mut info = self
             .cleaner
             .process_pair(microphone, &self.speaker, &mut self.clean);
         let speech = info.speech_probability;
         if let Some((next, listened)) = &mut self.next {
-            next.set_limit(self.controls.limit_db.get() as f32);
+            next.set_limit(limit_db);
+            next.set_voice(voice);
+            if *listened + 1 == LISTEN {
+                // From here on both do the same to the voice. What the new one has found out by
+                // itself is less, and would be heard as a jump.
+                next.recall(&self.cleaner.learned());
+            }
             info = next.process_pair(microphone, &self.speaker, &mut self.other);
             *listened += 1;
             if *listened > LISTEN {
@@ -642,6 +667,78 @@ mod tests {
         let change = 3 * 48_000 + LISTEN * 480;
         let around = step(&clean[change - 480..change + 480 * (BLEND + 1)]);
         assert!(around <= step(&clean), "a step of {around}");
+    }
+
+    /// Somebody speaks softly into a microphone that makes the voice dull.
+    fn dull(seconds: usize) -> Vec<f32> {
+        let voice = speech_like(&mut Rng::new(5), 48_000, seconds * 48_000);
+        let level = 0.06 / rms(&voice);
+        let mut low = 0.0;
+        let darken = voice.iter().map(|sample| {
+            low += 0.12 * (level * sample - low);
+            low
+        });
+        darken.collect()
+    }
+
+    /// The level of the voice in every second, in dB.
+    fn levels(sound: &[f32]) -> Vec<f32> {
+        let seconds = sound.as_chunks::<48_000>().0.iter();
+        seconds.map(|x| 20.0 * rms(x).log10()).collect()
+    }
+
+    #[test]
+    fn the_voice_is_better_only_if_the_person_wants_that() {
+        let sound = dull(12);
+        let mut bench = Bench::new(48_000, 1, Model::Neural);
+        let plain = levels(&bench.clean(&sound));
+        let mut bench = Bench::new(48_000, 1, Model::Neural);
+        bench.controls.voice.store(true, Relaxed);
+        let better = levels(&bench.clean(&sound));
+        println!("{plain:.1?}\n{better:.1?}");
+        let lifted = |i: usize| better[i] - plain[i];
+        assert!((8..12).all(|i| lifted(i) > 5.0));
+        // Others who get the sound as it was recorded get it like that.
+        bench.controls.raw.store(true, Relaxed);
+        bench.clean(&sound[..48_000]);
+        let end = bench.core.past.len() - 480;
+        assert_eq!(bench.core.main, bench.core.past[end - 960..][..480]);
+        // Off means off, soon after.
+        bench.controls.voice.store(false, Relaxed);
+        let mut bare = Bench::new(48_000, 1, Model::Neural);
+        bare.clean(&[&sound[..], &sound[..48_000]].concat());
+        let both = [&mut bench, &mut bare].map(|bench| bench.clean(&sound[48_000..4 * 48_000]));
+        assert_eq!(both[0][2 * 48_000..], both[1][2 * 48_000..]);
+    }
+
+    #[test]
+    fn another_cleaner_goes_on_with_the_same_voice() {
+        // Once the same one goes on, and once another one takes over, which has heard just enough to
+        // be wrong about the voice.
+        let sound = dull(20);
+        let (first, rest) = sound.split_at(14 * 48_000);
+        for (model, echo) in [(Model::Neural, true), (Model::Statistical, false)] {
+            // What is done to the voice in each second, in dB.
+            let lift = |change: bool| -> Vec<f32> {
+                let [with, without] = [true, false].map(|voice| {
+                    let mut bench = Bench::new(48_000, 1, Model::Neural);
+                    bench.controls.voice.store(voice, Relaxed);
+                    bench.clean(first);
+                    if change {
+                        let next = Cleaner::new(48_000, model, 60.0, echo).unwrap();
+                        let part = Part::Cleaner(Some(Box::new(next)));
+                        bench.parts.send(part).unwrap();
+                    }
+                    levels(&bench.clean(rest))
+                });
+                with.iter().zip(without).map(|(a, b)| a - b).collect()
+            };
+            let [same, other] = [false, true].map(lift);
+            println!("{model:?}: {same:.1?}, {other:.1?}");
+            for (same, other) in same.iter().zip(&other) {
+                assert!((same - other).abs() < 1.5, "{same}, {other}");
+            }
+        }
     }
 
     #[test]

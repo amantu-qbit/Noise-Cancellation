@@ -9,9 +9,21 @@ The first release with something to install.
 - **A desktop app** for Windows, macOS and Linux. It cleans your microphone for every app that you talk
   in, and recordings that you drop onto it. It brings a virtual microphone on Linux and macOS; on
   Windows it guides you through the installation of a free one.
+- **Quell in every app.** While Quell runs, its microphone is the default one of the computer, so
+  Discord, Teams, browsers and games use it without being told to. When Quell ends, your own
+  microphone is the default again, and at once if Quell cannot record. An app in which you have
+  picked a certain microphone yourself keeps that one.
+- On Windows Quell gives you your loudspeakers back if the setup of the virtual cable has made the
+  cable the default output.
 - **Echo cancellation.** Quell takes out what your loudspeakers play, wherever it can hear that signal:
   in the app, in `quell denoise --loudspeaker`, in the server with `?echo`, and in the Rust and C
   libraries with `play`.
+- **Voice enhancement.** Quell learns how your voice sounds through your microphone and makes it
+  sound better: a boomy, dull, thin or harsh tone comes closer to a natural one, quiet and loud
+  voices come to the same level, sharp s sounds are softened, and nothing clips. A good microphone
+  stays almost as it is. It adds no delay. In the app it is on, with a switch to turn it off. Use
+  `--voice` with `quell denoise` and `quell stream`, `?voice=true` with the server,
+  `voice_enhancement` in the Rust library and `quell_set_voice_enhancement` in the C library.
 - Ready-made programs for Linux, macOS and Windows, and a container image of the server.
 
 ### Changed

@@ -9,9 +9,10 @@ let opener;
 
 for (const place of document.querySelectorAll(".apps")) place.append(byId("call-apps").content.cloneNode(true));
 
-/** `button` gets the focus back when the sheet is closed. */
-export function showWhere(name, button) {
+/** `isEverywhere`: most apps need nothing. `button` gets the focus back when the sheet is closed. */
+export function showWhere(name, isEverywhere, button) {
   opener = button;
+  byId("where-every").hidden = !isEverywhere;
   write(byId("where-title"), `In your call app, pick ${unbroken(name)}`);
   sheet.showModal();
   byId("where-title").focus(); // or a low window would begin at its button, at the end

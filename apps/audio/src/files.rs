@@ -294,6 +294,7 @@ mod tests {
     const SETTINGS: Settings = Settings {
         model: Model::Neural,
         limit_db: 60.0,
+        voice: false,
     };
 
     #[test]
@@ -353,6 +354,42 @@ mod tests {
                 "{rate} Hz, {channels} channels: {removed} dB lower, {gain:.1} dB to the voice"
             );
         }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_voice_in_a_file_gets_better_and_stays_where_it_is() {
+        // Somebody speaks softly on the left, with a pause now and then, and the noise is all around.
+        let folder = place("voice");
+        let (from, to) = (folder.join("soft.wav"), folder.join("clean.wav"));
+        let count = 16 * 48_000;
+        let mut voice = speech_like(&mut Rng::new(1), 48_000, count);
+        let level = 0.02 / rms(&voice);
+        voice.iter_mut().for_each(|sample| *sample *= level);
+        for second in (3..16).step_by(4) {
+            voice[second * 48_000..][..48_000].fill(0.0);
+        }
+        let noise = white_noise(&mut Rng::new(2), 2 * count, 0.001);
+        let both: Vec<f32> = (0..2 * count)
+            .map(|i| voice[i / 2] / (1 + i % 2 * 2) as f32 + noise[i])
+            .collect();
+        wav::write_file(&from, WavSpec::float32(48_000, 2), &both).unwrap();
+        let [plain, better] = [false, true].map(|voice| {
+            let settings = Settings { voice, ..SETTINGS };
+            let report = clean(&from, &to, settings, &mut |_| true).unwrap();
+            let sides = read(&to).1;
+            assert!(sides.iter().all(|side| side.len() == count));
+            let spoken = |side: &Vec<f32>| rms(&side[12 * 48_000..15 * 48_000]);
+            let levels: Vec<f32> = sides.iter().map(spoken).collect();
+            (report.removed_db.unwrap(), levels)
+        });
+        println!("{plain:?}, {better:?}");
+        let lift = |side: usize| 20.0 * (better.1[side] / plain.1[side]).log10();
+        assert!(lift(0) > 8.0 && (lift(0) - lift(1)).abs() < 1.0);
+        assert!(
+            (plain.0 - better.0).abs() < 6.0,
+            "the noise is as much lower"
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 

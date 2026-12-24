@@ -471,6 +471,50 @@ fn the_echo_of_a_loudspeaker_is_removed() {
 }
 
 #[test]
+fn a_quiet_voice_becomes_louder_in_files_and_pipes() {
+    use quell::synth::rms;
+
+    let dir = Workspace::new("voice");
+    let rate = 16000;
+    let mut rng = quell::synth::Rng::new(4);
+    let voice = quell::synth::speech_like(&mut rng, rate, 5 * rate as usize);
+    // In stereo, and further to the left.
+    let both: Vec<f32> = voice.iter().flat_map(|x| [0.03 * x, 0.01 * x]).collect();
+    let (quiet, plain, better) = (
+        dir.path("quiet.wav"),
+        dir.path("plain.wav"),
+        dir.path("better.wav"),
+    );
+    let file = quell::wav::encode(quell::wav::WavSpec::float32(rate, 2), &both).unwrap();
+    std::fs::write(&quiet, file).unwrap();
+    ok(&["denoise", "-q", &quiet, &plain]);
+    ok(&["denoise", "-q", "--voice", &quiet, &better]);
+    assert_eq!(layout(&better), (rate, 2, voice.len()));
+    let sides = |x: &[f32]| {
+        [0, 1].map(|side| rms(&x.iter().skip(side).step_by(2).copied().collect::<Vec<_>>()))
+    };
+    let (before, after) = (sides(&samples(&plain)), sides(&samples(&better)));
+    assert!(after[0] > 3.0 * before[0], "{before:?} -> {after:?}");
+    let moved = (after[0] / after[1]) / (before[0] / before[1]);
+    assert!((0.95..1.05).contains(&moved), "moved by {moved}");
+
+    let raw: Vec<u8> = both.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let args = ["stream", "-r", "16000", "-c", "2", "-f", "f32le", "--voice"];
+    let piped = with_input(&args, &raw);
+    assert!(piped.status.success(), "{}", text(&piped.stderr));
+    let out: Vec<f32> = piped
+        .stdout
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(out.len(), both.len() + 2 * 320);
+    let late = 3 * 2 * rate as usize..;
+    assert!(rms(&out[late.clone()]) > 3.0 * rms(&samples(&plain)[late]));
+}
+
+#[test]
 fn a_run_that_is_refused_leaves_the_output_alone() {
     let dir = Workspace::new("refused");
     let (input, output) = (dir.path("in.wav"), dir.path("precious.wav"));

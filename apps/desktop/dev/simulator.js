@@ -12,6 +12,9 @@
 //   ?trial=1                        begin with a finished recording
 //   ?microphone=missing|installing|needs_restart|refused|outdated|plays_system
 //                                   what is the matter with the Quell microphone
+//   ?every=0|refused|taken          the Quell microphone isn't the default of the system because
+//                                   the person doesn't want that, or the system doesn't, or
+//                                   because another app insists on another one after four seconds
 //   ?install=fails                  nobody types the password or installs the cable
 //   ?error=asking|permission|busy|other|no_microphone|microphone_lost|no_output
 //                                   what goes wrong as soon as somebody needs the sound
@@ -30,6 +33,7 @@ const query = new URLSearchParams(location.search);
 const platform = query.get("platform") ?? "macos";
 const matter = query.get("microphone");
 const wrong = query.get("error");
+const every = query.get("every");
 const sound = query.get("sound");
 const lag = Number(query.get("lag"));
 
@@ -56,9 +60,10 @@ const formants = (t, band) =>
 const peaks = (seconds, clean, seed = 0) =>
   Array.from({ length: 400 }, (_, i) => {
     const t = (i / 400) * seconds + seed * 13;
+    // The voice of the clean side is louder, as that of a quiet microphone would be.
     const voice = 0.4 * talking(t) * (0.6 + 0.4 * wave(t * 6, seed));
     const noise = 0.06 + 0.03 * wave(t * 11, seed + 4) + (Math.sin(t * 5.3 + seed) > 0.93 ? 0.15 : 0);
-    return Math.max(0.001, clean ? voice : Math.hypot(voice, noise));
+    return Math.max(0.001, clean ? 2.4 * voice : Math.hypot(voice, noise));
   });
 
 /** What is known of both sides at a share of the way. The clean one comes a little later. */
@@ -93,7 +98,8 @@ const state = {
     on: query.has("on"), status: "off", error: null,
     input: wrong === "microphone_lost" ? "in-2" : null,
     output: wrong === "no_output" ? "out-2" : null,
-    limit_db: 60, echo: true, echo_active: false, model: "neural", listening: false,
+    every_app: every !== "0", every_app_active: false,
+    limit_db: 60, echo: true, echo_active: false, voice: true, model: "neural", listening: false,
   },
   names: { input: null, output: null },
   devices: { inputs: wrong === "no_microphone" ? [] : there(inputs), outputs: there(outputs) },
@@ -153,6 +159,9 @@ const PROBLEMS = {
 let watched = query.get("watched") !== "0" && !document.hidden;
 let open = false; // whether the microphone is
 let opening = null;
+let tried = false; // whether it was, and nothing came of it
+let givingWay = null; // runs while the apps get no sound from the Quell microphone
+let silent = false; // after three seconds of that they have the usual microphone back, and Quell goes on trying
 let complaint = null; // why nothing has come of what the person has just asked for
 
 const nameOf = (devices, id, known) => id && (devices.find((device) => device.id === id)?.name ?? known ?? HEADSET);
@@ -176,7 +185,19 @@ function judge() {
   names.input = nameOf(devices.inputs, live.input, names.input);
   names.output = nameOf(devices.outputs, live.output, names.output);
   const called = microphone.in_use && live.output === null;
-  const needed = (live.on && (watched || live.listening || live.output !== null)) || called;
+  tried ||= open && Boolean(PROBLEMS[wrong]);
+  const claims = live.every_app && every !== "refused" && known && live.output === null && microphone.state === "ready";
+  if (!claims || !(inputProblem() || tried)) {
+    clearTimeout(givingWay);
+    givingWay = null;
+    silent = false;
+  } else {
+    givingWay ??= setTimeout(() => {
+      silent = true;
+      changed();
+    }, 3000);
+  }
+  const needed = (live.on && (watched || live.listening || live.output !== null)) || called || silent;
   if (!needed && trial.state !== "recording") {
     clearTimeout(opening);
     opening = null;
@@ -193,6 +214,7 @@ function judge() {
   if (problem && live.status !== "error") complaint = null;
   live.error = complaint ?? problem;
   live.status = problem || (complaint && !live.on) ? "error" : !live.on ? "off" : !needed ? "waiting" : open && known ? "running" : "starting";
+  live.every_app_active = claims && !silent;
   live.echo_active = live.on && open && live.echo && query.get("echo") !== "deaf";
 }
 const hears = () => state.live.on && watched && open && known && !inputProblem();
@@ -212,6 +234,12 @@ if (!known) {
 if (query.get("call") === "later") {
   setTimeout(() => {
     state.microphone.in_use = true;
+    changed();
+  }, 4000);
+}
+if (every === "taken") {
+  setTimeout(() => {
+    state.live.every_app = false;
     changed();
   }, 4000);
 }
@@ -249,8 +277,10 @@ const commands = {
     complaint = null;
     state.live.output = id;
   },
+  set_every_app: ({ on }) => void (state.live.every_app = on),
   set_limit: ({ db }) => void (state.live.limit_db = db),
   set_echo: ({ on }) => void (state.live.echo = on),
+  set_voice: ({ on }) => void (state.live.voice = on),
   set_model: ({ model }) => void (state.live.model = model),
   set_listening: ({ on }) => void (state.live.listening = on && state.live.on),
 
@@ -412,7 +442,7 @@ function tick() {
     const noise = hum * (0.26 + 0.1 * wave(time * 5, band * 1.9) + key * 0.35 * Math.exp(-(((band - 34) / 9) ** 2)) - band * 0.002);
     const kept = 10 ** (-live.limit_db / 40);
     before.push(Math.min(1, Math.hypot(speech, noise)));
-    after.push(Math.min(1, Math.hypot(speech, noise * kept * 0.6)));
+    after.push(Math.min(1, Math.hypot(speech * (live.voice ? 1.12 : 1), noise * kept * 0.6)));
   }
   const floor = { muted: -90, quiet: -68 }[sound] ?? -42;
   emit("meter", {

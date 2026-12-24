@@ -8,6 +8,8 @@
 //! * **Echo cancellation** – what a loudspeaker plays into the microphone is
 //!   taken out, wherever the engine is told what that is; see
 //!   [`Denoiser::play`].
+//! * **Voice enhancement** – a voice sounds natural and evenly loud, whatever
+//!   microphone it comes through; see [`Config::voice_enhancement`].
 //! * **Low latency** – 10 ms frames, 20 ms of delay, or 10 ms with the
 //!   statistical model.
 //! * **Cheap** – a frame takes microseconds on one core, with no heap
@@ -53,11 +55,13 @@ mod stream;
 pub mod synth;
 #[doc(hidden)]
 pub mod training;
+mod voice;
 pub mod wav;
 
 pub use denoiser::{simd_backend, Config, Denoiser, FrameInfo, Model};
 pub use stft::is_supported_sample_rate;
 pub use stream::{Alignment, MultiChannelDenoiser, StreamDenoiser};
+pub use voice::LearnedVoice;
 
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

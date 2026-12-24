@@ -3,6 +3,7 @@
 
 use crate::clock;
 use crate::controller::Mail;
+use crate::everywhere::{Everywhere, Outcome};
 use crate::microphone::VirtualMicrophone;
 use crate::sound::Sound;
 use crate::state::{Device, Devices, Kind, Microphone, MicrophoneState, Problem};
@@ -21,7 +22,7 @@ const PAUSE: Duration = Duration::from_millis(200);
 pub type Then = Box<dyn FnOnce() + Send>;
 
 /// What there is.
-pub type View = Result<(Devices, Microphone), Problem>;
+pub type View = Result<(Devices, Microphone, Outcome), Problem>;
 
 /// The thread that looks. It ends, sooner or later, when this is dropped.
 pub struct Scout(Sender<Option<Then>>);
@@ -30,16 +31,11 @@ impl Scout {
     pub fn start(
         sound: Arc<dyn Sound>,
         microphone: Arc<dyn VirtualMicrophone>,
+        everywhere: Arc<Everywhere>,
         mail: Mail,
     ) -> Self {
         let (requests, inbox) = channel::<Option<Then>>();
         let look = move || {
-            let scan = || {
-                sound.scan().map(|mut devices| {
-                    let microphone = microphone.check(&mut devices);
-                    (devices, microphone)
-                })
-            };
             let mut last = None;
             let mut then: Option<Then> = None;
             let mut due = 0.0;
@@ -48,11 +44,16 @@ impl Scout {
                 let mut view = match last.clone() {
                     Some(view) if now < due => view,
                     _ => {
-                        due = now + PERIOD;
-                        scan()
+                        let view = scan(&*sound, &*microphone, &everywhere);
+                        // The system may need a moment to do what it was told.
+                        due = match everywhere.is_expecting() {
+                            true => 0.0,
+                            false => now + PERIOD,
+                        };
+                        view
                     }
                 };
-                if let Ok((_, ours)) = &mut view {
+                if let Ok((_, ours, _)) = &mut view {
                     ours.in_use = ours.state == MicrophoneState::Ready && microphone.is_used();
                 }
                 // Nobody is woken for what they know, unless they have asked.
@@ -82,6 +83,32 @@ impl Scout {
     pub fn look(&self, then: Option<Then>) {
         let _ = self.0.send(then);
     }
+}
+
+/// See which devices there are, and that the right microphone is the default.
+pub fn scan(
+    sound: &dyn Sound,
+    microphone: &dyn VirtualMicrophone,
+    everywhere: &Everywhere,
+) -> View {
+    let mut devices = sound.scan().inspect_err(|_| everywhere.lose_sight())?;
+    let before: Vec<String> = devices
+        .inputs
+        .iter()
+        .map(|input| input.id.clone())
+        .collect();
+    let found = microphone.check(&mut devices);
+    let ours = microphone
+        .input()
+        .filter(|_| found.state == MicrophoneState::Ready);
+    let was_there = ours.as_ref().is_some_and(|ours| before.contains(ours));
+    let outcome = everywhere.look(
+        ours.as_deref(),
+        was_there,
+        &mut devices.inputs,
+        clock::now(),
+    );
+    Ok((devices, found, outcome))
 }
 
 /// See to it that one of the devices stands for the default. If the system's own is not among

@@ -36,6 +36,8 @@
 //! # What is left to the shell
 //!
 //! - Keep [`State::choices`] from one start to the next.
+//! - Drop the engine whenever the app ends: that gives the default microphone back to the person.
+//!   If the app may have been ended by force, [`Engine::tidy`] does so afterwards.
 //! - Run only once at a time: there is one Quell microphone, and the app that ends takes it away.
 //! - Tell with [`Engine::set_watched`] when the window is hidden, which saves the meter.
 //! - Build without `panic = "abort"`: a damaged file that a decoder panics over fails like any
@@ -56,6 +58,7 @@ mod clean;
 mod clock;
 mod controller;
 mod engine;
+mod everywhere;
 mod files;
 mod live;
 mod meter;

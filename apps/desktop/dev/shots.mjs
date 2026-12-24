@@ -17,6 +17,7 @@ const SCENES = {
   files: ["files=1", DEFAULT, (tab) => press(tab, "Files")],
   settings: ["", DEFAULT, (tab) => press(tab, "Settings")],
   "first-macos": ["first=1&on=1&microphone=missing", DEFAULT, second],
+  "first-every": ["first=1&on=1", DEFAULT, third],
   "first-windows": ["first=1&on=1&microphone=missing&platform=windows", DEFAULT, second],
 };
 
@@ -32,6 +33,12 @@ async function compare(tab, side) {
 /** The second station of the first run. */
 async function second(tab) {
   await tab.clock.runFor(TALKING);
+  await press(tab, "Next");
+}
+
+/** The last one, when nothing is left to do. */
+async function third(tab) {
+  await second(tab);
   await press(tab, "Next");
 }
 

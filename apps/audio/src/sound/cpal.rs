@@ -2,6 +2,7 @@
 
 use super::{busy, denied, gone, mute, odd};
 use super::{Begin, Capture, Format, Lost, Sound, Source, Stream, Supply};
+use crate::everywhere::Defaults;
 use crate::state::{Devices, Problem};
 use crate::{clock, priority};
 use ::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -23,6 +24,19 @@ pub struct Host;
 impl Sound for Host {
     fn scan(&self) -> Result<Devices, Problem> {
         system::scan()
+    }
+
+    fn default_inputs(&self) -> Result<Defaults, Problem> {
+        system::default_inputs()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn default_outputs(&self) -> Result<Defaults, Problem> {
+        system::default_outputs()
+    }
+
+    fn set_defaults(&self, defaults: &Defaults) -> Result<(), Problem> {
+        system::set_defaults(defaults)
     }
 
     #[cfg(target_os = "windows")]

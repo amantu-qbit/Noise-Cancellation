@@ -58,35 +58,51 @@
       <div>
         <label class="label" for="input">Microphone</label>
         <div class="pick"><span aria-hidden="true"></span><svg><use href="#down"/></svg><select id="input"></select></div>
-        <label class="toggle">
-          <input type="checkbox" role="switch" id="echo" aria-labelledby="echo-name" aria-describedby="echo-hint">
-          <span id="echo-name">Take out loudspeaker echo</span>
-          <small id="echo-hint"></small>
-        </label>
+        <div class="switches">
+          <label class="toggle">
+            <input type="checkbox" role="switch" id="echo" aria-labelledby="echo-name" aria-describedby="echo-hint">
+            <span id="echo-name">Take out loudspeaker echo</span>
+            <small id="echo-hint"></small>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" role="switch" id="voice" aria-labelledby="voice-name" aria-describedby="voice-hint">
+            <span id="voice-name">Make my voice sound better</span>
+            <small id="voice-hint">Adapts to you and your microphone</small>
+          </label>
+        </div>
       </div>
       <div>
         <label class="label" for="output">Clean sound goes to</label>
         <div class="pick"><span aria-hidden="true"></span><svg><use href="#down"/></svg><select id="output" aria-describedby="output-hint"></select></div>
         <small id="output-hint" hidden>For this, Quell listens even while the window is closed</small>
-        <label class="toggle">
-          <input type="checkbox" role="switch" id="listening" aria-labelledby="listening-name" aria-describedby="listening-hint">
-          <span id="listening-name">Hear yourself</span>
-          <small id="listening-hint"></small>
-        </label>
+        <div class="switches">
+          <label class="toggle">
+            <input type="checkbox" role="switch" id="listening" aria-labelledby="listening-name" aria-describedby="listening-hint">
+            <span id="listening-name">Hear yourself</span>
+            <small id="listening-hint"></small>
+          </label>
+        </div>
       </div>
       <div id="call">
         <p class="label" id="call-label"></p>
         <p id="call-name"></p>
-        <div class="links" id="call-links">
-          <button class="link" type="button" id="call-copy">Copy the name</button>
-          <button class="link" type="button" id="call-where">Where?</button>
+        <div class="switches">
+          <label class="toggle">
+            <input type="checkbox" role="switch" id="every" aria-labelledby="every-name" aria-describedby="every-hint">
+            <span id="every-name">Use Quell in every app</span>
+            <small id="every-hint"></small>
+          </label>
+          <div class="links" id="call-links">
+            <button class="link" type="button" id="call-copy">Copy the name</button>
+            <button class="link" type="button" id="call-where">Where?</button>
+          </div>
+          <p class="label sign" id="call-use">In use now</p>
+          <div id="call-renew">
+            <p class="label">There is a newer one. <button class="link" type="button">Renew it</button></p>
+            <p class="label">The sound of your Mac stops for a moment.</p>
+          </div>
+          <p class="label" id="call-outdated">There is a newer one. Renew it after your call.</p>
         </div>
-        <p class="label sign" id="call-use">In use now</p>
-        <div id="call-renew">
-          <p class="label">There is a newer one. <button class="link" type="button">Renew it</button></p>
-          <p class="label">The sound of your Mac stops for a moment.</p>
-        </div>
-        <p class="label" id="call-outdated">There is a newer one. Renew it after your call.</p>
       </div>
     </div>
   </section>
@@ -244,6 +260,7 @@
 
 <dialog id="where" aria-labelledby="where-title">
   <h2 id="where-title" tabindex="-1"></h2>
+  <p id="where-every">Apps that are set to Default use Quell by themselves. Only where another microphone is picked, it has to be changed, once.</p>
   <div class="apps"></div>
   <form method="dialog"><button class="button main">Done</button></form>
 </dialog>

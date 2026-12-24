@@ -28,9 +28,12 @@ impl State {
                 error: None,
                 input: choices.input.clone(),
                 output: choices.output.clone(),
+                every_app: choices.every_app,
+                every_app_active: false,
                 limit_db: choices.limit_db.clamp(LIMITS[0], LIMITS[1]),
                 echo: choices.echo,
                 echo_active: false,
+                voice: choices.voice,
                 model: choices.model,
                 listening: false,
             },
@@ -47,8 +50,10 @@ impl State {
         Choices {
             input: self.live.input.clone(),
             output: self.live.output.clone(),
+            every_app: self.live.every_app,
             limit_db: self.live.limit_db,
             echo: self.live.echo,
+            voice: self.live.voice,
             model: self.live.model,
         }
     }
@@ -61,12 +66,16 @@ pub const LIMITS: [f32; 2] = [6.0, 60.0];
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Choices {
-    /// The microphone, or `None` for the one that the system uses.
+    /// The microphone, or `None` for the one that the system uses, or has used before the one of
+    /// Quell became the default.
     pub input: Option<String>,
     /// Where the clean sound goes, or `None` for the Quell microphone.
     pub output: Option<String>,
+    /// Make the Quell microphone the default of the system, so that every app uses it.
+    pub every_app: bool,
     pub limit_db: f32,
     pub echo: bool,
+    pub voice: bool,
     pub model: Model,
 }
 
@@ -75,8 +84,10 @@ impl Default for Choices {
         Self {
             input: None,
             output: None,
+            every_app: true,
             limit_db: LIMITS[1],
             echo: true,
+            voice: true,
             model: Model::Neural,
         }
     }
@@ -94,11 +105,18 @@ pub struct Live {
     pub error: Option<Problem>,
     pub input: Option<String>,
     pub output: Option<String>,
+    /// Whether the person wants the Quell microphone to be the default of the system. Off again if
+    /// somebody insists on another one.
+    pub every_app: bool,
+    /// Whether it is the default right now.
+    pub every_app_active: bool,
     pub limit_db: f32,
     pub echo: bool,
     /// Whether the echo of the loudspeakers is really being removed, which takes that Quell can
     /// record what they play.
     pub echo_active: bool,
+    /// Whether the voice is to sound better than the microphone lets it.
+    pub voice: bool,
     pub model: Model,
     /// Ends with `on`, and when there is nothing to listen with, though not at once if there was.
     pub listening: bool,
@@ -434,8 +452,9 @@ mod tests {
             "live": {
                 "on": false, "status": "off",
                 "error": { "code": "microphone_lost", "message": "Gone." },
-                "input": null, "output": null, "limit_db": 60.0, "echo": true,
-                "echo_active": false, "model": "neural", "listening": false,
+                "input": null, "output": null, "every_app": true, "every_app_active": false,
+                "limit_db": 60.0, "echo": true,
+                "echo_active": false, "voice": true, "model": "neural", "listening": false,
             },
             "devices": {
                 "inputs": [{ "id": "in-1", "name": "Desk", "default": true, "kind": "usb" }],
@@ -466,7 +485,9 @@ mod tests {
     fn choices_survive_a_restart_and_a_missing_field() {
         let choices = Choices {
             input: Some("desk".into()),
+            every_app: false,
             limit_db: 18.0,
+            voice: false,
             model: Model::Statistical,
             ..Default::default()
         };

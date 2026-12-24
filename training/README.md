@@ -75,6 +75,16 @@ python evaluate.py data/archives runs/one/checkpoint.pt
 python evaluate.py data/archives "../target/release/quell denoise -q --prime 0 {input} -o {output}" --held-out data/store48 --rate 48000
 ```
 
+## Hearing what voice enhancement does
+
+`voice.py` sends voices of the stores through eight simulated microphones, such
+as a thin laptop, a mouth too close, a telephone line or a room, and compares
+what comes out with and without `--voice`: tone, loudness, PESQ and pauses.
+
+```bash
+python voice.py data/store data/store48 --quell ../target/release/quell
+```
+
 ## Testing an echo canceller
 
 `echo_test` makes 600 calls of 26 to 46 seconds: thirty kinds, such as a loud

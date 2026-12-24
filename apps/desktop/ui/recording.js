@@ -35,6 +35,12 @@ const KINDS = {
   },
 };
 
+/** By how much louder the loudest part was made. Without this, a voice would hide the noise taken out beside it. */
+function liftOf(before, after) {
+  const top = after.indexOf(Math.max(...after));
+  return Math.max(0, (20 * Math.log10(after[top] / before[top] || 1)) / RANGE);
+}
+
 /** How many peaks at the beginning are still the same. */
 function unchanged(before, now) {
   let count = 0;
@@ -71,7 +77,7 @@ export class Recording {
   #turning = { from: 1, to: 1, start: -Infinity };
 
   // What is on the canvas already.
-  #cut; // what the lines have been cut from: { before, after, toCome }
+  #cut; // what the lines have been cut from: { before, after, toCome, lift }
   #rough = []; // and how rough every column is
 
   constructor(host, kind) {
@@ -145,8 +151,9 @@ export class Recording {
   #cutAnew() {
     const { rows, length } = this.engraving;
     const [before, after, toCome] = [this.#before, this.#after, this.#cleaned < 1 ? TO_COME : 0];
-    const known = this.#cut?.toCome === toCome ? this.#cut : null;
-    this.#cut = { before, after, toCome };
+    const lift = liftOf(before, after);
+    const known = this.#cut?.toCome === toCome && this.#cut.lift === lift ? this.#cut : null;
+    this.#cut = { before, after, toCome, lift };
     const same = known ? Math.min(unchanged(known.before, before), unchanged(known.after, after)) : 0;
     const most = known ? Math.max(known.before.length, known.after.length, before.length, after.length) : PEAKS;
     if (same === most) return [Infinity, -1];
@@ -159,7 +166,7 @@ export class Recording {
       const column = point / POINTS;
       const at = (point / (length - 1)) * (PEAKS - 1);
       const raw = at < before.length ? loudnessAt(before, at) : toCome;
-      const kept = Math.min(raw, loudnessAt(after, at));
+      const kept = Math.min(raw, Math.max(0, loudnessAt(after, at) - lift));
       const taken = Math.sqrt(raw ** 2 - kept ** 2);
       const changed = this.engraving.cut(
         point,

@@ -56,6 +56,13 @@ impl Listener {
         Self::record(device, config, clock)
     }
 
+    /// Records from whatever is the default.
+    pub fn to_default(clock: Instant) -> Self {
+        let device = cpal::default_host().default_input_device().unwrap();
+        let config = device.default_input_config().unwrap();
+        Self::record(device, config, clock)
+    }
+
     /// What an output plays.
     pub fn to_output(output: &str, clock: Instant) -> Self {
         let device = find(output, Device::supports_output);
@@ -204,6 +211,83 @@ pub fn tour() {
     let begun = Instant::now();
     drop(app);
     println!("ended within {:.0} ms", 1e3 * begun.elapsed().as_secs_f64());
+    every_program_hears_the_clean_voice(input, output, ours);
+}
+
+/// The id of the input that is the default, for each of the roles that the system knows.
+#[cfg(target_os = "macos")]
+fn default_inputs() -> Vec<String> {
+    let input = cpal::default_host().default_input_device();
+    vec![input.unwrap().id().unwrap().id().into()]
+}
+
+#[cfg(target_os = "windows")]
+fn default_inputs() -> Vec<String> {
+    use windows::Win32::Media::Audio::{
+        eCapture, eCommunications, eConsole, eMultimedia, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    // SAFETY: the texts are copied while they are there. That nobody frees them does no harm here.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let roles = [eConsole, eMultimedia, eCommunications];
+        let default = |role| devices.GetDefaultAudioEndpoint(eCapture, role).unwrap();
+        let id = |role| default(role).GetId().unwrap().to_string().unwrap();
+        roles.map(id).into()
+    }
+}
+
+/// With the Quell microphone as the default, until the app ends. `input` is the microphone of the
+/// person, and hears what is played to `output`.
+fn every_program_hears_the_clean_voice(
+    input: &quell_audio::Device,
+    output: &quell_audio::Device,
+    ours: &str,
+) {
+    let ours = find(ours, Device::supports_input).id().unwrap();
+    let ours = ours.id();
+    let before = default_inputs();
+    println!("the default inputs are {before:?}, and ours is {ours}");
+    let _player = Player::start(&output.name, voice_in_noise());
+    let app = App::with(true);
+    app.engine.choose_input(Some(input.id.clone()));
+    app.engine.set_echo(false);
+    app.engine.set_live(true);
+    app.wait("ours is the default", |state| state.live.every_app_active);
+    assert!(default_inputs().iter().all(|id| id == ours));
+    app.wait("it runs", running);
+    assert!(noise_by_default(&input.name) < 0.03);
+
+    app.engine.set_every_app(false);
+    // Where the setup of the cable has made it the default already, any other one is better.
+    let is_back = |now: &String, before: &String| {
+        if before == ours {
+            now != ours
+        } else {
+            now == before
+        }
+    };
+    let are_back = || {
+        let now = default_inputs();
+        now.iter()
+            .zip(&before)
+            .all(|(now, before)| is_back(now, before))
+    };
+    until("the usual ones are the default again", are_back);
+    app.engine.set_every_app(true);
+    until("ours is it again", || {
+        default_inputs().iter().all(|id| id == ours)
+    });
+    drop(app);
+    until("the usual ones are it when the app has ended", are_back);
+    println!("afterwards they are {:?}", default_inputs());
+    if default_inputs()[0] == input.id {
+        assert!(noise_by_default(&input.name) > 0.5);
+    }
 }
 
 /// Unless they are our own cable, or on a Mac in one device with a microphone. A Mac asks somebody

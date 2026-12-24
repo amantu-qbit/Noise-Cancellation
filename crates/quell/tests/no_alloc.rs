@@ -40,6 +40,7 @@ fn processing_frames_never_allocates() {
         for rate in [8_000u32, 16_000, 44_100, 48_000] {
             run_and_count(Config::new(rate).model(model));
             run_and_count(Config::new(rate).model(model).echo_cancellation(true));
+            run_and_count(Config::new(rate).model(model).voice_enhancement(true));
         }
     }
 }
@@ -59,7 +60,10 @@ fn run_and_count(config: Config) {
     denoiser.play(&audio[..hop]);
     denoiser.process_frame(&audio[..hop], &mut out);
     let before = ALLOCATIONS.get();
+    let voice = denoiser.config().voice_enhancement;
     for (frame, pcm_frame) in audio.chunks_exact(hop).zip(pcm.chunks_exact(hop)) {
+        denoiser.set_voice_enhancement(!voice);
+        denoiser.set_voice_enhancement(voice);
         denoiser.play(frame);
         denoiser.process_frame(frame, &mut out);
         denoiser.play_i16(pcm_frame);

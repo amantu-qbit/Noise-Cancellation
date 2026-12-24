@@ -1,5 +1,6 @@
 //! What Quell needs from the sound system of a computer.
 
+use crate::everywhere::{Chosen, Defaults};
 use crate::pipe::Outflow;
 use crate::ring::{ring, Reader, Writer};
 use crate::state::{Code, Devices, Problem};
@@ -54,6 +55,37 @@ pub trait Sound: Send + Sync {
         lost: Lost,
     ) -> Result<Stream, Problem> {
         self.play(output, begin, lost)
+    }
+
+    /// The inputs that are the default at this very moment.
+    fn default_inputs(&self) -> Result<Defaults, Problem>;
+
+    /// The same for outputs. Only on Windows does anybody else get them wrong.
+    #[cfg(any(target_os = "windows", test))]
+    fn default_outputs(&self) -> Result<Defaults, Problem> {
+        Ok(Defaults::default())
+    }
+
+    /// Make these inputs the default, or on Windows outputs as well. Where there is none in
+    /// `defaults`, nothing is changed. The system may need a moment until it is so.
+    fn set_defaults(&self, defaults: &Defaults) -> Result<(), Problem>;
+
+    /// What the system remembers about who has chosen the default input, if `current` are the
+    /// default ones now. Windows and macOS do not tell.
+    fn chosen_input(&self, _current: &Defaults) -> Chosen {
+        Chosen::Unknown
+    }
+
+    /// Have the system remember that somebody has chosen this input, which may be away, or that
+    /// nobody has chosen any. Returns false if it cannot do that.
+    fn choose_input(&self, _input: Option<&str>) -> Result<bool, Problem> {
+        Ok(false)
+    }
+
+    /// The input that the system would take if nobody had chosen any, and `now` were the default.
+    /// Windows and macOS do not tell, but turn to a new one by themselves.
+    fn best_input(&self, _now: Option<&str>) -> Option<String> {
+        None
     }
 
     /// Whether an app records from the input with the id `input` right now. If nobody can tell,

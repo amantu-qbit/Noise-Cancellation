@@ -220,14 +220,23 @@ mod tests {
         // Fields that are missing, or not known yet, do no harm.
         fs::write(
             &path,
-            r#"{"settings": {"start_on": false, "x": 1}, "y": 2}"#,
+            r#"{"settings": {"start_on": false, "x": 1}, "choices": {"echo": false}, "y": 2}"#,
         )
         .unwrap();
         let settings = Settings {
             start_on: false,
             ..Settings::default()
         };
-        assert_eq!(read(&path).settings, settings);
+        let choices = Choices {
+            echo: false,
+            ..Choices::default()
+        };
+        let kept = read(&path);
+        assert_eq!((kept.settings, &kept.choices), (settings, &choices));
+        assert!(
+            choices.every_app && choices.voice,
+            "also for those who had Quell before"
+        );
         fs::remove_dir_all(&folder).unwrap();
     }
 }

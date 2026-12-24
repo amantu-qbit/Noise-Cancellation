@@ -1,6 +1,7 @@
 //! What macOS does in its own way.
 
-use crate::sound::denied;
+use crate::everywhere::Defaults;
+use crate::sound::{denied, odd};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use block2::RcBlock;
 use objc2::runtime::Bool;
@@ -16,6 +17,7 @@ use objc2_core_audio::{
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
     kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, AudioObjectGetPropertyData,
     AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
+    AudioObjectSetPropertyData,
 };
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::NSProcessInfo;
@@ -28,11 +30,10 @@ const HELPER: &str = "com.cpal.";
 
 /// cpal does not say how a device is connected, and which ones do not want to be seen.
 pub fn scan() -> Result<Devices, Problem> {
-    let system = Object(kAudioObjectSystemObject as AudioObjectID);
-    let default_input = system.number(kAudioHardwarePropertyDefaultInputDevice);
-    let default_output = system.number(kAudioHardwarePropertyDefaultOutputDevice);
+    let default_input = SYSTEM.number(kAudioHardwarePropertyDefaultInputDevice);
+    let default_output = SYSTEM.number(kAudioHardwarePropertyDefaultOutputDevice);
     let mut devices = Devices::default();
-    for id in system.numbers(
+    for id in SYSTEM.numbers(
         kAudioHardwarePropertyDevices,
         kAudioObjectPropertyScopeGlobal,
     ) {
@@ -74,6 +75,45 @@ pub fn scan() -> Result<Devices, Problem> {
         }
     }
     Ok(devices)
+}
+
+const SYSTEM: Object = Object(kAudioObjectSystemObject as AudioObjectID);
+
+/// A Mac has one microphone for everything.
+pub fn default_inputs() -> Result<Defaults, Problem> {
+    let input = SYSTEM.number(kAudioHardwarePropertyDefaultInputDevice);
+    let id = input.and_then(|input| Object(input).text(kAudioDevicePropertyDeviceUID));
+    Ok(Defaults {
+        general: id.clone(),
+        calls: id,
+    })
+}
+
+pub fn set_defaults(defaults: &Defaults) -> Result<(), Problem> {
+    let Some(id) = &defaults.general else {
+        return Ok(());
+    };
+    let devices = SYSTEM.numbers(
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    let is_it =
+        |device: &u32| Object(*device).text(kAudioDevicePropertyDeviceUID).as_ref() == Some(id);
+    let device = devices.into_iter().find(is_it).ok_or_else(odd)?;
+    let address = address(
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    // SAFETY: all pointers are valid for the call, and the property is the number of a device.
+    let status = unsafe {
+        let (address, data) = (NonNull::from(&address), NonNull::from(&device));
+        let size = size_of_val(&device) as u32;
+        AudioObjectSetPropertyData(SYSTEM.0, address, 0, null(), size, data.cast())
+    };
+    match status {
+        0 => Ok(()),
+        _ => Err(odd()),
+    }
 }
 
 #[allow(non_upper_case_globals)] // Names of Core Audio.

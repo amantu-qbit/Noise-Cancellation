@@ -33,8 +33,10 @@ pub fn all() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         set_live,
         choose_input,
         choose_output,
+        set_every_app,
         set_limit,
         set_echo,
+        set_voice,
         set_model,
         set_listening,
         trial_record,
@@ -113,6 +115,11 @@ fn choose_output(id: Option<String>, quell: Quell) {
 }
 
 #[tauri::command]
+fn set_every_app(on: bool, quell: Quell) {
+    quell.engine(|engine| engine.set_every_app(on));
+}
+
+#[tauri::command]
 fn set_limit(db: f32, quell: Quell) {
     quell.engine(|engine| engine.set_limit(db));
 }
@@ -120,6 +127,11 @@ fn set_limit(db: f32, quell: Quell) {
 #[tauri::command]
 fn set_echo(on: bool, quell: Quell) {
     quell.engine(|engine| engine.set_echo(on));
+}
+
+#[tauri::command]
+fn set_voice(on: bool, quell: Quell) {
+    quell.engine(|engine| engine.set_voice(on));
 }
 
 #[tauri::command]

@@ -77,7 +77,8 @@ impl Server {
         self.source("mic", "room");
         // The session manager of PipeWire takes a moment to choose.
         until("there is a default", || {
-            self.defaults() == ["speaker", "mic"]
+            let [output, input] = self.defaults();
+            output == "speaker" && ["mic", "quell_microphone"].contains(&input.as_str())
         });
     }
 
@@ -208,10 +209,16 @@ pub struct Listener {
 
 impl Listener {
     pub fn start(input: &str, clock: Instant) -> Self {
-        let mut program = pacat("--record", input)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        Self::run(pacat("--record", input), clock)
+    }
+
+    /// Records from whatever is the default.
+    pub fn to_default(clock: Instant) -> Self {
+        Self::run(pacat("--record", ""), clock)
+    }
+
+    fn run(mut program: Command, clock: Instant) -> Self {
+        let mut program = program.stdout(Stdio::piped()).spawn().unwrap();
         let mut pipe = program.stdout.take().unwrap();
         let heard = Arc::new(Mutex::new(Heard::nothing()));
         let shared = heard.clone();
@@ -253,10 +260,10 @@ fn pacat(way: &str, device: &str) -> Command {
         "--rate=48000",
         "--channels=1",
     ];
-    pacat
-        .arg(way)
-        .args(format)
-        .args([&format!("--device={device}"), "--latency-msec=20"]);
+    pacat.arg(way).args(format).arg("--latency-msec=20");
+    if !device.is_empty() {
+        pacat.arg(format!("--device={device}"));
+    }
     pacat
 }
 
@@ -296,6 +303,8 @@ pub fn tour(name: &str, programs: &[&str], script: &'static str) {
     drop(player);
     app.wait("the loudspeakers are heard", |state| state.live.echo_active);
     the_echo_is_removed(&app, "speaker", "room", "mic", "quell_microphone");
+    assert_eq!(server.defaults(), defaults);
+    let app = every_program_hears_the_clean_voice(&mut server, app);
     assert_eq!(server.defaults(), defaults);
     the_server_is_started_anew(&mut server, &app);
     assert_eq!(server.defaults(), defaults);
@@ -376,6 +385,159 @@ fn a_browser_can_record_it() {
     for [loudest, quietest] in found.levels {
         assert!(loudest > -30.0 && quietest < -70.0);
     }
+}
+
+/// A real headset, which servers take by themselves as soon as it is plugged in, comes and goes
+/// while Quell runs and while it does not. All is as if Quell had never been there.
+fn the_server_goes_on_choosing_as_before(server: &Server) {
+    let plug = || {
+        pactl(&[
+            "load-module",
+            "module-remap-source",
+            "source_name=headset",
+            "master=room.monitor",
+            "source_properties='device.class=sound device.bus=usb priority.session=3000'",
+        ])
+    };
+    let is = |input: &str| {
+        let what = format!("{input} is the default");
+        until(&what, || server.defaults()[1] == input);
+    };
+    let uses = |app: &App, input: &str| {
+        app.wait(&format!("{input} is used"), |state| {
+            state.live.every_app_active && default(state) == Some(input)
+        });
+        is("quell_microphone");
+    };
+    // PulseAudio takes five seconds until it writes down who was chosen.
+    let written = || thread::sleep(Duration::from_secs(6));
+
+    // Nobody has chosen any so far.
+    let app = App::with(true);
+    uses(&app, "mic");
+    let headset = plug();
+    uses(&app, "headset");
+    drop(app);
+    is("headset");
+    pactl(&["unload-module", &headset]);
+    is("mic");
+    let headset = plug();
+    is("headset");
+
+    // The one that somebody has chosen is away when Quell starts, and when it ends.
+    pactl(&["set-default-source", "headset"]);
+    written();
+    pactl(&["unload-module", &headset]);
+    is("mic");
+    let app = App::with(true);
+    uses(&app, "mic");
+    let headset = plug();
+    uses(&app, "headset");
+    pactl(&["unload-module", &headset]);
+    uses(&app, "mic");
+    app.engine.set_every_app(false);
+    is("mic");
+    let headset = plug();
+    is("headset");
+    app.engine.set_every_app(true);
+    uses(&app, "headset");
+    pactl(&["unload-module", &headset]);
+    uses(&app, "mic");
+    drop(app);
+    is("mic");
+    let headset = plug();
+    is("headset");
+
+    // Somebody likes another one better than the server does.
+    pactl(&["set-default-source", "mic"]);
+    let app = App::with(true);
+    uses(&app, "mic");
+    pactl(&["unload-module", &headset]);
+    let headset = plug();
+    // Longer than the time between two looks at the devices.
+    thread::sleep(Duration::from_millis(2500));
+    uses(&app, "mic");
+    drop(app);
+    is("mic");
+    pactl(&["unload-module", &headset]);
+    written();
+    println!("the server goes on choosing the microphone as before");
+}
+
+/// With the Quell microphone as the default, until the app ends.
+fn every_program_hears_the_clean_voice(server: &mut Server, app: App) -> App {
+    drop(app);
+    the_server_goes_on_choosing_as_before(server);
+    let ours = |server: &Server| server.defaults()[1] == "quell_microphone";
+    let active = |app: &App| app.wait("ours is the default", |state| state.live.every_app_active);
+    let player = Player::start("room", voice_in_noise());
+    // It does not have to be started anew, neither at the beginning nor at the end.
+    let before = Listener::to_default(Instant::now());
+    let hears = |noise: bool| {
+        let begin = before.heard().samples.len();
+        until("twelve more seconds are heard", || {
+            before.heard().samples.len() > begin + 12 * RATE
+        });
+        let level = quietest(&before.heard().samples[begin + RATE..]);
+        assert_eq!(level > 1e-3, noise, "{level}");
+    };
+    hears(true);
+    let app = App::with(true);
+    app.engine.set_echo(false);
+    app.engine.set_live(true);
+    let state = active(&app);
+    assert!(ours(server) && default(&state) == Some("mic"));
+    app.wait("it runs", running);
+    assert!(noise_by_default("mic") < 0.03);
+    hears(false);
+
+    // Somebody chooses another one, as desktops do when a headset is plugged in.
+    let module = server.source("usb", "room");
+    app.wait("there are two microphones", |state| {
+        state.devices.inputs.len() == 2
+    });
+    pactl(&["set-default-source", "usb"]);
+    app.wait("it is taken up", |state| {
+        running(state) && default(state) == Some("usb")
+    });
+    until("ours is the default again", || ours(server));
+    drop(app);
+    assert_eq!(server.defaults()[1], "usb");
+    assert!(noise_by_default("usb") > 0.5);
+
+    // Somebody insists.
+    let app = App::with(true);
+    active(&app);
+    pactl(&["set-default-source", "mic"]);
+    until("ours is the default once more", || ours(server));
+    pactl(&["set-default-source", "mic"]);
+    app.wait("Quell gives in", |state| {
+        !state.live.every_app && !state.live.every_app_active
+    });
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(server.defaults()[1], "mic");
+    pactl(&["unload-module", &module]);
+
+    // The server is started anew, and has another idea of what the usual one is.
+    app.engine.set_every_app(true);
+    active(&app);
+    drop(player);
+    server.stop();
+    app.wait("the server is missed", |state| {
+        failed(state) == Some(Code::Other) && !state.live.every_app_active
+    });
+    server.restart();
+    let state = active(&app);
+    assert!(ours(server) && state.live.every_app && default(&state) == Some("mic"));
+    drop(app);
+    assert_eq!(server.defaults()[1], "mic");
+    let _player = Player::start("room", voice_in_noise());
+    assert!(noise_by_default("mic") > 0.5);
+    println!("every program hears the clean voice by default, and the usual one afterwards");
+    let app = App::new();
+    app.engine.set_live(true);
+    app.wait("it runs without that as well", running);
+    app
 }
 
 fn the_server_is_started_anew(server: &mut Server, app: &App) {
