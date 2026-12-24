@@ -150,7 +150,8 @@ pub struct Config {
     ///   good microphone stays as it is;
     /// * brings it to a comfortable level, -20 dBFS while somebody speaks, by
     ///   up to 18 dB more or 12 dB less, and soft syllables a little closer
-    ///   to loud ones. Pauses are not made louder;
+    ///   to loud ones. Pauses are not made louder. With the statistical model
+    ///   it is 10 dB more at the most, because that takes typing for speech;
     /// * softens sharp s sounds;
     /// * keeps every sample 1 dB below full scale.
     ///
@@ -385,7 +386,11 @@ impl Denoiser {
             echo: config
                 .echo_cancellation
                 .then(|| Box::new(Echo::new(plan.clone()))),
-            voice: Voice::new(&plan, config.voice_enhancement),
+            voice: Voice::new(
+                &plan,
+                config.voice_enhancement,
+                config.model == Model::Neural,
+            ),
             linked: false,
             heard: Heard::NOTHING,
             stft: Stft::new(plan),

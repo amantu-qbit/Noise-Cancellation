@@ -65,6 +65,9 @@ const PER_SNR: f32 = 0.7;
 /// of full scale.
 const TARGET: f32 = -20.0;
 const MOST_LIFT: f32 = 18.0;
+/// The most where every sudden sound passes for speech: less than what the
+/// statistical model takes away from noise.
+const MOST_LIFT_UNSURE: f32 = 10.0;
 const MOST_CUT: f32 = 12.0;
 /// The level is left alone within so many dB of the target. Once it is
 /// corrected, that is done to the end.
@@ -182,6 +185,7 @@ impl Heard {
 #[derive(Clone, Debug)]
 pub(crate) struct Voice {
     on: bool,
+    most_lift: f32,
     /// How much of everything is applied, from 0 to 1.
     amount: f32,
     /// First bin of each band, one more for the end, and the centres.
@@ -215,7 +219,8 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
-    pub(crate) fn new(plan: &Plan, on: bool) -> Self {
+    /// `sure` says whether speech is told from other sounds that come and go.
+    pub(crate) fn new(plan: &Plan, on: bool, sure: bool) -> Self {
         let last = plan.bins();
         let bin = |hz: f32| ((hz / plan.bin_hz()).ceil() as usize).min(last) as u16;
         let mut edges = [last as u16; BANDS + 1];
@@ -225,6 +230,7 @@ impl Voice {
         }
         Self {
             on,
+            most_lift: if sure { MOST_LIFT } else { MOST_LIFT_UNSURE },
             amount: if on { 1.0 } else { 0.0 },
             edges,
             centres: CENTRES.map(|hz| hz / plan.bin_hz()),
@@ -260,7 +266,7 @@ impl Voice {
 
     /// Forget the voice.
     pub(crate) fn reset(&mut self, plan: &Plan) {
-        *self = Self::new(plan, self.on);
+        *self = Self::new(plan, self.on, self.most_lift == MOST_LIFT);
     }
 
     /// Go straight to what has been learned, where nothing has been heard yet
@@ -398,7 +404,7 @@ impl Voice {
             }
         }
 
-        let ideal = (TARGET - db(self.level)).max(-MOST_CUT).min(MOST_LIFT);
+        let ideal = (TARGET - db(self.level)).max(-MOST_CUT).min(self.most_lift);
         if (ideal - self.goal).abs() > GOOD + HASTE / self.frames {
             self.moving = true;
         }
