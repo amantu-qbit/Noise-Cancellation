@@ -110,14 +110,19 @@ int quell_set_echo_cancellation(QuellDenoiser *denoiser, int on);
  * how this voice sounds, and brings it closer to what voices naturally sound
  * like and to a level of -20 dBFS; it softens sharp s sounds and keeps every
  * sample 1 dB below full scale. A good microphone at a good level stays almost
- * as it is, and pauses are not made louder. With the statistical model, which
- * takes typing for speech, a quiet voice is lifted by 10 dB at the most, else
- * by 18 dB. The level is right after about three seconds of speech, the tone
- * after about ten.
+ * as it is. With the statistical model, which takes typing for speech, a quiet
+ * voice is lifted by 10 dB at the most, else by 18 dB. The level is right
+ * after about three seconds of speech, the tone after about ten.
+ *
+ * In a pause, nothing is lifted. Others in the room are lifted only if they
+ * come close to the level of this voice, or if they talk for more than some
+ * ten seconds while it is silent.
  *
  * This adds no delay and may be changed at any time, on a real-time audio
  * thread as well: it fades in or out within 100 ms. quell_reset() forgets the
- * voice; call it when somebody else is going to speak. */
+ * voice; call it when somebody else is going to speak, or into another
+ * microphone. Without that, a voice that is suddenly much quieter is taken for
+ * somebody in the background for the first ten seconds of speech or more. */
 int quell_set_voice_enhancement(QuellDenoiser *denoiser, int on);
 
 /* Say what the loudspeaker plays during the next frame of the microphone:

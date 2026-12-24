@@ -147,16 +147,23 @@ pub struct Config {
     ///
     /// * corrects its tone: a boomy, muffled, thin or harsh one comes closer
     ///   to what voices naturally sound like, by up to 8 dB in each band. A
-    ///   good microphone stays as it is;
+    ///   good microphone stays almost as it is, and so does whispering;
     /// * brings it to a comfortable level, -20 dBFS while somebody speaks, by
     ///   up to 18 dB more or 12 dB less, and soft syllables a little closer
-    ///   to loud ones. Pauses are not made louder. With the statistical model
-    ///   it is 10 dB more at the most, because that takes typing for speech;
+    ///   to loud ones. With the statistical model it is 10 dB more at the
+    ///   most, because that takes typing for speech;
     /// * softens sharp s sounds;
     /// * keeps every sample 1 dB below full scale.
     ///
     /// The level is right after about three seconds of speech, the tone after
     /// about ten. Output comes no later than without this.
+    ///
+    /// In a pause, nothing is lifted. Others in the room are lifted only if
+    /// they come close to the level of this voice, or if they talk for more
+    /// than some ten seconds while it is silent: then they cannot be told from
+    /// the same voice through a microphone that has become much quieter. So
+    /// call [`Denoiser::reset`] after a change of microphone, and it need not
+    /// wait for that.
     ///
     /// This is made for one voice per stream. Several people at one
     /// microphone share one correction.

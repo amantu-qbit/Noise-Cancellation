@@ -15,8 +15,9 @@
 //!
 //! The first three are one gain per band, applied to the spectrum before it
 //! becomes sound again. So they cost next to nothing, need no time beyond
-//! the overlap of the frames, and change without a click. Nothing is lifted
-//! where nobody speaks: a gain above one dies away in a pause.
+//! the overlap of the frames, and change without a click. A gain above one
+//! dies away in a pause, also if others can be heard then, as long as they
+//! stay well below the voice.
 
 use crate::fastmath::{exp, ln};
 use crate::spectral::{sum, sum_by};
@@ -56,6 +57,12 @@ const MOST_TONE: f32 = 8.0;
 /// microphone, has left it out.
 const PRESENT: f32 = 14.0;
 const ABSENT: f32 = 24.0;
+/// Whispering has no sound of the vocal cords, and must not be bent into a
+/// voice that has. If 1.4 to 5.6 kHz lie this much above 200 to 550 Hz, in dB
+/// against speech in general, the tone is corrected less, and not at all from
+/// [`WHISPER`] on. Voices through a harsh microphone reach 16 dB.
+const BRIGHT: f32 = 16.0;
+const WHISPER: f32 = 20.0;
 /// Nor is a band lifted whose speech is less than this above the noise of
 /// the room, in dB. Every dB more allows for so much of a lift.
 const NOISY: f32 = 8.0;
@@ -78,6 +85,31 @@ const HASTE: f32 = 200.0;
 /// By how many dB the level may change per frame, up and down.
 const RISE: f32 = 0.2;
 const FALL: f32 = 0.25;
+
+/// Whoever speaks into the microphone comes within 6 dB of the level of the
+/// voice in a third of the frames of speech, somebody in the background
+/// hardly ever. So one counts from 0 to [`CREDIT`]: up by [`EARN`] with a
+/// frame that is near, down by one with a frame of speech that is not, and by
+/// less with one that is more than 20 dB below: a breath and the last of a
+/// reverberation are that too. From [`BACK`] on, this is the voice; at 0 it is
+/// no more. Others are not lifted, and teach nothing.
+const NEAR: f32 = 0.4;
+const FAINT: f32 = 0.01;
+const CREDIT: f32 = 60.0;
+const EARN: f32 = 3.0;
+const BACK: f32 = 16.0;
+/// Unless they go on for so many frames of speech, or for as long as the
+/// voice has been heard before: then it is the voice that has become quieter,
+/// or it began with a shout, and everything is learned anew.
+const PATIENCE: f32 = 1000.0;
+const SHORTEST: f32 = 150.0;
+/// Speech that is less than 20 dB above the noise comes from further away:
+/// then one waits four times as long.
+const CLEAR: f32 = 100.0;
+/// A shout counts for no more than this much above the level, 8 dB. If most of
+/// the speech is louder than that for so many frames, it is no shout.
+const LEAP: f32 = 6.3;
+const LASTING: f32 = 80.0;
 
 /// Syllables that are so many dB louder or softer than the target are brought
 /// closer: what is above by a third, what is below by a quarter.
@@ -213,6 +245,12 @@ pub(crate) struct Voice {
     /// How many frames the voice will be remembered for, up to
     /// `HOLD + FADE`.
     memory: f32,
+    /// See [`CREDIT`]. How many frames of speech others have gone on for.
+    credit: f32,
+    present: bool,
+    others: f32,
+    /// See [`LASTING`].
+    shouts: f32,
     gains: Bands,
 
     limit: f32,
@@ -248,6 +286,10 @@ impl Voice {
             syllable: 0.0,
             hiss: 0.0,
             memory: 0.0,
+            credit: CREDIT,
+            present: true,
+            others: 0.0,
+            shouts: 0.0,
             gains: [1.0; BANDS],
             limit: 1.0,
         }
@@ -329,9 +371,21 @@ impl Voice {
         let toned = self.tone.map(power);
         let now = self.total(&heard.voice, 0, &toned);
         let speaks = heard.speech > LIKELY;
+        if speaks {
+            self.credit += if now > NEAR * self.level {
+                EARN
+            } else if now > FAINT * self.level {
+                -1.0
+            } else {
+                -0.25
+            };
+            self.credit = self.credit.max(0.0).min(CREDIT);
+            self.present = self.credit > if self.present { 0.0 } else { BACK };
+        }
+        let speaks = speaks && self.present;
         let memory = self.memory + if speaks { WORTH } else { -1.0 };
         self.memory = memory.max(0.0).min(HOLD + FADE);
-        if speaks && heard.own {
+        if heard.speech > LIKELY && heard.own {
             self.learn(heard, now);
         } else if heard.speech < 1.0 - CERTAIN && heard.own && now > 0.0 {
             self.noise.add(&heard.input, 1.0, SOON);
@@ -355,7 +409,7 @@ impl Voice {
 
         let step = if self.on { 1.0 } else { -1.0 } / FADE_IN;
         self.amount = (self.amount + step).max(0.0).min(1.0);
-        let open = if heard.speech > CERTAIN {
+        let open = if speaks && heard.speech > CERTAIN {
             1.0
         } else {
             (self.memory / FADE).min(1.0)
@@ -374,14 +428,34 @@ impl Voice {
         }
     }
 
-    /// Learn from a frame of speech with the power `now`.
+    /// Learn from a frame of speech with the power `now`: by the voice, or by
+    /// somebody else, which is of interest only if it does not end.
     #[inline(always)]
     fn learn(&mut self, heard: &Heard, now: f32) {
-        // Somebody in the background is not to count much.
-        let far = now < 0.01 * self.level;
-        self.frames = (self.frames + 1.0).min(300.0);
-        let rate = if far { 0.1 } else { 1.0 } / self.frames;
-        self.level += rate * (now - self.level);
+        if !self.present {
+            let noise = self.total(&self.noise.bands, MIDDLE.start, &[1.0; BANDS]);
+            self.others += if now > CLEAR * noise { 1.0 } else { 0.25 };
+            if self.others < self.frames.max(SHORTEST) {
+                return;
+            }
+            (self.soon, self.long) = (Mean::NEW, Mean::NEW);
+            (self.frames, self.level) = (0.0, now);
+            (self.credit, self.present, self.others) = (CREDIT, true, 0.0);
+        }
+        self.others = (self.others - 1.0).max(0.0);
+        if now < FAINT * self.level {
+            return;
+        }
+        self.frames = (self.frames + 1.0).min(PATIENCE);
+        let shout = now > LEAP * self.level;
+        self.shouts += if shout { 1.0 } else { -0.1 };
+        self.shouts = self.shouts.max(0.0).min(LASTING);
+        let most = if self.frames < LASTING || self.shouts == LASTING {
+            now
+        } else {
+            LEAP * self.level
+        };
+        self.level += (now.min(most) - self.level) / self.frames.min(SOON);
 
         if heard.speech > CERTAIN && now > 0.03 * self.level {
             // Against the level at the time, so that it does not matter how
@@ -444,10 +518,13 @@ impl Voice {
             if beyond > 0.0 {
                 // What is outside of the range goes well into it.
                 let gain = beyond + beyond.min(INTO);
-                gains[band] = if below > above { gain } else { -gain };
+                // A band that is left out has no say in its neighbours.
+                gains[band] = if below > above { gain * there } else { -gain };
             }
         }
-        let sure = self.long.count / (self.long.count + DOUBT);
+        let bright = away[8..13].iter().sum::<f32>() / 5.0 - away[2..6].iter().sum::<f32>() / 4.0;
+        let voiced = ((WHISPER - bright) / (WHISPER - BRIGHT)).max(0.0).min(1.0);
+        let sure = voiced * self.long.count / (self.long.count + DOUBT);
         std::array::from_fn(|band| {
             let (before, after) = (band.max(1) - 1, (band + 1).min(BANDS - 1));
             let smooth = 0.25 * gains[before] + 0.5 * gains[band] + 0.25 * gains[after];
@@ -576,6 +653,314 @@ impl Course {
             for (n, x) in samples.iter_mut().enumerate() {
                 let limited = *x * (from + slope * n as f32);
                 *x = limited.max(-self.ceiling).min(self.ceiling);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+
+    /// Somebody who speaks in frames that are given one by one.
+    struct Speaker {
+        plan: std::sync::Arc<Plan>,
+        voice: Voice,
+        /// How loud, and how far from natural in each band, in dB.
+        level: f32,
+        tone: Bands,
+        /// Power per bin of the noise of the room, in dB.
+        noise: f32,
+        own: bool,
+        time: usize,
+    }
+
+    impl Speaker {
+        fn new(rate: u32, sure: bool) -> Self {
+            let plan = Plan::get(rate).unwrap();
+            Self {
+                voice: Voice::new(&plan, true, sure),
+                plan,
+                level: TARGET,
+                tone: [0.0; BANDS],
+                noise: -120.0,
+                own: true,
+                time: 0,
+            }
+        }
+
+        /// A frame of speech that is so many dB louder or softer than others.
+        fn heard(&self, louder: f32) -> Heard {
+            let mut heard = Heard {
+                speech: 1.0,
+                own: self.own,
+                ..Heard::NOTHING
+            };
+            for band in 0..BANDS {
+                heard.voice[band] = power(NATURAL[band] + self.tone[band]);
+            }
+            let total = self.voice.total(&heard.voice, 0, &[1.0; BANDS]);
+            let gain = power(self.level + louder) / total;
+            heard.voice.iter_mut().for_each(|v| *v *= gain);
+            heard
+        }
+
+        /// Loud and soft syllables; the mean of their power is `level`.
+        fn speak(&mut self, frames: usize) {
+            for _ in 0..frames {
+                let louder = [4.0, 0.0, -10.0, 1.5, -25.0, -2.5][self.time / 4 % 6];
+                self.time += 1;
+                self.voice.follow(&self.heard(louder));
+            }
+        }
+
+        fn pause(&mut self, frames: usize) {
+            let quiet = Heard {
+                voice: [1e-12; BANDS],
+                input: [power(self.noise); BANDS],
+                ..Heard::NOTHING
+            };
+            for _ in 0..frames {
+                self.voice.follow(&quiet);
+            }
+        }
+
+        /// The largest gain of all bands, in dB.
+        fn gain(&self) -> f32 {
+            2.0 * db(self.voice.gains.iter().fold(0.0, |m, g| g.max(m)))
+        }
+    }
+
+    fn bright(tone: &mut Bands, from: usize, by: f32) {
+        tone[from..].iter_mut().for_each(|t| *t += by);
+    }
+
+    #[test]
+    fn a_natural_voice_is_left_alone_at_every_rate() {
+        for rate in [8_000, 16_000, 24_000, 44_100, 48_000, 192_000] {
+            // Once with everything the rate can carry, once from a line that
+            // ends at 4 kHz.
+            for end in [BANDS, 12] {
+                let mut speaker = Speaker::new(rate, true);
+                bright(&mut speaker.tone, end, -80.0);
+                speaker.speak(2000);
+                let tone = speaker.voice.tone;
+                assert!(
+                    tone.iter().all(|t| t.abs() < 0.3),
+                    "{rate}, {end}: {tone:?}"
+                );
+                assert_eq!(speaker.voice.lift, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dull_voice_is_lifted_only_where_it_stands_out_of_the_noise() {
+        for (noise, least, most) in [(-120.0, 4.0, MOST_TONE), (-68.0, 0.0, 1.5)] {
+            let mut speaker = Speaker::new(RATE, true);
+            speaker.noise = noise;
+            bright(&mut speaker.tone, 10, -12.0);
+            speaker.pause(300);
+            speaker.speak(1500);
+            let lifted = speaker.voice.tone[11];
+            println!("noise {noise}: {lifted:.1} dB");
+            assert!((least..=most).contains(&lifted), "{noise}: {lifted}");
+        }
+    }
+
+    #[test]
+    fn another_microphone_is_noticed() {
+        let mut speaker = Speaker::new(RATE, true);
+        bright(&mut speaker.tone, 9, 14.0);
+        speaker.speak(6000);
+        assert!(speaker.voice.tone[11] < -5.0);
+        speaker.tone = [0.0; BANDS];
+        speaker.speak(1500);
+        let tone = speaker.voice.tone;
+        assert!(tone.iter().all(|t| t.abs() < 1.5), "{tone:?}");
+    }
+
+    #[test]
+    fn whispering_is_not_bent_into_a_voice() {
+        let mut speaker = Speaker::new(RATE, true);
+        // What a speaker has been measured to do.
+        speaker.tone = [
+            -2.0, -4.0, -12.0, -10.0, -12.0, -12.0, -6.0, 0.0, 7.0, 9.0, 9.0, 14.0, 12.0, 7.0, 4.0,
+            0.0,
+        ];
+        speaker.speak(3000);
+        let tone = speaker.voice.tone;
+        assert!(tone.iter().all(|t| t.abs() < 0.5), "{tone:?}");
+    }
+
+    #[test]
+    fn the_level_moves_slowly_and_within_its_bounds() {
+        for (sure, level, want) in [
+            (true, -30.0, 10.0),
+            (true, -60.0, MOST_LIFT),
+            (false, -60.0, MOST_LIFT_UNSURE),
+            (true, -2.0, -MOST_CUT),
+            (true, TARGET + 2.0, 0.0),
+        ] {
+            let mut speaker = Speaker::new(RATE, sure);
+            speaker.level = level;
+            for _ in 0..1000 {
+                let before = speaker.voice.lift;
+                speaker.speak(1);
+                assert!((speaker.voice.lift - before).abs() < 0.3);
+            }
+            let lift = speaker.voice.lift;
+            assert!((lift - want).abs() < 1.5, "{level}: {lift}, not {want}");
+        }
+    }
+
+    #[test]
+    fn a_shout_is_forgotten_and_a_loud_start_too() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -35.0;
+        speaker.speak(1500);
+        let before = speaker.voice.lift;
+        speaker.level = -10.0;
+        speaker.speak(40);
+        speaker.level = -35.0;
+        for _ in 0..500 {
+            speaker.speak(1);
+            let lift = speaker.voice.lift;
+            assert!((lift - before).abs() < 3.0, "{before} -> {lift}");
+        }
+
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -10.0;
+        speaker.speak(300);
+        speaker.level = -33.0;
+        speaker.speak(700);
+        let lift = speaker.voice.lift;
+        assert!((lift - 13.0).abs() < 3.0, "{lift}");
+    }
+
+    #[test]
+    fn a_microphone_that_gets_louder_is_soon_turned_down() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -35.0;
+        speaker.speak(1500);
+        speaker.level = -15.0;
+        speaker.speak(500);
+        let lift = speaker.voice.lift;
+        assert!((lift + 5.0).abs() < 3.0, "{lift}");
+    }
+
+    #[test]
+    fn others_are_not_lifted_until_they_are_all_there_is() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -35.0;
+        speaker.pause(100);
+        speaker.speak(1500);
+        let lift = speaker.voice.lift;
+        assert!((speaker.gain() - lift).abs() < 1.0);
+        // Somebody at the back of the room.
+        speaker.level = -50.0;
+        speaker.speak(200);
+        speaker.speak(500);
+        assert!(speaker.gain() < 0.1, "{} dB", speaker.gain());
+        assert_eq!(speaker.voice.lift, lift);
+        // The first loud words bring the gain back.
+        speaker.level = -35.0;
+        speaker.speak(24);
+        assert!(speaker.gain() > lift - 1.0);
+        // The same voice through a microphone that is turned down.
+        speaker.level = -50.0;
+        speaker.speak(1700);
+        assert!(speaker.voice.lift > MOST_LIFT - 1.0);
+        assert!(speaker.gain() > MOST_LIFT - 1.0);
+    }
+
+    #[test]
+    fn others_in_a_noisy_room_take_longer() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -35.0;
+        speaker.noise = -78.0;
+        speaker.pause(300);
+        speaker.speak(1500);
+        speaker.level = -50.0;
+        speaker.speak(2500);
+        assert!(speaker.gain() < 0.1, "{} dB", speaker.gain());
+    }
+
+    #[test]
+    fn an_echo_that_passes_for_speech_teaches_nothing() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.speak(500);
+        let (level, tone) = (speaker.voice.level, speaker.voice.long.bands);
+        (speaker.own, speaker.level) = (false, -30.0);
+        bright(&mut speaker.tone, 9, 12.0);
+        speaker.speak(3000);
+        assert_eq!(speaker.voice.level, level);
+        assert_eq!(speaker.voice.long.bands, tone);
+    }
+
+    #[test]
+    fn soft_syllables_are_lifted_and_loud_ones_lowered() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.speak(500);
+        for (louder, least, most) in [
+            (0.0, -0.1, 0.1),
+            (-16.0, 1.5, MOST_SOFT),
+            (14.0, -3.0, -1.0),
+        ] {
+            for _ in 0..40 {
+                speaker.voice.follow(&speaker.heard(louder));
+            }
+            let gain = speaker.gain();
+            assert!((least..=most + 0.01).contains(&gain), "{louder}: {gain}");
+        }
+    }
+
+    #[test]
+    fn only_a_sharp_s_is_lowered() {
+        for (sharp, least, most) in [(-12.0, -0.3, 0.1), (3.0, -7.0, -4.0)] {
+            let mut speaker = Speaker::new(RATE, true);
+            speaker.speak(500);
+            let mut heard = speaker.heard(-60.0);
+            let bins = speaker.voice.bins(HISS + 1).len() as f32;
+            heard.voice[HISS + 1] = power(TARGET + sharp) / bins;
+            for _ in 0..5 {
+                speaker.voice.follow(&heard);
+            }
+            // Against the bands below, which an s has no part in.
+            let gain = 2.0 * db(speaker.voice.gains[HISS + 1] / speaker.voice.gains[5]);
+            println!("s at {sharp} dB: {gain:.1} dB");
+            assert!((least..=most).contains(&gain), "{sharp}: {gain}");
+        }
+    }
+
+    #[test]
+    fn what_was_learned_before_the_first_word_applies_to_it() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -36.0;
+        speaker.speak(60);
+        assert!(speaker.voice.lift < 12.0);
+        speaker.voice.settle();
+        assert!(speaker.voice.lift > 13.0);
+        speaker.voice.reset(&speaker.plan);
+        assert_eq!(speaker.voice.lift, 0.0);
+    }
+
+    /// Without foresight it would come down at once, which is a crackle.
+    #[test]
+    fn the_limiter_comes_down_in_steps() {
+        let mut speaker = Speaker::new(RATE, true);
+        for at in 3..PIECES + NEXT {
+            speaker.voice.limit = 1.0;
+            let mut peaks = [0.5; PIECES + NEXT];
+            peaks[at] = 4.0;
+            let gains = speaker.voice.course(&peaks).unwrap().gains;
+            let need = CEILING / 4.0;
+            let steepest = gains.windows(2).map(|g| g[0] - g[1]).fold(0.0, f32::max);
+            assert!(steepest < 0.45 * (1.0 - need), "{at}: {gains:?}");
+            if at < PIECES {
+                assert!(gains[at] <= need && gains[at + 1] <= need);
             }
         }
     }

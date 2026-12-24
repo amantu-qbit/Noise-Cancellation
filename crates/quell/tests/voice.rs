@@ -127,6 +127,24 @@ fn a_good_microphone_at_a_good_level_stays_almost_as_it_is() {
     assert!(tone < 2.5 && level.abs() < 2.0, "{tone}, {level}");
 }
 
+/// Somebody at the back of the room, while the one at the microphone listens.
+#[test]
+fn others_are_not_brought_to_the_front() {
+    let second = RATE as usize;
+    let mut call = talk(20, -36.0);
+    let others = talk(8, -52.0);
+    call[12 * second..].copy_from_slice(&others);
+    let plain = process(Config::new(RATE), &call);
+    let out = process(better(Model::Neural), &call);
+    let gain = |from: usize, to: usize| {
+        let part = from * second..to * second;
+        level(&out[part.clone()]) - level(&plain[part])
+    };
+    let (voice, others) = (gain(6, 12), gain(14, 20));
+    println!("voice {voice:+.1} dB, others {others:+.1} dB");
+    assert!(voice > 12.0 && others < 1.0, "{voice}, {others}");
+}
+
 #[test]
 fn quiet_and_loud_voices_reach_the_same_level_within_three_seconds() {
     for model in Model::ALL {
@@ -391,11 +409,13 @@ fn processors_without_fast_instructions_do_the_same() {
     }
 }
 
-/// What the loudspeaker leaves behind must not pass for this side's voice.
+/// What the loudspeaker leaves behind must not pass for this side's voice,
+/// even if that is a quiet one, which is lifted.
 #[test]
-fn an_echo_teaches_nothing() {
+fn an_echo_is_not_lifted_like_the_voice() {
     let second = RATE as usize;
-    let far = talk(12, -20.0);
+    let voice = talk(10, -36.0);
+    let far = talk(22, -20.0);
     let delay = 800;
     for model in Model::ALL {
         let config = Config::new(RATE).model(model).echo_cancellation(true);
@@ -404,16 +424,26 @@ fn an_echo_teaches_nothing() {
             let mut out = vec![0.0f32; far.len()];
             for (i, out) in out.as_chunks_mut::<160>().0.iter_mut().enumerate() {
                 let at = i * 160;
+                let played = |n: usize| if n < 10 * second { 0.0 } else { far[n] };
                 let heard: Vec<f32> = (at..at + 160)
-                    .map(|n| if n < delay { 0.0 } else { 0.1 * far[n - delay] })
+                    .map(|n| {
+                        // The loudspeaker distorts, so some of it is left.
+                        let echo = 0.3 * (3.0 * played(n.saturating_sub(delay))).tanh();
+                        echo + voice.get(n).unwrap_or(&0.0)
+                    })
                     .collect();
-                denoiser.play(&far[at..at + 160]);
+                let play: Vec<f32> = (at..at + 160).map(played).collect();
+                denoiser.play(&play);
                 denoiser.process_frame(&heard, out);
             }
-            rms(&out[4 * second..])
+            (rms(&out[5 * second..10 * second]), rms(&out[12 * second..]))
         };
         let (before, after) = (run(false), run(true));
-        println!("{model}: echo {before:.6} -> {after:.6}");
-        assert!(after <= 1.1 * before + 1e-6, "{model}: {before} -> {after}");
+        println!("{model}: voice and echo {before:.5?} -> {after:.5?}");
+        assert!(after.0 > 2.0 * before.0, "{model}: {before:?} -> {after:?}");
+        assert!(
+            after.1 <= 1.1 * before.1 + 1e-6,
+            "{model}: {before:?} -> {after:?}"
+        );
     }
 }
