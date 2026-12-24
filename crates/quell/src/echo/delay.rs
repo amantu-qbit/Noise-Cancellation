@@ -40,6 +40,10 @@ const RESERVE: f32 = 3.0;
 const CLEAR: f32 = 2.5;
 const BETTER: f32 = 1.5;
 const PATIENCE: u32 = 5;
+/// Once a delay was the best for this many blocks, it takes more to leave it: somebody who speaks
+/// here happens to resemble what was played a while ago more often than the delay really changes.
+const SETTLED: u32 = 100;
+const PATIENCE_THEN: u32 = 20;
 /// The filter covers what matters while the strongest sound comes at most
 /// this many blocks after its start.
 const SLACK: usize = 4;
@@ -119,6 +123,8 @@ pub(super) struct Search {
     /// than the present one.
     best: usize,
     times: u32,
+    /// For how many blocks the present one was clearly the best.
+    settled: u32,
     /// The same for the first row in which there is an echo, if it comes too
     /// early.
     first: usize,
@@ -142,6 +148,7 @@ impl Search {
             usual_heard: [0.0; POINTS],
             best: 0,
             times: 0,
+            settled: 0,
             first: 0,
             times_early: 0,
             suspect: 0,
@@ -165,6 +172,7 @@ impl Search {
         self.chance.fill(0.0);
         self.best = 0;
         self.times = 0;
+        self.settled = 0;
         self.first = 0;
         self.times_early = 0;
         self.since = u32::MAX;
@@ -254,10 +262,18 @@ impl Search {
             && best.abs_diff(self.best) <= 1;
         self.best = best;
         self.times = if elsewhere { self.times + 1 } else { 0 };
-        if self.times < PATIENCE {
+        if covered.contains(&best) && here > CLEAR {
+            self.settled = self.settled.saturating_add(1);
+        }
+        let patience = match self.settled < SETTLED {
+            true => PATIENCE,
+            false => PATIENCE_THEN,
+        };
+        if self.times < patience {
             return None;
         }
         self.times = 0;
+        self.settled = 0;
         Some(best as isize)
     }
 

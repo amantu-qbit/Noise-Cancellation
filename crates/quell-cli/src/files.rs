@@ -11,7 +11,7 @@ pub fn same(a: &str, b: &str) -> bool {
             return true;
         }
     }
-    // Two names of one file (hard links) do not look alike.
+    // Two names of one file (hard links) do not look alike. On Windows nothing in std tells.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

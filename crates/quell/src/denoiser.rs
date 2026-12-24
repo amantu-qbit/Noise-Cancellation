@@ -134,7 +134,7 @@ pub struct Config {
     pub high_pass: bool,
     /// Take the echo of a loudspeaker out of the microphone. What it plays
     /// has to be passed to [`Denoiser::play`]. This costs 200 KiB per stream,
-    /// and time only while something is played.
+    /// and hardly any time while nothing is played.
     ///
     /// The neural model has a network of its own for this, which has learned
     /// what is left of an echo. Where there is none it keeps slightly less of
@@ -204,14 +204,20 @@ impl Config {
 pub struct FrameInfo {
     /// Probability, from 0 to 1, that the frame contains speech.
     pub speech_probability: f32,
-    /// How many frames the echo turned out to come before the loudspeaker
-    /// signal that it stems from, at most 4. Nothing can be done about an
-    /// echo that comes first. Hold the microphone back by this many frames
-    /// from the next one on, and it comes after it.
+    /// By how many frames more the microphone has to be held back, because
+    /// the echo turned out to come before the loudspeaker signal that it
+    /// stems from: nothing can be done about an echo that comes first. Add
+    /// this to what it is held back by already. It is at most 4 at a time,
+    /// and more than 5 in total are never needed.
     ///
-    /// Said once, in the frame that makes it clear, and 0 otherwise. Only
+    /// Said in the frame that makes it clear, and 0 otherwise. As long as
+    /// nobody acts on it, it is said again several times a second. Only
     /// somebody who records what the loudspeaker plays needs this: whoever
     /// plays it knows it early enough. See [`Denoiser::play`].
+    ///
+    /// Do not act on it while people hear themselves from the loudspeaker.
+    /// Their own voice then looks like an echo that comes too early, and
+    /// once the microphone is held back, it is taken out as one.
     pub echo_ahead: usize,
 }
 
@@ -404,6 +410,11 @@ impl Denoiser {
         Ok(())
     }
 
+    /// Whether what the loudspeaker plays matters.
+    pub(crate) fn cancels_echo(&self) -> bool {
+        self.echo.is_some()
+    }
+
     /// The microphone is held back by `frames` frames, so the echo will come
     /// so much later. Has to be said before the first frame.
     pub(crate) fn expect_echo_after(&mut self, frames: usize) {
@@ -419,7 +430,7 @@ impl Denoiser {
 
     /// Turn echo cancellation on or off while running. This takes 200 KiB
     /// from the heap or gives them back, so it is not for a real-time audio
-    /// thread. While nothing is played it does not cost any time, so there is
+    /// thread. While nothing is played it costs hardly any time, so there is
     /// no need to turn it off in the pauses of a call.
     ///
     /// The neural model goes over to another network, which has to find its
@@ -506,6 +517,10 @@ impl Denoiser {
     /// canceller finds out when. It must not reach it earlier, so hand over
     /// the signal at the latest when it is played. If that is not in your
     /// hands, [`FrameInfo::echo_ahead`] tells when it happens.
+    ///
+    /// Both signals have to run on the same clock. A difference of up to
+    /// about 100 parts in a million does little harm, as long as you keep
+    /// the frames of both together; two sound cards differ by as much.
     ///
     /// Does nothing unless [`Config::echo_cancellation`] is on.
     ///

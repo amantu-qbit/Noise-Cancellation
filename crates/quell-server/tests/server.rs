@@ -329,8 +329,10 @@ async fn the_echo_of_the_last_channel_is_removed_and_it_does_not_come_back() {
         let config = Config::new(16000).echo_cancellation(true);
         let mut denoiser = quell::StreamDenoiser::new(config, alignment).unwrap();
         let mut out = Vec::new();
-        denoiser.play(&played);
-        denoiser.process(&heard, &mut out);
+        for (played, heard) in played.chunks(500).zip(heard.chunks(500)) {
+            denoiser.play(played);
+            denoiser.process(heard, &mut out);
+        }
         denoiser.finish(&mut out);
         encode(format, &out)
     };

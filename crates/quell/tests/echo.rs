@@ -331,6 +331,78 @@ fn a_stream_tells_when_the_echo_comes_first() {
     );
 }
 
+/// A program that is muted may stop recording, and an input may lose blocks.
+#[test]
+fn a_microphone_that_missed_something_is_caught_up_with() {
+    let rate = 16_000;
+    let block = rate as usize / 100;
+    let sound = speech_like(&mut Rng::new(181), rate, 14 * rate as usize);
+    let echo = through_a_room(&sound, rate, 0.05, 182);
+    let missed: [fn(usize) -> bool; 2] = [
+        |i| (300..380).contains(&i),
+        |i| i % 60 == 0 && (300..700).contains(&i),
+    ];
+    for missed in missed {
+        let config = Config::new(rate).echo_cancellation(true);
+        let mut stream = StreamDenoiser::new(config, Alignment::Streaming).unwrap();
+        let (mut before, mut out) = (Vec::new(), Vec::new());
+        for (i, (played, heard)) in sound.chunks(block).zip(echo.chunks(block)).enumerate() {
+            stream.play(played);
+            if !missed(i) {
+                stream.process(heard, &mut out);
+                before.extend_from_slice(heard);
+            }
+        }
+        let end = before.len() - 4 * rate as usize;
+        let reduction = db(rms(&before[end..]) / rms(&out[end..]));
+        assert!(reduction > 30.0, "only {reduction:.1} dB softer");
+    }
+}
+
+/// What a telephone sends holds nothing above 3.4 kHz, and a filter that
+/// hears nothing there for minutes must not make something up.
+#[test]
+fn a_voice_from_a_telephone_does_no_harm_in_the_long_run() {
+    let rate = 48_000;
+    let second = rate as usize;
+    // Six times as many samples as at 8 kHz, with nothing new between them.
+    let slow = speech_like(&mut Rng::new(191), 8000, 20 * 8000);
+    let sinc = |x: f32| match x.abs() < 1e-6 {
+        true => 1.0,
+        false => (std::f32::consts::PI * x).sin() / (std::f32::consts::PI * x),
+    };
+    let taps: Vec<f32> = (-192..=192)
+        .map(|k| k as f32 / 6.0)
+        .map(|x| 0.85 * sinc(0.85 * x) * (0.5 + 0.5 * (std::f32::consts::PI * x / 32.0).cos()))
+        .collect();
+    let played: Vec<f32> = (0..20 * second)
+        .map(|i| {
+            let first = (6 - i % 6) % 6;
+            let tap = |k: usize| taps[k] * slow[((i + k) / 6 + slow.len() - 32) % slow.len()];
+            (first..taps.len()).step_by(6).map(tap).sum()
+        })
+        .collect();
+    let echo = through_a_room(&played, rate, 0.06, 192);
+    for model in Model::ALL {
+        let config = Config::new(rate).model(model).echo_cancellation(true);
+        let mut denoiser = Denoiser::new(config).unwrap();
+        // Three and five minutes.
+        let rounds = if model == Model::Neural { 9 } else { 15 };
+        for round in 0..rounds {
+            let mut left = echo.clone();
+            for (played, left) in played.chunks(480).zip(left.chunks_mut(480)) {
+                denoiser.play(played);
+                denoiser.process_frame_in_place(left);
+            }
+            let reduction = db(rms(&echo) / rms(&left));
+            assert!(
+                round == 0 || reduction > 20.0,
+                "{model}, round {round}: only {reduction:.1} dB softer"
+            );
+        }
+    }
+}
+
 #[test]
 fn sixteen_bit_and_float_paths_agree() {
     let rate = 16_000;

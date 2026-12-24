@@ -25,6 +25,13 @@ pub enum Alignment {
 
 /// Frames that the microphone waits for the loudspeaker in a recording.
 const LEAD: usize = 20;
+/// In a live stream, sound of the loudspeaker that is still left over after this many frames of the
+/// microphone was handed over too early, ...
+const PATIENCE: usize = 100;
+/// ... and if it is this many frames at least, all but one of them are dropped.
+const SURPLUS: usize = 3;
+/// Frames of the loudspeaker that wait at the most, 10 seconds.
+const MOST: usize = 1000;
 
 /// A [`Denoiser`] for one mono stream that takes input of any length.
 ///
@@ -40,6 +47,10 @@ pub struct StreamDenoiser {
     /// What the loudspeaker plays, and how much of that has been used.
     played: Vec<f32>,
     used: usize,
+    /// The fewest samples of it that were left over during the last frames,
+    /// and how many frames those are.
+    surplus: usize,
+    watched: usize,
     /// Frames of the microphone that wait for the loudspeaker, how many have
     /// come since the start, and how many there may be.
     waiting: Vec<f32>,
@@ -71,6 +82,8 @@ impl StreamDenoiser {
             pending: Vec::with_capacity(hop),
             played: Vec::new(),
             used: 0,
+            surplus: usize::MAX,
+            watched: 0,
             waiting: vec![0.0; lead * hop],
             arrived: 0,
             lead,
@@ -141,6 +154,14 @@ impl StreamDenoiser {
     /// Both signals have to run on the same clock. Does nothing unless
     /// [`Config::echo_cancellation`] is on.
     ///
+    /// While a microphone is muted, go on passing its samples to
+    /// [`process`](Self::process), as zeros. If you do not, or if some get
+    /// lost, what is played no longer belongs to what is heard. In a live
+    /// stream ([`Alignment::Streaming`]) that is put right: if 30 ms or more
+    /// are left over all the time for a second, the oldest are dropped, so
+    /// do not pass more than a second in advance there. And if the
+    /// microphone stops, only the last 10 seconds are kept.
+    ///
     /// ```
     /// use quell::{Alignment, Config, StreamDenoiser};
     ///
@@ -152,16 +173,24 @@ impl StreamDenoiser {
     /// stream.process(&microphone, &mut to_far_end);
     /// ```
     pub fn play(&mut self, audio: &[f32]) {
+        if !self.denoiser.cancels_echo() {
+            return;
+        }
         self.make_room(audio.len());
         self.played.extend_from_slice(audio);
+        self.limit();
     }
 
     /// The same as [`play`](Self::play) for 16-bit samples.
     pub fn play_i16(&mut self, audio: &[i16]) {
+        if !self.denoiser.cancels_echo() {
+            return;
+        }
         self.make_room(audio.len());
         let start = self.played.len();
         self.played.resize(start + audio.len(), 0.0);
         pcm::i16_to_f32(audio, &mut self.played[start..]);
+        self.limit();
     }
 
     /// Forget what has been used if there would not be room otherwise.
@@ -172,6 +201,14 @@ impl StreamDenoiser {
         }
     }
 
+    /// Forget what nobody waits for any more in a live stream.
+    fn limit(&mut self) {
+        let waiting = self.played.len() - self.used;
+        if self.alignment == Alignment::Streaming && waiting > MOST * self.hop {
+            self.used = self.played.len() - MOST * self.hop;
+        }
+    }
+
     /// Hand on what is played during the next frame.
     #[inline]
     fn play_frame(&mut self) {
@@ -179,6 +216,25 @@ impl StreamDenoiser {
             self.denoiser.play(frame);
             self.used += self.hop;
         }
+        if self.alignment == Alignment::Streaming {
+            self.catch_up();
+        }
+    }
+
+    /// If the microphone has missed something, what is played would come
+    /// before its time from then on, or rather, its echo after it.
+    #[inline]
+    fn catch_up(&mut self) {
+        self.surplus = self.surplus.min(self.played.len() - self.used);
+        self.watched += 1;
+        if self.watched < PATIENCE {
+            return;
+        }
+        let frames = self.surplus / self.hop;
+        if frames >= SURPLUS {
+            self.used += (frames - 1) * self.hop;
+        }
+        (self.surplus, self.watched) = (usize::MAX, 0);
     }
 
     /// Let `frame` wait, and put the one that has waited long enough into
@@ -338,6 +394,7 @@ impl StreamDenoiser {
         self.pending.clear();
         self.played.clear();
         self.used = 0;
+        (self.surplus, self.watched) = (usize::MAX, 0);
         self.arrived = 0;
         self.ahead = 0;
         self.skip = Self::initial_skip(self.alignment, &self.denoiser);
@@ -519,7 +576,15 @@ impl MultiChannelDenoiser {
 
     /// Say what the loudspeaker plays, as one channel: its echo is taken out
     /// of every channel of the microphone; see [`StreamDenoiser::play`].
+    ///
+    /// # Panics
+    /// If the loudspeaker is a channel of the input already; see
+    /// [`with_loudspeaker`](Self::with_loudspeaker).
     pub fn play(&mut self, audio: &[f32]) {
+        assert!(
+            audio.is_empty() || !self.loudspeaker,
+            "the input has a channel for the loudspeaker"
+        );
         for channel in &mut self.channels {
             channel.play(audio);
         }

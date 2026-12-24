@@ -113,18 +113,21 @@ int quell_set_echo_cancellation(QuellDenoiser *denoiser, int on);
  * as silent during it. The sound may reach the microphone up to 1.2 seconds
  * later, the canceller finds out when, but it must not reach it earlier:
  * hand it over at the latest when it is played; see quell_echo_ahead(). Both
- * signals have to run on the same clock. Does nothing while echo
+ * signals have to run on the same clock, give or take 100 parts in a million. Does nothing while echo
  * cancellation is off. */
 int quell_play(QuellDenoiser *denoiser, const float *played);
 
 /* The same for 16-bit samples. */
 int quell_play_i16(QuellDenoiser *denoiser, const int16_t *played);
 
-/* How many frames the echo has turned out to come before the signal given to
- * quell_play() that it stems from, up to 4, if that became clear in the last
- * call of quell_process(); 0 otherwise, and for NULL. Such an echo is not
- * removed. Hold the microphone back by so many frames more, and it is. As
- * long as nobody does, this is said again several times a second. */
+/* By how many frames more the microphone has to be held back, because the echo
+ * turned out, in the last call of quell_process(), to come before the signal
+ * given to quell_play() that it stems from; 0 otherwise, and for NULL. Such
+ * an echo is not removed. Add this to what the microphone is held back by
+ * already: it is at most 4 at a time, and 5 in total are enough. As long as
+ * nobody does, this is said again several times a second. Do not act on it
+ * while people hear themselves from the loudspeaker: their own voice would be
+ * taken out as an echo. */
 size_t quell_echo_ahead(const QuellDenoiser *denoiser);
 
 /* Clean one frame of float samples in the range -1 to 1.

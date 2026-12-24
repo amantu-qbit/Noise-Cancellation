@@ -510,14 +510,14 @@ fn nothing_that_is_read_is_written_over() {
     };
     let (near, far) = (make("near.wav", "1"), make("far.wav", "2"));
     let before = [&near, &far].map(|path| std::fs::read(path).unwrap());
-    let hard = dir.path("hard.wav");
-    std::fs::hard_link(&far, &hard).unwrap();
-    let names = vec![far.clone(), dir.path("./far.wav"), hard];
+    let names = vec![far.clone(), dir.path("./far.wav")];
+    // Windows does not tell that two names are one file, and lets few people make links.
     #[cfg(unix)]
     let names = {
-        let soft = dir.path("soft.wav");
+        let (hard, soft) = (dir.path("hard.wav"), dir.path("soft.wav"));
+        std::fs::hard_link(&far, &hard).unwrap();
         std::os::unix::fs::symlink(&far, &soft).unwrap();
-        [names, vec![soft]].concat()
+        [names, vec![hard, soft]].concat()
     };
     for name in &names {
         for args in [
