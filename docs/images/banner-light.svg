@@ -7,7 +7,7 @@
   </style>
   <clipPath id="before"><path d="M0 0H370V480H0Z"/></clipPath>
   <clipPath id="behind"><path d="M370 0H1200V480H370Z"/></clipPath>
-  <rect width="1200" height="480" rx="14" fill="#e4ebe8"/>
+  <rect width="1200" height="480" rx="14" fill="#ffffff"/>
   <g clip-path="url(#before)">
     <g class="flow" fill="#b3195f">
       <g id="noise">
@@ -94,7 +94,7 @@
       <use href="#rough" x="-1200"/>
     </g>
   </g>
-  <g stroke="#6f8d92">
+  <g stroke="#8ba2a8">
     <path stroke-width="1.0" d="M370 236H1200"/>
     <path stroke-width="1.1" d="M370 246H1200"/>
     <path stroke-width="1.2" d="M370 257H1200"/>

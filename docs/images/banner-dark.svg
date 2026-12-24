@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" fill="#e9eadb">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" fill="#eeefef">
   <title>Quell. Your voice, without the noise.</title>
   <style>
     .flow { animation: flow 30s steps(900) infinite }
@@ -7,7 +7,7 @@
   </style>
   <clipPath id="before"><path d="M0 0H370V480H0Z"/></clipPath>
   <clipPath id="behind"><path d="M370 0H1200V480H370Z"/></clipPath>
-  <rect width="1200" height="480" rx="14" fill="#0e1d22"/>
+  <rect width="1200" height="480" rx="14" fill="#1a1c1e"/>
   <g clip-path="url(#before)">
     <g class="flow" fill="#d4709c">
       <g id="noise">
@@ -94,7 +94,7 @@
       <use href="#rough" x="-1200"/>
     </g>
   </g>
-  <g stroke="#49676e">
+  <g stroke="#606366">
     <path stroke-width="1.0" d="M370 236H1200"/>
     <path stroke-width="1.1" d="M370 246H1200"/>
     <path stroke-width="1.2" d="M370 257H1200"/>

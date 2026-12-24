@@ -7,6 +7,8 @@ import { browsers, openWindow, serve } from "./window.mjs";
 const DEFAULT = { width: 960, height: 660 };
 const WIDE = { width: 1600, height: 1000 };
 const TALKING = 17500; // milliseconds after which a voice stands on both sides of the threshold
+// The system puts a frame around its windows. Without one, a white window has no end on a white page.
+const FRAME = "body::after { content: ''; position: fixed; inset: 0; border: 1px solid var(--line); }";
 
 // name: [address, size, what to do]
 const SCENES = {
@@ -54,7 +56,7 @@ async function shoot(name, theme) {
   await act(tab);
   await tab.mouse.move(0, 0);
   await tab.waitForTimeout(600); // what the style sheet moves keeps the real time
-  await tab.screenshot({ path: join(folder, `${name}-${theme}.png`) });
+  await tab.screenshot({ path: join(folder, `${name}-${theme}.png`), style: FRAME });
   await tab.close();
 }
 

@@ -18,7 +18,7 @@ BUTTONS = [
     ("linux", "Linux", "deb, rpm and AppImage"),
 ]
 # What lies below, the lettering, and the arrow. The banner has the same colours.
-COLOURS = {"light": ("#12333b", "#e9eadb", "#ec86b0"), "dark": ("#e9eadb", "#0e1d22", "#b3195f")}
+COLOURS = {"light": ("#12333b", "#ffffff", "#ec86b0"), "dark": ("#eeefef", "#1a1c1e", "#b3195f")}
 WIDTH, HEIGHT = 288, 84
 EDGE = 6  # keeps two buttons apart, beside and below each other
 
