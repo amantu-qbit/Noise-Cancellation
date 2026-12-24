@@ -27,10 +27,22 @@ export default {
     await press(tab, "Quit Quell");
     assert.equal(quits(), 1, "nothing would be lost, so it asks nothing");
 
-    const cable = await open("platform=windows&microphone=missing");
+    const cable = await open("platform=windows&microphone=missing&included=0");
     await press(cable, "Settings");
     await press(cable, "See what to do");
     assert.equal(await text(cable, "#live-notice h2"), CANT_PICK);
+  },
+
+  async "the cable that came along can be removed"({ open }) {
+    const tab = await open("platform=windows");
+    await press(tab, "Settings");
+    assert.match(await text(tab, "#settings-microphone"), /VB-CABLE by VB-Audio \(www\.vb-cable\.com\).* It is donationware/);
+    await press(tab, "Remove it");
+    await tab.clock.runFor(1000);
+    assert.match(await text(tab, "#settings-microphone"), /Add the microphone/);
+    const other = await open("platform=windows&included=0");
+    await press(other, "Settings");
+    assert.match(await text(other, "#settings-microphone"), /run its setup once more/);
   },
 
   async "a refused setting is undone"({ open }) {

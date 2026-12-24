@@ -10,5 +10,6 @@ __pycache__/
 # Made while the desktop app is built
 /apps/desktop/gen/
 /apps/THIRD-PARTY.txt
+/apps/vb-cable/
 /out/
 node_modules/

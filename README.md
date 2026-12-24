@@ -58,7 +58,7 @@
 ## Get started
 
 1. **Install Quell** and open it. Windows and macOS will warn you, because the installers are not signed with a paid certificate yet: here is [how to open them](docs/app.md#install) and [how to check them](docs/app.md#check-a-file).
-2. **Follow the setup** to add the Quell microphone. Linux needs nothing, macOS your password, and Windows the free driver [VB-CABLE](https://vb-audio.com/Cable/) and a restart.
+2. **Follow the setup** to add the Quell microphone. Linux needs nothing, macOS your password, and Windows one click: the free driver [VB-CABLE](https://vb-audio.com/Cable/) by VB-Audio comes with Quell.
 3. **Start talking.** Apps that use the default microphone need no change. If you have picked one in an app yourself, [choose Quell's there](docs/app.md#in-your-call-app) once.
 
 ### All downloads

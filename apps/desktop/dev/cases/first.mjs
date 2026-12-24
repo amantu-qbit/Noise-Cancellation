@@ -36,8 +36,19 @@ export default {
   async "the first run on Windows"({ open }) {
     const tab = await open("first=1&platform=windows&microphone=missing");
     await press(tab, "Later");
+    assert.match(await text(tab, "#first-notice"), /VB-CABLE by VB-Audio \(www\.vb-cable\.com\) is donationware/);
+    await press(tab, "Add the microphone");
+    assert.match(await text(tab, "#first-notice"), /Say yes when Windows asks\./);
+    await tab.clock.runFor(3000);
+    await press(tab, "Next");
+    assert.equal(await text(tab, "h1:visible"), "Every app uses Quell now");
+  },
+
+  async "the first run on Windows without the setup of the cable"({ open }) {
+    const tab = await open("first=1&platform=windows&microphone=missing&included=0");
+    await press(tab, "Later");
     assert.equal(await tab.locator("#first-notice li").count(), 3);
-    assert.match(await text(tab, "#first-notice"), /VB-CABLE by VB-Audio is donationware/);
+    assert.match(await text(tab, "#first-notice"), /VB-CABLE by VB-Audio \(www\.vb-cable\.com\) is donationware/);
     await press(tab, "Later");
     assert.equal(await text(tab, "#first-notice h2"), CANT_PICK, "it can't be picked before");
     await press(tab, "Back");

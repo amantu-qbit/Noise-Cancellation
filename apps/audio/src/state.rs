@@ -231,6 +231,11 @@ pub struct Microphone {
     ///
     /// [`Engine::microphone_install`]: crate::Engine::microphone_install
     pub outdated: bool,
+    /// Whether the app has brought along what [`Engine::microphone_install`] needs. If not, the
+    /// person has to get the cable driver.
+    ///
+    /// [`Engine::microphone_install`]: crate::Engine::microphone_install
+    pub included: bool,
     /// Whether the system plays its own sound into it by mistake: nobody at the computer hears
     /// that sound, and everybody in a call does.
     pub plays_system: bool,
@@ -249,6 +254,7 @@ impl Default for Microphone {
             method,
             in_use: false,
             outdated: false,
+            included: method != Method::Cable,
             plays_system: false,
         }
     }
@@ -447,6 +453,7 @@ mod tests {
             side: Side::Before,
         });
         let method = serde_json::to_value(state.microphone.method).unwrap();
+        let included = !cfg!(target_os = "windows");
         let expected = json!({
             "platform": std::env::consts::OS,
             "live": {
@@ -462,7 +469,7 @@ mod tests {
             },
             "microphone": {
                 "state": "needs_restart", "name": "Quell Microphone", "method": method,
-                "in_use": false, "outdated": false, "plays_system": false,
+                "in_use": false, "outdated": false, "included": included, "plays_system": false,
             },
             "trial": { "state": "idle", "seconds": 6.0, "position": 0.0, "side": "after" },
             "files": [{

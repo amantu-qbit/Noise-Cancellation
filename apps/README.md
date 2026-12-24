@@ -51,6 +51,14 @@ This is what the [release workflow](../.github/workflows/release.yml) does on ea
 npx @tauri-apps/cli build --config tauri.release.conf.json
 ```
 
+On Windows, get the cable that serves as the microphone first, in Git Bash. Without it the app tells
+people where to find it:
+
+```bash
+../../packaging/vb-cable.sh ../vb-cable
+npx @tauri-apps/cli build --config tauri.release.conf.json --config tauri.cable.conf.json
+```
+
 On a Mac, build the microphone first, since the app brings it along:
 
 ```bash

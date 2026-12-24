@@ -42,8 +42,9 @@ States come in the order in which things happen, about 30 times a second at the 
 | `microphone.state` | Of the microphone that other apps pick: `ready`, `missing`, `installing`, `needs_restart`, or `refused`: macOS does not load it, not even after a restart, so all that is left is to remove it or to try once more |
 | `microphone.name` | What it is called in other apps |
 | `microphone.in_use` | Whether an app records from it right now |
-| `microphone.method` | `builtin` (Linux: made on the fly, always there), `driver` (macOS: installed once, with a password), `cable` (Windows: the person installs a free cable driver by somebody else) |
+| `microphone.method` | `builtin` (Linux: made on the fly, always there), `driver` (macOS: installed once, with a password), `cable` (Windows: a free cable driver by somebody else, whose setup comes with the app) |
 | `microphone.outdated` | macOS: a newer one has come with the app. `microphone_install` puts it in place |
+| `microphone.included` | Whether the app has brought along what `microphone_install` needs. `false` on Windows if the setup of the cable is missing, as in a build without `tauri.cable.conf.json`: then the person has to get it |
 | `microphone.plays_system` | Windows: the computer plays its own sound into the cable by mistake, so the person does not hear it and everybody in a call does. Quell puts that right by itself once per start. So this is true only if that was not possible, or if somebody has done it again, and then it is for the sound settings |
 | `trial` | `{ state, seconds, position, side, before[], after[] }`. States: `idle`, `recording`, `ready`, `playing`. Position from 0 to 1. Sides: `before`, `after` |
 | `files[]` | `{ id, name, duration, state, progress, error, removed_db, saved, before[], after[] }`. States: `waiting`, `working`, `done`, `failed`. The duration in seconds is `null` until it is known. What is not `saved` is gone when the app ends. A file that is `done` may have an `error` as well, if it could be read only in part |
@@ -71,7 +72,7 @@ sentence for the person.
 | `choose_input({ id })`, `choose_output({ id })` | `null` as in the state |
 | `trial_record()` | Records for `trial.seconds`, also while Quell is off |
 | `trial_play({ side, position })`, `trial_side({ side })`, `trial_stop()`, `trial_clear()` | The side changes while it plays, without a gap |
-| `microphone_install()`, `microphone_remove()` | macOS: ask for a password, and resolve when it is there or gone. Reject if nobody types it. Linux: at once. Windows: always reject, since that is up to the installer of the cable |
+| `microphone_install()`, `microphone_remove()` | macOS: ask for a password, and resolve when it is there or gone. Reject if nobody types it. Linux: at once. Windows: run the setup of the cable, after Windows has asked; to remove it, the person presses a button in the window of the setup. Reject if it has not come along |
 | `microphone_check()` | Look now whether it is there. When this resolves, the state says so |
 | `files_pick()`, `files_add({ paths })`, `file_remove({ id })` | The first one opens a dialog. Removing also ends the work on a file |
 | `file_play({ id, side, position })`, `file_side({ side })`, `file_stop()` | |

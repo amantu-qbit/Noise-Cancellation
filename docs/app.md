@@ -93,7 +93,7 @@ as a microphone, so there has to be one that Quell can speak into.
 | --- | --- |
 | **Linux** | Quell makes it whenever it starts. There is nothing to do. |
 | **macOS** | One click and your password, once. Quell then puts a small driver of its own into `/Library/Audio/Plug-Ins/HAL`. For a second or two all sound of the Mac stops, because the sound system has to start anew. |
-| **Windows** | This takes [VB-CABLE](https://vb-audio.com/Cable/), a free driver by VB-Audio: get it from their page, unpack it, run `VBCABLE_Setup_x64.exe` as administrator, and restart the computer. |
+| **Windows** | One click, once. Windows asks whether VB-Audio may change your computer: their driver [VB-CABLE](https://vb-audio.com/Cable/), which comes with Quell, carries the sound. If Quell says so, restart the computer. |
 
 *VB-CABLE by VB-Audio ([www.vb-cable.com](https://www.vb-cable.com)) is
 donationware: if you find it useful, please support it.* VB-Audio says that it
@@ -245,8 +245,8 @@ inputs. Later ones often carry what the computer plays, and nobody in a call
 should hear that.
 
 **The microphone of Quell is not in the list of my call app.** Restart the call
-app: many look only once. On Windows, restart the computer after setting up
-VB-CABLE.
+app: many look only once. On Windows, restart the computer if you have just added
+the microphone.
 
 **macOS does not load the microphone.** The driver is not signed by a known
 developer. We have seen it work on macOS 15 to 27, but not on every Mac. A free
@@ -269,7 +269,8 @@ and the app you were calling with.
 ## Remove it
 
 **Windows**: Settings, Apps, Quell, *Uninstall*. The cable is VB-Audio's: to
-remove it, run its setup again as administrator.
+remove it as well, first press *Remove it* below the microphone in the settings
+of Quell, and then *Remove Driver*.
 
 **macOS**: first Settings, *Remove it* below the Quell microphone, then drag
 Quell from the Applications folder into the Bin.

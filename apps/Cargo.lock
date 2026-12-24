@@ -2816,11 +2816,11 @@ checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
 name = "quell"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "quell-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "block2",
  "cpal",
@@ -2844,7 +2844,7 @@ dependencies = [
 
 [[package]]
 name = "quell-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ctrlc",
  "quell-audio",

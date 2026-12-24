@@ -15,6 +15,7 @@
 //   ?every=0|refused|taken          the Quell microphone isn't the default of the system because
 //                                   the person doesn't want that, or the system doesn't, or
 //                                   because another app insists on another one after four seconds
+//   ?included=0                     the setup of the cable hasn't come along with Quell
 //   ?install=fails                  nobody types the password or installs the cable
 //   ?error=asking|permission|busy|other|no_microphone|microphone_lost|no_output
 //                                   what goes wrong as soon as somebody needs the sound
@@ -92,7 +93,7 @@ const headsetIsGone = wrong === "microphone_lost" || wrong === "no_output";
 const there = (devices) => devices.filter(({ name }) => !headsetIsGone || name !== HEADSET);
 
 const state = {
-  version: "0.2.0",
+  version: "0.2.1",
   platform,
   live: {
     on: query.has("on"), status: "off", error: null,
@@ -109,6 +110,7 @@ const state = {
     method: DEVICES.method,
     in_use: query.get("call") === "1",
     outdated: matter === "outdated",
+    included: query.get("included") !== "0",
     plays_system: matter === "plays_system",
   },
   trial: { state: "idle", seconds: 6, position: 0, side: "after" },
@@ -328,7 +330,7 @@ const commands = {
   },
 
   microphone_install: async () => {
-    if (platform === "windows") throw "The virtual cable has to be installed or removed by its own installer.";
+    if (!state.microphone.included) throw "The virtual cable has to be installed or removed by its own installer.";
     const before = state.microphone.state;
     state.microphone.state = "installing";
     changed();
@@ -340,7 +342,7 @@ const commands = {
     Object.assign(state.microphone, { state: "ready", name: DEVICES.call, outdated: false });
   },
   microphone_remove: async () => {
-    if (platform === "windows") throw "The virtual cable has to be installed or removed by its own installer.";
+    if (!state.microphone.included) throw "The virtual cable has to be installed or removed by its own installer.";
     await wait(800);
     state.microphone.state = "missing";
   },

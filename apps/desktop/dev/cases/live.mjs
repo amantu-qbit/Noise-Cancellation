@@ -37,7 +37,8 @@ const LIVE = {
   "every=0": { ...OFF, call: byHand("Then you don’t have to pick it") },
   "microphone=missing": { ...OFF, lettering: "", notice: CANT_PICK, offers: "Add the Quell microphone", call: "" },
   "on=1&microphone=missing": { ...UNHEARD, notice: CANT_PICK, offers: "Add the Quell microphone" },
-  "on=1&microphone=missing&platform=windows": { ...UNHEARD, notice: CANT_PICK, offers: "Open VB-Audio’s page" },
+  "on=1&microphone=missing&platform=windows": { ...UNHEARD, notice: CANT_PICK, offers: "Add the microphone About VB-CABLE" },
+  "on=1&microphone=missing&platform=windows&included=0": { ...UNHEARD, notice: CANT_PICK, offers: "Open VB-Audio’s page" },
   "on=1&microphone=missing&platform=linux": { ...UNHEARD, notice: "The Quell microphone is not there", offers: "Try again" },
   "on=1&microphone=installing": { ...UNHEARD, title: "Almost there", sign: "on", notice: "Adding the Quell microphone" },
   "on=1&microphone=needs_restart": { ...UNHEARD, notice: "Restart the computer once" },
@@ -306,8 +307,8 @@ const cases = {
   },
 
   async "the cable is found when somebody comes back"({ open }) {
-    const missing = await open("platform=windows&microphone=missing&install=fails");
-    const found = await open("platform=windows&microphone=missing");
+    const missing = await open("platform=windows&microphone=missing&included=0&install=fails");
+    const found = await open("platform=windows&microphone=missing&included=0");
     for (const tab of [missing, found]) {
       await press(tab, "Open VB-Audio’s page");
       await tab.evaluate(() => dispatchEvent(new Event("focus")));

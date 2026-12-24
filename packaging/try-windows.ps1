@@ -19,6 +19,10 @@ $folder = Join-Path $env:LOCALAPPDATA 'Quell'
 $app = Join-Path $folder 'quell-desktop.exe'
 if (-not (Test-Path $app)) { throw "There is no $app after the installation." }
 Get-ChildItem $folder | Format-Table Name, Length
+# With these the app adds its microphone.
+foreach ($file in 'VBCABLE_Setup_x64.exe', 'vbaudio_cable64_win10.sys', 'readme.txt') {
+    if (-not (Test-Path (Join-Path $folder "vb-cable\$file"))) { throw "The cable has come without $file." }
+}
 
 Invoke-Checked $app @('--check') 90
 
