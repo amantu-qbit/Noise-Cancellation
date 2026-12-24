@@ -340,25 +340,25 @@ dependencies = [
 
 [[package]]
 name = "quell"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "quell-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "quell",
 ]
 
 [[package]]
 name = "quell-ffi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "quell",
 ]
 
 [[package]]
 name = "quell-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "futures-util",

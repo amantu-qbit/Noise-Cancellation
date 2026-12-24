@@ -20,4 +20,4 @@ ffmpeg -v error -i in.mp3 -f s16le -ar 48000 -ac 1 - | quell stream --rate 48000
 | `info`         | Shows the version and what the processor can do        |
 
 [Guide to the command line](../../docs/cli.md) ·
-[Download](https://github.com/amantu-qbit/Noise-Cancellation/releases/latest)
+[Download](https://github.com/amantu-qbit/quell/releases/latest)

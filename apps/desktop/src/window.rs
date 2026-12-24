@@ -72,6 +72,18 @@ pub fn show(app: &AppHandle) {
         .engine(|engine| engine.set_watched(true));
 }
 
+/// The same as soon as the main thread has nothing else to do. Another start of the app, and a
+/// click on the icon, arrive in the middle of a message of Windows, during which a window cannot do
+/// everything.
+pub fn show_soon(app: &AppHandle) {
+    let app = app.clone();
+    // On the main thread itself it would be done at once.
+    std::thread::spawn(move || {
+        let inside = app.clone();
+        let _ = app.run_on_main_thread(move || show(&inside));
+    });
+}
+
 pub fn hide(app: &AppHandle) {
     let Some(window) = get(app) else { return };
     let _ = window.hide();

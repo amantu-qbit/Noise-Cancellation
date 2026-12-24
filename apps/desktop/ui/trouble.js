@@ -56,7 +56,7 @@ export const LOOKING = { title: "Looking for your devices", text: "This takes a 
 export function setupOf(state) {
   const { state: is, method } = state.microphone;
   if (is === "ready" || isLooking(state)) return null;
-  return { wall: true, ...(is === "missing" ? MISSING[method]() : UNFINISHED[is](state)) };
+  return { wall: true, ...(is === "missing" ? MISSING[method](state) : UNFINISHED[is](state)) };
 }
 
 const CANT_PICK = "Your call can’t pick Quell yet";
@@ -67,7 +67,27 @@ const MISSING = {
     text: `Quell adds a microphone to your Mac for that. It takes one click and your password, once. ${PAUSE}`,
     actions: [install("Add the Quell microphone", true)],
   }),
-  cable: () => ({
+  cable: ({ microphone }) => (microphone.included ? INCLUDED : BY_HAND)(),
+  builtin: () => ({
+    title: "The Quell microphone is not there",
+    text: "Quell makes it whenever it starts. Try again, or quit Quell and start it once more.",
+    actions: [install("Try again", true)],
+  }),
+};
+const VB_AUDIO = "VB-CABLE by VB-Audio (www.vb-cable.com) is donationware: if you find it useful, please support it.";
+
+/** The setup of the cable has come along with Quell. */
+function INCLUDED() {
+  return {
+    title: CANT_PICK,
+    text: "Quell adds a microphone to Windows for that. It takes one click, once. Windows asks whether VB-Audio may do it: their VB-CABLE is what carries the sound.",
+    notes: [VB_AUDIO],
+    actions: [install("Add the microphone", true), link("cable", "About VB-CABLE")],
+  };
+}
+
+function BY_HAND() {
+  return {
     title: CANT_PICK,
     text: "It takes a free cable driver by VB-Audio, and about two minutes, once.",
     steps: [
@@ -76,23 +96,18 @@ const MISSING = {
       "Restart the computer.",
     ],
     notes: [
-      "VB-CABLE by VB-Audio is donationware: if you find it useful, please support it.",
+      VB_AUDIO,
       ...(sentForCable ? ["It is not there yet. If you have just installed it, restart the computer."] : []),
     ],
     actions: [
       { text: "Open VB-Audio’s page", main: true, run: () => ask("open_link", { what: "cable" }).then(() => (sentForCable = true)) },
     ],
-  }),
-  builtin: () => ({
-    title: "The Quell microphone is not there",
-    text: "Quell makes it whenever it starts. Try again, or quit Quell and start it once more.",
-    actions: [install("Try again", true)],
-  }),
-};
+  };
+}
 const UNFINISHED = {
   installing: ({ platform }) => ({
     title: "Adding the Quell microphone",
-    text: `This takes a few seconds.${platform === "macos" ? " Your Mac asks for your password." : ""}`,
+    text: `This takes a few seconds.${platform === "macos" ? " Your Mac asks for your password." : platform === "windows" ? " Say yes when Windows asks." : ""}`,
     busy: true,
   }),
   needs_restart: () => ({ title: "Restart the computer once", text: "After that, your apps can use the Quell microphone." }),
@@ -130,8 +145,9 @@ export function readyOf({ microphone }) {
   const text = {
     builtin: "It is there whenever Quell runs. Nothing had to be installed.",
     driver: `It is on your Mac, for every app to pick.${outdated ? " A newer one has come with this version of Quell." : ""}`,
-    cable: "The cable driver by VB-Audio is installed. To remove it, run its setup once more.",
+    cable: "A virtual cable carries the sound to your apps.",
   }[method];
+  if (method === "cable" && name.includes("VB-Audio Virtual Cable")) return cableOf(microphone);
   if (method !== "driver") return { title: name, text };
   // Both would cut off whoever is talking.
   if (in_use) return { title: name, text, notes: [`You can ${outdated ? "renew or remove" : "remove"} it after your call.`] };
@@ -141,6 +157,14 @@ export function readyOf({ microphone }) {
     notes: [`${outdated ? "Renewing or removing" : "Removing"} it stops the sound of your Mac for a moment.`],
     actions: [outdated && install("Renew it"), REMOVE].filter(Boolean),
   };
+}
+
+function cableOf({ name, included, in_use }) {
+  const text = "VB-CABLE by VB-Audio (www.vb-cable.com) carries the sound. It is donationware: if you find it useful, please support it.";
+  const about = link("cable", "About VB-CABLE");
+  if (!included) return { title: name, text, notes: ["To remove it, run its setup once more."], actions: [about] };
+  if (in_use) return { title: name, text, notes: ["You can remove it after your call."], actions: [about] };
+  return { title: name, text, notes: ["To remove it, press Remove Driver in the window of its setup."], actions: [REMOVE, about] };
 }
 
 /** What is wrong, in one sentence, or null. */

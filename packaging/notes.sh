@@ -28,6 +28,6 @@ cat <<TABLE
 | Server as a container | \`docker run -p 8080:8080 ghcr.io/amantu-qbit/quelld:$version\` |
 
 The Linux files exist for \`aarch64\` as well. \`SHA256SUMS.txt\` holds the checksums, and
-\`gh attestation verify FILE --repo amantu-qbit/Noise-Cancellation\` proves that a file was built by
+\`gh attestation verify FILE --repo amantu-qbit/quell\` proves that a file was built by
 this repository's workflow.
 TABLE

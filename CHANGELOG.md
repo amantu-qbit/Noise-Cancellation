@@ -1,5 +1,15 @@
 # Changes
 
+## 0.2.1 (unreleased)
+
+- **Windows: the microphone comes with Quell.** One click in the setup adds it; there is nothing to
+  download, unpack or run as administrator any more. It is VB-CABLE by VB-Audio
+  ([www.vb-cable.com](https://www.vb-cable.com)), which is donationware: if you find it useful, please
+  support it. It can be removed in the settings.
+- Windows: Quell no longer stops responding when its appearance changes between light and dark.
+- Windows: starting Quell again, or clicking its icon next to the clock, opens the window more
+  reliably.
+
 ## 0.2.0 (24 December 2026)
 
 The first release with something to install.

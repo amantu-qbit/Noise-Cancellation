@@ -90,9 +90,11 @@ jobs:
           name: licences
           path: apps
       - run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: The cable that serves as a microphone
+        run: packaging/vb-cable.sh apps/vb-cable
       - name: Build
         working-directory: apps/desktop
-        run: npx --yes "$TAURI" build --ci --config tauri.release.conf.json --bundles nsis -- --locked
+        run: npx --yes "$TAURI" build --ci --config tauri.release.conf.json --config tauri.cable.conf.json --bundles nsis -- --locked
       - name: Give it a name that does not change
         run: |
           mkdir out

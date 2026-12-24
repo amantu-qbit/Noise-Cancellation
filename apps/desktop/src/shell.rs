@@ -166,6 +166,7 @@ impl Shell {
             };
             done.map_err(|error| format!("The system refused: {error}."))?;
         }
+        let mut dress = None;
         let mut inside = self.inside();
         let settings = &mut inside.settings;
         match name {
@@ -176,13 +177,19 @@ impl Shell {
             "theme" => {
                 let theme = Theme::deserialize(&value).map_err(|_| wrong())?;
                 settings.theme = theme;
-                window::dress(&self.app, theme);
+                dress = Some(theme);
             }
             _ => return Err(format!("There is no setting {name}.")),
         }
         inside.keep();
         // Nothing of what the engine has told is new.
         self.tell(&inside, Some(&inside.state));
+        // Windows tells the app at once, before this returns, that the theme has changed, and then
+        // the app looks at its settings.
+        drop(inside);
+        if let Some(theme) = dress {
+            window::dress(&self.app, theme);
+        }
         Ok(())
     }
 

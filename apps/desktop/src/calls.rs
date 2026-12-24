@@ -4,14 +4,14 @@
 
 use crate::links::{self, Link};
 use crate::shell::Shell;
-use crate::{given, CHECK};
+use crate::{given, window, CHECK};
 use quell_audio::{Engine, Model, Problem, Side};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::async_runtime::channel;
 use tauri::ipc::Invoke;
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
@@ -84,13 +84,49 @@ async fn tried(quell: &Shell, order: impl FnOnce(&Engine, Done)) -> Result<(), S
 fn greet(app: AppHandle, quell: Quell) {
     quell.greet();
     if given(CHECK) {
-        // The window draws what it is told. If that works, all is well.
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
-            println!("The window has appeared.");
-            app.exit(0);
-        });
+        std::thread::spawn(move || check(&app));
     }
+}
+
+/// See whether the app still answers after what people do with it, and end it.
+fn check(app: &AppHandle) {
+    let pause = || std::thread::sleep(Duration::from_secs(1));
+    let answers = |after: &str| {
+        pause();
+        let (sender, answer) = std::sync::mpsc::channel();
+        let _ = app.run_on_main_thread(move || sender.send(()).unwrap_or(()));
+        if answer.recv_timeout(Duration::from_secs(10)).is_err() {
+            eprintln!("The app does not answer any more after {after}.");
+            std::process::exit(1);
+        }
+    };
+    pause();
+    answers("the start");
+    println!("The window has appeared.");
+    // As a click does it: a call from the page comes to the app in another way than one from here.
+    let before = serde_json::json!(app.state::<Shell>().settings().theme);
+    for theme in ["light".into(), "dark".into(), "light".into(), before] {
+        if let Some(window) = window::get(app) {
+            let call = format!(
+                "window.__TAURI__.core.invoke('set_setting', {{ name: 'theme', value: {theme} }})"
+            );
+            let _ = window.eval(call);
+        }
+        answers("a change of the theme");
+        let now = serde_json::json!(app.state::<Shell>().settings().theme);
+        if now != theme {
+            eprintln!("The theme is {now} and not {theme}.");
+            std::process::exit(1);
+        }
+    }
+    for _ in 0..2 {
+        window::hide(app);
+        answers("closing the window");
+        window::show(app);
+        answers("opening the window again");
+    }
+    println!("It answers whatever is done with it.");
+    app.exit(0);
 }
 
 /// Whether the window can be seen.

@@ -189,6 +189,7 @@ export class Recording {
   /** Paint what has changed. */
   #paint(now) {
     this.#request = 0;
+    if (!this.#size) return; // its page has been hidden since then
     const { from, to, start } = this.#turning;
     const passed = clamp((now - start) / TURNING);
     this.#calm = from + (to - from) * (1 - (1 - passed) ** 3);
