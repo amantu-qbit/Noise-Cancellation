@@ -5,6 +5,9 @@
 //! plays everything to one of ours. All of it would be heard in the call from the one that the
 //! microphone listens to, so there is a second one, which nobody hears and the server prefers.
 //!
+//! PulseAudio prefers it also to a real output whose jacks say that nothing is plugged in. Some say
+//! so although somebody listens there, so what goes to nobody is passed on to such an output.
+//!
 //! What is the default is the server's business. It remembers what the person has chosen, also
 //! while that is not there, and lets the Quell microphone be the default again only if it was.
 
@@ -26,6 +29,9 @@ const SOURCE: &str = "quell_microphone";
 /// Seconds that the server gets to turn to a new output by itself. What it is told is the choice of
 /// the person from then on.
 const PATIENCE: f64 = 1.0;
+
+/// How the argument begins of the module that passes on what goes to the output that nobody hears.
+const PASSAGE: &str = "source=quell_nowhere.monitor ";
 
 /// The modules in the order in which they are made, with the argument that tells them from others.
 /// They go in the opposite order, so that the output that nobody hears is there the longest.
@@ -170,6 +176,8 @@ impl VirtualMicrophone for Modules {
             if let Some(earlier) = wish.returned(&devices.outputs) {
                 let _ = self.line.ask(|server| set_default(server, &earlier));
             }
+            let alone = devices.outputs.is_empty();
+            let _ = self.line.ask(|server| pass_on(server, alone));
         }
         let state = if wish.known {
             MicrophoneState::Ready
@@ -265,9 +273,7 @@ fn make(server: &mut Connection) -> pulse::Result<()> {
     if !whole {
         clear(server)?;
         for ((name, _), arguments) in MODULES.iter().zip(arguments) {
-            let name = text(name);
-            let module = Command::LoadModule(protocol::LoadModuleParams { name, arguments });
-            let _: protocol::LookupReply = server.ask(module)?;
+            load(server, name, arguments)?;
         }
     }
     Ok(())
@@ -399,10 +405,60 @@ fn set_default(server: &mut Connection, output: &str) -> pulse::Result<()> {
     server.tell(Command::SetDefaultSink(text(output)))
 }
 
+/// Pass what goes to nobody on to an output whose jacks say that nothing is plugged in, if ours
+/// are `alone` apart from such ones. Without Quell the server would play there.
+fn pass_on(server: &mut Connection, alone: bool) -> pulse::Result<()> {
+    let mut arguments = None;
+    if alone {
+        let sinks: protocol::SinkInfoList = server.ask(Command::GetSinkInfoList)?;
+        let others = sinks.iter().filter(|sink| {
+            // PipeWire makes one up when there is none, which has no jacks.
+            !sink.ports.is_empty() && !is_ours(&sink.name.to_string_lossy())
+        });
+        let best = others.max_by_key(|sink| sink.ports.iter().map(|port| port.priority).max());
+        arguments = best.map(|sink| {
+            let sink = sink.name.to_string_lossy();
+            text(&format!(
+                "{PASSAGE}sink={sink} source_dont_move=yes sink_dont_move=yes latency_msec=60"
+            ))
+        });
+    }
+    let mut there = false;
+    for module in passages(server)? {
+        if arguments.is_some() && module.argument == arguments {
+            there = true;
+        } else {
+            let _ = server.tell(Command::UnloadModule(module.index));
+        }
+    }
+    if arguments.is_some() && !there {
+        load(server, "module-loopback", arguments)?;
+    }
+    Ok(())
+}
+
+/// The modules that pass on what goes to nobody.
+fn passages(server: &mut Connection) -> pulse::Result<Vec<protocol::ModuleInfo>> {
+    let mut modules: protocol::ModuleInfoList = server.ask(Command::GetModuleInfoList)?;
+    modules.retain(|module| {
+        let arguments = module.argument.as_deref().unwrap_or_default();
+        arguments.to_bytes().starts_with(PASSAGE.as_bytes())
+    });
+    Ok(modules)
+}
+
+fn load(server: &mut Connection, name: &str, arguments: Option<CString>) -> pulse::Result<()> {
+    let name = text(name);
+    let module = Command::LoadModule(protocol::LoadModuleParams { name, arguments });
+    let _: protocol::LookupReply = server.ask(module)?;
+    Ok(())
+}
+
 /// Remove everything that Quell has ever made. Numbers of modules are not remembered: after a
 /// restart of the server the same ones may belong to somebody else.
 fn clear(server: &mut Connection) -> pulse::Result<()> {
-    for module in ours(server)?.iter().rev() {
+    let passages = passages(server)?;
+    for module in passages.iter().chain(ours(server)?.iter().rev()) {
         // The microphone goes by itself on some servers when its output is gone.
         let _ = server.tell(Command::UnloadModule(module.index));
     }
@@ -432,6 +488,7 @@ mod tests {
     use super::*;
     use crate::pulse::pretend;
     use crate::state::Kind;
+    use protocol::port_info::{PortAvailable, PortDirection, PortInfo, PortType};
     use protocol::{ModuleInfo, SinkInfo, SinkInputInfo, SourceOutputInfo};
     use std::sync::mpsc::channel;
 
@@ -444,6 +501,7 @@ mod tests {
         name: &'static str,
         /// The output that is the default.
         default: &'static str,
+        sinks: Vec<SinkInfo>,
         modules: Vec<ModuleInfo>,
         streams: Vec<SinkInputInfo>,
         recordings: Vec<SourceOutputInfo>,
@@ -456,6 +514,7 @@ mod tests {
             Self {
                 name: "pulseaudio",
                 default: "headset",
+                sinks: Vec::new(),
                 modules: Vec::new(),
                 streams: Vec::new(),
                 recordings: Vec::new(),
@@ -487,6 +546,9 @@ mod tests {
                             ..Default::default()
                         };
                         protocol::write_reply_message(line, question, &sink, version)
+                    }
+                    Command::GetSinkInfoList => {
+                        protocol::write_reply_message(line, question, &self.sinks, version)
                     }
                     Command::GetModuleInfoList => {
                         protocol::write_reply_message(line, question, &self.modules, version)
@@ -715,6 +777,55 @@ mod tests {
     }
 
     #[test]
+    fn what_goes_to_nobody_is_passed_on_to_an_output_with_a_bad_jack() {
+        let sink = |name: &str, priorities: &[u32]| SinkInfo {
+            name: text(name),
+            ports: priorities
+                .iter()
+                .map(|&priority| PortInfo {
+                    name: text("jack"),
+                    port_type: PortType::Line,
+                    description: None,
+                    dir: PortDirection::Output,
+                    priority,
+                    available: PortAvailable::No,
+                    availability_group: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let told = |alone, left: Option<&str>| {
+            let module = |argument| module(30, "module-loopback", argument);
+            let server = Fake {
+                sinks: vec![
+                    sink("auto_null", &[]),
+                    sink(NOWHERE, &[]),
+                    sink("line", &[100, 9000]),
+                    sink("screen", &[5900]),
+                ],
+                modules: left.map(module).into_iter().collect(),
+                ..Default::default()
+            };
+            server.told(|server| pass_on(server, alone))
+        };
+        let begun = told(true, None);
+        let [Command::LoadModule(module)] = &begun[..] else {
+            panic!("{begun:?}")
+        };
+        assert_eq!(module.name, text("module-loopback"));
+        let passage = module.arguments.as_ref().unwrap().to_string_lossy();
+        assert!(passage.contains(" sink=line "), "{passage}");
+        let gone = Command::UnloadModule(30);
+        assert_eq!(told(true, Some(&passage)), [], "it is there");
+        let other = passage.replace("line", "screen");
+        assert_eq!(told(true, Some(&other)), [gone.clone(), begun[0].clone()]);
+        assert_eq!(told(false, Some(&passage)), [gone]);
+        assert_eq!(told(false, None), []);
+        let others = "source=mic sink=line";
+        assert_eq!(told(false, Some(others)), [], "somebody else has made it");
+    }
+
+    #[test]
     fn what_another_version_has_left_is_replaced_and_what_is_right_is_taken_over() {
         let others = module(3, "module-null-sink", "sink_name=speaker rate=48000");
         let old = Fake {
@@ -738,19 +849,20 @@ mod tests {
         expected.extend(MODULES.iter().zip(arguments()).map(load));
         assert_eq!(old.told(make), expected);
 
+        let passage = module(10, "module-loopback", &format!("{PASSAGE}sink=line"));
         // PipeWire gives the numbers of modules that are gone to others.
         let ours = MODULES.iter().zip(arguments()).zip([9, 6, 8]);
         let ours = ours.map(|(((name, _), arguments), index)| {
             module(index, name, &arguments.to_string_lossy())
         });
-        let mut modules: Vec<_> = ours.chain([others]).collect();
+        let mut modules: Vec<_> = ours.chain([others, passage]).collect();
         modules.sort_by_key(|module| module.index);
         let crashed = || Fake {
             modules: modules.clone(),
             ..Default::default()
         };
         assert_eq!(crashed().told(make), []);
-        let expected = [8, 6, 9].map(Command::UnloadModule);
+        let expected = [10, 8, 6, 9].map(Command::UnloadModule);
         assert_eq!(crashed().told(clear), expected, "the microphone goes first");
     }
 }
