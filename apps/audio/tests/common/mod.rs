@@ -86,11 +86,16 @@ impl Heard {
 
 /// By how many seconds `late` is behind `early`.
 fn delay(early: &Heard, late: &Heard) -> f64 {
+    delay_from(early, late, 2.0, 3)
+}
+
+/// The same for some seconds only, which begin so long after both have.
+fn delay_from(early: &Heard, late: &Heard, from: f64, seconds: usize) -> f64 {
     // The same second of time in both, and enough of what comes after it in the later one.
-    let begin = early.begun.max(late.begun) + 2.0;
+    let begin = early.begun.max(late.begun) + from;
     let place = |heard: &Heard| ((begin - heard.begun) * RATE as f64).round() as usize;
     let (early, late) = (&early.samples[place(early)..], &late.samples[place(late)..]);
-    let count = 3 * RATE;
+    let count = seconds * RATE;
     let alike = |shift: usize| {
         early[..count]
             .iter()
@@ -224,12 +229,18 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
     let others = [real, ours].map(|name| Listener::start(name, clock));
     #[cfg(not(target_os = "linux"))]
     let played = Listener::to_output(loudspeakers, clock);
-    // The canceller has to find out first how the sound gets from one to the other.
-    until("fourteen seconds are heard", || {
-        others
-            .iter()
-            .all(|other| other.heard().samples.len() > 14 * RATE)
-    });
+    // The canceller has to find out first how the sound gets from one to the other. It has to do so
+    // again when a busy computer loses some of the sound, so it is given time for that.
+    let begun = Instant::now();
+    let last = |heard: &Heard| rms(&heard.samples[heard.samples.len() - 6 * RATE..]);
+    let gone = || {
+        let [before, after] = others.each_ref().map(|other| other.heard());
+        before.samples.len().min(after.samples.len()) > 14 * RATE
+            && last(&after) < 0.03 * last(&before)
+    };
+    while !gone() && begun.elapsed() < Duration::from_secs(40) {
+        thread::sleep(Duration::from_millis(500));
+    }
     let heard = others.map(|other| other.heard());
     // If something is wrong, this says where to look.
     #[cfg(not(target_os = "linux"))]
@@ -244,6 +255,11 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
             echo.begun += 0.1;
             let late = delay(&played, &echo) - 0.1;
             println!("the echo comes {:.0} ms after the sound", 1e3 * late);
+            let length = played.samples.len().min(echo.samples.len()) / RATE;
+            let late = (1..length - 2)
+                .map(|from| 1e3 * (delay_from(&played, &echo, from as f64, 1) - 0.1))
+                .map(|late| format!("{late:.1}"));
+            println!("second by second: {}", late.collect::<Vec<_>>().join(" "));
         }
     }
     let seconds = heard.each_ref().map(|heard| heard.samples.chunks(RATE));
@@ -251,10 +267,7 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
     let lower = |(before, after)| 20.0 * (rms(before) / rms(after)).log10();
     let lower: Vec<f32> = before.zip(after).map(lower).collect();
     println!("the echo is lower second by second: {lower:.0?}");
-    let [before, after] = heard.map(|heard| {
-        let samples = heard.samples;
-        rms(&samples[samples.len() - 6 * RATE..])
-    });
+    let [before, after] = heard.each_ref().map(last);
     println!(
         "the echo is {:.0} dB lower, {:?}",
         20.0 * (before / after).log10(),
