@@ -6,11 +6,17 @@ param([Parameter(Mandatory)][string]$Installer)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-Checked([string]$Program, [string[]]$Arguments, [int]$Seconds) {
-    $process = Start-Process $Program -ArgumentList $Arguments -PassThru
+    # A program with a window has no console to write to.
+    $told = New-TemporaryFile
+    $complained = New-TemporaryFile
+    $process = Start-Process $Program -ArgumentList $Arguments -PassThru `
+        -RedirectStandardOutput $told -RedirectStandardError $complained
+    $null = $process.Handle
     if (-not $process.WaitForExit($Seconds * 1000)) {
         $process.Kill()
         throw "$Program did not end within $Seconds seconds."
     }
+    Get-Content $told, $complained | Write-Host
     if ($process.ExitCode -ne 0) { throw "$Program ended with status $($process.ExitCode)." }
 }
 
