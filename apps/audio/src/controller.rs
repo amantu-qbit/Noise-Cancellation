@@ -14,7 +14,7 @@ use crate::microphone::VirtualMicrophone;
 use crate::player::Player;
 use crate::scout::{settle, Scout, Then, View};
 use crate::slot::{Key, Moving, Slot};
-use crate::sound::{mute, Lost, Sound};
+use crate::sound::{mute, Lost, Own, Sound};
 use crate::state::{
     Choices, Code, Device, Devices, Event, MicrophoneState, Model, Problem, State, Status, LIMITS,
 };
@@ -381,7 +381,7 @@ impl Controller {
             self.open_output(
                 |c| &mut c.listening,
                 ticket,
-                move |begin| sound.play(&id, begin, lost),
+                move |begin| sound.play_own(Own::Voice, &id, begin, lost),
             );
         }
         if let Some((ticket, lost)) = self.open(|c| &mut c.speakers, speakers.map(some), now) {

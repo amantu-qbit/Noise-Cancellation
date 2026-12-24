@@ -35,14 +35,26 @@ pub trait Sound: Send + Sync {
         lost: Lost,
     ) -> Result<Stream, Problem>;
 
-    /// Begin to play to the output with the id `output`. `begin` is told the rate that the device
-    /// has, and returns what the sound comes from.
+    /// Begin to play to the output with the id `output`, for others in a call. `begin` is told the
+    /// rate that the device has, and returns what the sound comes from.
     fn play(
         &self,
         output: &str,
         begin: Begin<u32, Box<dyn Supply>>,
         lost: Lost,
     ) -> Result<Stream, Problem>;
+
+    /// Begin to play what the person alone hears. Where the system has a mixer that remembers what
+    /// is done to a stream, it is told what this one is, so that calls stay as loud as they are.
+    fn play_own(
+        &self,
+        _own: Own,
+        output: &str,
+        begin: Begin<u32, Box<dyn Supply>>,
+        lost: Lost,
+    ) -> Result<Stream, Problem> {
+        self.play(output, begin, lost)
+    }
 
     /// Whether an app records from the input with the id `input` right now. If nobody can tell,
     /// the answer is yes: it is better to listen for nothing than to leave a call without sound.
@@ -63,6 +75,15 @@ pub enum Source {
     Microphone(String),
     /// What the output with this id plays.
     Speakers(String),
+}
+
+/// What the person hears of the app himself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// His clean voice while he speaks.
+    Voice,
+    /// A trial or a file.
+    Recording,
 }
 
 /// How a device delivers its sound.

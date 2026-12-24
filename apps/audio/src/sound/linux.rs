@@ -1,44 +1,29 @@
 //! PulseAudio, and PipeWire, which speaks the same language.
 
 use super::{busy, denied, gone, mute};
-use super::{Begin, Capture, Format, Lost, Sound, Source, Stream, Supply};
+use super::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::clock;
-use crate::pulse::{self, text, Connection, End, Layout};
+use crate::pulse::{self, text, Connection, End, Layout, Line};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
 use pulseaudio::protocol::{self, Command, Prop, ProtocolError, PulseError};
 use std::ffi::CStr;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// The sound server of the person who uses the computer.
 #[derive(Default)]
 pub struct Server {
-    /// The line for questions, which is kept from one to the next.
-    line: Mutex<Option<Connection>>,
-}
-
-impl Server {
-    /// Have `ask` put questions to the server.
-    fn ask<T>(&self, ask: impl Fn(&mut Connection) -> pulse::Result<T>) -> pulse::Result<T> {
-        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
-        match line.as_mut().map(&ask) {
-            // An answer, even if it is that there is no such thing.
-            Some(answer @ (Ok(_) | Err(ProtocolError::ServerError(_)))) => return answer,
-            // The server may have been started anew.
-            _ => *line = None,
-        }
-        ask(line.insert(Connection::open()?))
-    }
+    line: Line,
 }
 
 impl Sound for Server {
     fn scan(&self) -> Result<Devices, Problem> {
-        self.ask(scan).map_err(|_| mute())
+        self.line.ask(scan).map_err(|_| mute())
     }
 
     fn is_recorded(&self, input: &str) -> bool {
-        self.ask(|server| is_recorded(server, input))
+        self.line
+            .ask(|server| is_recorded(server, input))
             .unwrap_or(true)
     }
 
@@ -98,57 +83,80 @@ impl Sound for Server {
         begin: Begin<u32, Box<dyn Supply>>,
         lost: Lost,
     ) -> Result<Stream, Problem> {
-        let mut server = Connection::open().map_err(|_| mute())?;
-        let question = protocol::GetSinkInfo {
-            name: Some(text(output)),
-            index: None,
-        };
-        let sink: protocol::SinkInfo = server.ask(Command::GetSinkInfo(question)).map_err(told)?;
-        let rate = sink.sample_spec.sample_rate;
-        let mono = sink.channel_map.num_channels() == 1;
-        let channels = if mono {
-            protocol::ChannelMap::mono()
-        } else {
-            protocol::ChannelMap::stereo()
-        };
-        let layout = Layout {
-            rate,
-            channels,
-            period: period(&mut server),
-        };
-        let mut supply = begin(rate);
-        let mut frames = vec![[0.0; 2]; rate as usize];
-        let fill = move |samples: &mut [f32]| {
-            let count = samples.len() / if mono { 1 } else { 2 };
-            let frames = &mut frames[..count];
-            supply.fill(clock::now(), frames);
-            if mono {
-                for (sample, [left, right]) in samples.iter_mut().zip(frames) {
-                    *sample = 0.5 * (*left + *right);
-                }
-            } else {
-                samples.copy_from_slice(frames.as_flattened());
-            }
-        };
-        let ended = move |end| lost(why(end));
-        let stream = server
-            .play(&sink.name, c"Clean sound", layout, fill, ended)
-            .map_err(told)?;
-        Ok(Box::new(stream))
+        play(None, output, begin, lost)
     }
+
+    fn play_own(
+        &self,
+        own: Own,
+        output: &str,
+        begin: Begin<u32, Box<dyn Supply>>,
+        lost: Lost,
+    ) -> Result<Stream, Problem> {
+        play(Some(own), output, begin, lost)
+    }
+}
+
+/// Play for a call, or something that the person alone hears.
+fn play(
+    own: Option<Own>,
+    output: &str,
+    begin: Begin<u32, Box<dyn Supply>>,
+    lost: Lost,
+) -> Result<Stream, Problem> {
+    let mut server = Connection::open().map_err(|_| mute())?;
+    let question = protocol::GetSinkInfo {
+        name: Some(text(output)),
+        index: None,
+    };
+    let sink: protocol::SinkInfo = server.ask(Command::GetSinkInfo(question)).map_err(told)?;
+    let rate = sink.sample_spec.sample_rate;
+    let mono = sink.channel_map.num_channels() == 1;
+    let channels = if mono {
+        protocol::ChannelMap::mono()
+    } else {
+        protocol::ChannelMap::stereo()
+    };
+    let layout = Layout {
+        rate,
+        channels,
+        period: period(&mut server),
+    };
+    let mut supply = begin(rate);
+    let mut frames = vec![[0.0; 2]; rate as usize];
+    let fill = move |samples: &mut [f32]| {
+        let count = samples.len() / if mono { 1 } else { 2 };
+        let frames = &mut frames[..count];
+        supply.fill(clock::now(), frames);
+        if mono {
+            for (sample, [left, right]) in samples.iter_mut().zip(frames) {
+                *sample = 0.5 * (*left + *right);
+            }
+        } else {
+            samples.copy_from_slice(frames.as_flattened());
+        }
+    };
+    let ended = move |end| lost(why(end));
+    // What people see in the mixer.
+    let name = match own {
+        None => c"Clean sound for calls",
+        Some(Own::Voice) => c"Clean sound",
+        Some(Own::Recording) => c"Played recording",
+    };
+    // Who turns down what he hears himself wants it like that the next time as well.
+    let full = own.is_none();
+    let stream = server
+        .play(&sink.name, name, full, layout, fill, ended)
+        .map_err(told)?;
+    Ok(Box::new(stream))
 }
 
 /// The time between two blocks. PipeWire works in blocks of a power of two and would add another
 /// one to anything in between.
 fn period(server: &mut Connection) -> Duration {
-    let info = server.ask::<protocol::ServerInfo>(Command::GetServerInfo);
-    let name = info
-        .ok()
-        .and_then(|info| info.server_name)
-        .unwrap_or_default();
-    match name.to_string_lossy().contains("PipeWire") {
-        true => Duration::from_secs(512) / 48_000,
-        false => Duration::from_millis(10),
+    match server.ask(Command::GetServerInfo) {
+        Ok(info) if pulse::is_pipewire(&info) => Duration::from_secs(512) / 48_000,
+        _ => Duration::from_millis(10),
     }
 }
 

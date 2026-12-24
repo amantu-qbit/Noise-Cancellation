@@ -4,7 +4,7 @@ use crate::priority;
 use crate::resample::{Resampler, LIVE};
 use crate::ring::{ring, Reader, Writer};
 use crate::slot::Moving;
-use crate::sound::{Lost, Sound, Stream, Supply};
+use crate::sound::{Lost, Own, Sound, Stream, Supply};
 use crate::state::{Problem, Side};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -84,7 +84,7 @@ impl Player {
             feeder = thread.spawn(move || feed(tape, writer, rate, &shared)).ok();
             Box::new(deck)
         };
-        let stream = Some(sound.play(output, Box::new(start), lost)?);
+        let stream = Some(sound.play_own(Own::Recording, output, Box::new(start), lost)?);
         Ok(Self {
             stream,
             shared,

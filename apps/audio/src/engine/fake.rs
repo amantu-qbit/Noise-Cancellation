@@ -2,7 +2,7 @@
 
 use crate::clock;
 use crate::microphone::VirtualMicrophone;
-use crate::sound::{Begin, Capture, Format, Lost, Sound, Source, Stream, Supply};
+use crate::sound::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::state::{Code, Device, Devices, Kind, Microphone, MicrophoneState, Problem};
 use quell::synth::{white_noise, Rng};
 use std::collections::HashMap;
@@ -35,6 +35,8 @@ pub struct Room {
     pub open: Vec<String>,
     /// The number of all that ever were.
     pub opened: usize,
+    /// The outputs of the streams that the person alone hears.
+    pub own: Vec<(Own, String)>,
     /// What the outputs have played.
     pub played: HashMap<String, Vec<f32>>,
 }
@@ -97,6 +99,7 @@ impl Default for Room {
             quirks: HashMap::new(),
             open: Vec::new(),
             opened: 0,
+            own: Vec::new(),
             played: HashMap::new(),
         }
     }
@@ -277,6 +280,17 @@ impl Sound for Computer {
             let played = room.played.entry(id.clone()).or_default();
             played.extend(frames.iter().map(|[left, _]| *left));
         }))
+    }
+
+    fn play_own(
+        &self,
+        own: Own,
+        output: &str,
+        begin: Begin<u32, Box<dyn Supply>>,
+        lost: Lost,
+    ) -> Result<Stream, Problem> {
+        self.room().own.push((own, output.into()));
+        Sound::play(self, output, begin, lost)
     }
 }
 
