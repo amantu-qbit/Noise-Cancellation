@@ -56,6 +56,13 @@ impl Heard {
         self.blocks.push((now, self.samples.len()));
     }
 
+    /// Seconds of sound that the system did not hand over in time, and then never did.
+    fn lost(&self) -> f64 {
+        let latest = self.blocks.iter().rev().take(100);
+        let late = latest.map(|&(now, count)| now - self.begun - count as f64 / RATE as f64);
+        late.fold(f64::MAX, f64::min)
+    }
+
     /// In what blocks the sound came.
     #[cfg(not(target_os = "linux"))]
     fn pace(&self) -> String {
@@ -257,6 +264,13 @@ fn voice_in_noise() -> Vec<f32> {
 
 /// Compare what others hear from the Quell microphone, `ours`, with what the real one hears.
 fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
+    let mut tries = (0..4).map(|_| hear_the_voice(app, real, ours));
+    assert!(tries.any(|fair| fair), "there is never a fair trial");
+}
+
+/// Try that, and return whether it was a fair trial. A computer that is far too busy loses some of
+/// what is recorded here as well, and what comes after that seems to be early.
+fn hear_the_voice(app: &App, real: &str, ours: &str) -> bool {
     let clock = Instant::now();
     app.engine.set_live(true);
     let state = app.wait("it runs", running);
@@ -273,6 +287,7 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
     let loud = [&before, &after].map(|heard| rms(&heard.samples[2 * RATE..]));
     let decibels = |ratio: f32| 20.0 * ratio.log10();
     let delay = delay(&before, &after);
+    let lost = [&before, &after].map(Heard::lost);
     println!(
         "pauses {:.0} dB lower, all of it {:.1} dB lower, {:.0} ms later than the microphone",
         decibels(quiet[0] / quiet[1]),
@@ -280,9 +295,12 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
         1e3 * delay,
     );
     println!("{:?}", app.engine.figures().unwrap());
+    println!("the test itself has lost {lost:.3?} s of both");
     assert!(quiet[1] < 0.03 * quiet[0], "{quiet:?}");
     assert!(loud[1] > 0.5 * loud[0], "{loud:?}");
-    assert!((0.01..0.2).contains(&delay));
+    let fair = lost.iter().all(|lost| *lost < 0.02);
+    assert!((0.01..0.2).contains(&delay) || !fair, "{delay}");
+    fair
 }
 
 /// How much louder the pauses are for a program that has not been told what to record from than for
