@@ -125,6 +125,17 @@ int quell_set_echo_cancellation(QuellDenoiser *denoiser, int on);
  * somebody in the background for the first ten seconds of speech or more. */
 int quell_set_voice_enhancement(QuellDenoiser *denoiser, int on);
 
+/* Let only the voice at the microphone through (non-zero), or everybody's (0).
+ * It is off at first. The denoiser learns how loud the voice is, and while
+ * nothing comes within 7 dB of that for half a second, the output goes silent:
+ * other people in the room or a television are gone in the pauses of the
+ * voice, if they are well softer than it. A sudden whisper is cut off as well,
+ * and a word that begins very softly can lose a little of its beginning.
+ *
+ * This adds no delay and may be changed at any time, on a real-time audio
+ * thread as well. quell_reset() forgets the voice. */
+int quell_set_only_near(QuellDenoiser *denoiser, int on);
+
 /* Say what the loudspeaker plays during the next frame of the microphone:
  *
  *     quell_play(denoiser, from_far_end);

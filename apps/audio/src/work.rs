@@ -32,8 +32,6 @@ const FALLBACK: u32 = 48_000;
 const LISTEN: usize = 100;
 /// Frames in which it takes over.
 const BLEND: usize = 5;
-/// Seconds after which it has taken over for certain.
-pub const HANDOVER: f64 = (LISTEN + BLEND) as f64 * FRAME + 0.1;
 /// Parts that can be on their way to the worker.
 const PARTS: usize = 16;
 /// Frames by which the microphone is held back at the most.
@@ -67,6 +65,15 @@ const AUDIBLE: f32 = 0.01;
 const NONE: u8 = 1;
 const THERE: u8 = 2;
 
+/// Takes down what the microphone hears and what others get, side by side.
+pub struct Recorder {
+    pub ring: Writer,
+    /// Whether it begins only when no cleaner is about to take over from another one. That would
+    /// shift one side against the other, as they are not equally fast. Only the worker knows when
+    /// it is done: if the computer stands still for a moment, it takes longer than usual.
+    pub waits: bool,
+}
+
 /// What the worker works with and can be given anew while it runs.
 pub enum Part {
     /// The way to an output.
@@ -74,7 +81,7 @@ pub enum Part {
     Speakers(Option<Box<Speakers>>),
     Cleaner(Option<Box<Cleaner>>),
     /// Where the sound before and after goes, side by side, for the trial.
-    Recorder(Option<Box<Writer>>),
+    Recorder(Option<Box<Recorder>>),
 }
 
 /// Where clean sound can go, at the same time.
@@ -100,6 +107,7 @@ pub struct Worker {
 struct Controls {
     limit_db: Number,
     voice: AtomicBool,
+    only_mine: AtomicBool,
     raw: AtomicBool,
     overheard: AtomicBool,
     /// Whether an echo is to be expected from now on, or 0 if nothing is new about that.
@@ -119,7 +127,7 @@ impl Worker {
         recorded: Recorded,
         alarm: Alarm,
         cleaner: Cleaner,
-        (limit_db, voice): (f32, bool),
+        (limit_db, voice, only_mine): (f32, bool, bool),
         end: impl FnOnce(LearnedVoice) + Send + 'static,
     ) -> Self {
         let (parts, incoming) = sync_channel(PARTS);
@@ -127,6 +135,7 @@ impl Worker {
         let controls = Arc::new(Controls::default());
         controls.limit_db.set(limit_db as f64);
         controls.voice.store(voice, Relaxed);
+        controls.only_mine.store(only_mine, Relaxed);
         let (mut core, pictures) =
             Core::new(recorded, cleaner, controls.clone(), incoming, outgoing);
         let shared = controls.clone();
@@ -181,6 +190,11 @@ impl Worker {
     /// Whether the voice is to sound better than the microphone lets it.
     pub fn set_voice(&self, on: bool) {
         self.controls.voice.store(on, Relaxed);
+    }
+
+    /// Whether others in the room are held back while the person pauses.
+    pub fn set_only_mine(&self, on: bool) {
+        self.controls.only_mine.store(on, Relaxed);
     }
 
     /// Whether others get the sound as it was recorded, instead of the clean sound.
@@ -258,7 +272,7 @@ struct Core {
     next: Option<(Box<Cleaner>, usize)>,
     outlets: [Option<Box<Inflow>>; 2],
     speakers: Option<Box<Speakers>>,
-    recorder: Option<Box<Writer>>,
+    recorder: Option<Box<Recorder>>,
     /// Frames for which the person has not heard themselves.
     alone: u32,
     speaker: Vec<f32>,
@@ -473,8 +487,10 @@ impl Core {
         }
         let limit_db = self.controls.limit_db.get() as f32;
         let voice = self.controls.voice.load(Relaxed);
+        let only_mine = self.controls.only_mine.load(Relaxed);
         self.cleaner.set_limit(limit_db);
         self.cleaner.set_voice(voice);
+        self.cleaner.set_only_mine(only_mine);
         let mut info = self
             .cleaner
             .process_pair(microphone, &self.speaker, &mut self.clean);
@@ -482,6 +498,7 @@ impl Core {
         if let Some((next, listened)) = &mut self.next {
             next.set_limit(limit_db);
             next.set_voice(voice);
+            next.set_only_mine(only_mine);
             if *listened + 1 == LISTEN {
                 // From here on both do the same to the voice. What the new one has found out by
                 // itself is less, and would be heard as a jump.
@@ -529,8 +546,12 @@ impl Core {
         }
         let microphone = &self.microphone;
         if let Some(recorder) = &mut self.recorder {
-            let sides = [microphone, &self.clean];
-            recorder.write_with(self.frame, |i, side| sides[side][i]);
+            recorder.waits &= self.next.is_some();
+            if !recorder.waits {
+                let sides = [microphone, &self.clean];
+                let ring = &mut recorder.ring;
+                ring.write_with(self.frame, |i, side| sides[side][i]);
+            }
         }
         if self.controls.watched.load(Relaxed) {
             self.meter
@@ -709,8 +730,12 @@ mod tests {
         /// sound.
         fn clean(&mut self, sound: &[f32]) -> Vec<f32> {
             let (writer, mut reader) = crate::ring::ring(self.core.frame * 8, 2);
+            let recorder = Recorder {
+                ring: writer,
+                waits: false,
+            };
             self.parts
-                .send(Part::Recorder(Some(Box::new(writer))))
+                .send(Part::Recorder(Some(Box::new(recorder))))
                 .unwrap();
             let mut clean = Vec::new();
             for block in sound.chunks_exact(self.format.rate as usize / 100) {
@@ -789,6 +814,47 @@ mod tests {
         assert!(around <= step(&clean), "a step of {around}");
     }
 
+    #[test]
+    fn a_recording_waits_until_the_model_has_changed() {
+        let [_, sound] = noisy(48_000, 3);
+        let mut bench = Bench::new(48_000, 1, Model::Neural);
+        bench.clean(&sound);
+        // Nothing is taken out, so the clean side is the other one, but later.
+        bench.controls.limit_db.set(0.0);
+        let other = Cleaner::new(48_000, Model::Statistical, 0.0, false).unwrap();
+        let later = other.latency();
+        let (ring, mut reader) = crate::ring::ring(3 * 48_000, 2);
+        let recorder = Recorder { ring, waits: true };
+        bench
+            .parts
+            .send(Part::Cleaner(Some(Box::new(other))))
+            .unwrap();
+        bench
+            .parts
+            .send(Part::Recorder(Some(Box::new(recorder))))
+            .unwrap();
+        for block in sound.as_chunks::<480>().0 {
+            bench.blocks += 1;
+            let now = bench.blocks as f64 * 0.01;
+            bench.capture.take(now, block.iter().copied());
+            bench.core.work(now);
+        }
+        let mut sides = [vec![], vec![]];
+        let mut both = [0.0; 2];
+        while reader.read(&mut both) == 1 {
+            sides[0].push(both[0]);
+            sides[1].push(both[1]);
+        }
+        assert!(sides[0].len() > 48_000 && sides[0].len() < sound.len() - LISTEN * 480);
+        // From the first second on, in pieces: what differs is far softer than the sound.
+        let [before, after] = &sides;
+        let pairs = before.chunks(4_800).zip(after[later..].chunks(4_800));
+        for (before, after) in pairs.filter(|(_, after)| after.len() == 4_800) {
+            let apart: Vec<f32> = before.iter().zip(after).map(|(a, b)| a - b).collect();
+            assert!(rms(&apart) < 0.3 * rms(before), "{}", rms(&apart));
+        }
+    }
+
     /// Somebody speaks softly into a microphone that makes the voice dull.
     fn dull(seconds: usize) -> Vec<f32> {
         let voice = speech_like(&mut Rng::new(5), 48_000, seconds * 48_000);
@@ -829,6 +895,24 @@ mod tests {
         bare.clean(&[&sound[..], &sound[..48_000]].concat());
         let both = [&mut bench, &mut bare].map(|bench| bench.clean(&sound[48_000..4 * 48_000]));
         assert_eq!(both[0][2 * 48_000..], both[1][2 * 48_000..]);
+    }
+
+    #[test]
+    fn somebody_far_away_is_held_back_only_if_the_person_wants_that() {
+        let near = speech_like(&mut Rng::new(5), 48_000, 8 * 48_000);
+        let far = speech_like(&mut Rng::new(6), 48_000, 6 * 48_000);
+        let far = far.iter().map(|sample| 0.05 * sample);
+        let sound: Vec<f32> = near.iter().copied().chain(far).collect();
+        let [without, with] = [false, true].map(|on| {
+            let mut bench = Bench::new(48_000, 1, Model::Neural);
+            bench.controls.only_mine.store(on, Relaxed);
+            levels(&bench.clean(&sound))
+        });
+        println!("{without:.1?}\n{with:.1?}");
+        // While the person speaks, nothing changes. What is left in a pause may go.
+        let mut spoken = (0..8).filter(|i| without[*i] > -40.0);
+        assert!(spoken.all(|i| (without[i] - with[i]).abs() < 0.1));
+        assert!((9..14).all(|i| without[i] - with[i] > 10.0));
     }
 
     #[test]

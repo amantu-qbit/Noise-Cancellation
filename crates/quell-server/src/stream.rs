@@ -163,6 +163,7 @@ async fn serve(
         "latency_ms": 10 * params.engine.model.latency_frames(),
         "attenuation_db": params.engine.attenuation_db,
         "voice": params.engine.voice,
+        "only_near": params.engine.only_near,
     });
     if !send(&mut socket, Message::Text(ready.to_string().into()), idle).await {
         return;

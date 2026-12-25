@@ -230,7 +230,12 @@ nothing.
 
 - One other person talking nearby stays. To Quell that is speech like any
   other. Krisp sells the removal of such voices as background voice
-  cancellation; Quell has no counterpart to it.
+  cancellation. What Quell has instead, *Only my voice*, goes by loudness alone
+  and works only in the pauses of the person. In a simulated room, a voice 20
+  dB softer than the person was then above -50 dBFS for 4 % of the time instead
+  of 31 %, but one that was only 10 dB softer for 51 % instead of 54 %. It cost
+  the person 0.8 % of the frames with speech, nearly all of them very soft, at
+  the beginnings of words.
 - The network looks at 8 kHz of bandwidth. Above that, noise is only turned
   down in eight wide bands, which is coarser.
 - It was trained on English, Spanish, Mandarin and German. Other languages

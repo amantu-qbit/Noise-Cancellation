@@ -123,6 +123,12 @@ impl Engine {
         self.mail.send(move |controller| controller.set_voice(on));
     }
 
+    /// Hold back others in the room who are much softer than the person, while that one pauses.
+    pub fn set_only_mine(&self, on: bool) {
+        self.mail
+            .send(move |controller| controller.set_only_mine(on));
+    }
+
     pub fn set_model(&self, model: Model) {
         self.mail
             .send(move |controller| controller.set_model(model));

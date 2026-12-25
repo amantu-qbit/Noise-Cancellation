@@ -34,6 +34,7 @@ impl State {
                 echo: choices.echo,
                 echo_active: false,
                 voice: choices.voice,
+                only_mine: choices.only_mine,
                 model: choices.model,
                 listening: false,
             },
@@ -54,6 +55,7 @@ impl State {
             limit_db: self.live.limit_db,
             echo: self.live.echo,
             voice: self.live.voice,
+            only_mine: self.live.only_mine,
             model: self.live.model,
         }
     }
@@ -76,6 +78,8 @@ pub struct Choices {
     pub limit_db: f32,
     pub echo: bool,
     pub voice: bool,
+    /// Only the voice at the microphone, and nobody who is much softer.
+    pub only_mine: bool,
     pub model: Model,
 }
 
@@ -88,6 +92,7 @@ impl Default for Choices {
             limit_db: LIMITS[1],
             echo: true,
             voice: true,
+            only_mine: false,
             model: Model::Neural,
         }
     }
@@ -117,6 +122,8 @@ pub struct Live {
     pub echo_active: bool,
     /// Whether the voice is to sound better than the microphone lets it.
     pub voice: bool,
+    /// Whether others in the room are held back while the person pauses.
+    pub only_mine: bool,
     pub model: Model,
     /// Ends with `on`, and when there is nothing to listen with, though not at once if there was.
     pub listening: bool,
@@ -461,7 +468,8 @@ mod tests {
                 "error": { "code": "microphone_lost", "message": "Gone." },
                 "input": null, "output": null, "every_app": true, "every_app_active": false,
                 "limit_db": 60.0, "echo": true,
-                "echo_active": false, "voice": true, "model": "neural", "listening": false,
+                "echo_active": false, "voice": true, "only_mine": false,
+                "model": "neural", "listening": false,
             },
             "devices": {
                 "inputs": [{ "id": "in-1", "name": "Desk", "default": true, "kind": "usb" }],
@@ -495,6 +503,7 @@ mod tests {
             every_app: false,
             limit_db: 18.0,
             voice: false,
+            only_mine: true,
             model: Model::Statistical,
             ..Default::default()
         };

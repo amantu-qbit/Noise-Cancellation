@@ -29,6 +29,9 @@ Options:
       --voice               Make the voice sound better, whatever microphone it
                             comes through; what is learned about it applies to
                             all channels alike
+      --only-near           Let only the voice at the microphone through: go
+                            silent while nobody but others, much softer
+                            than it, can be heard
   -h, --help                Show this help
 
 Output is written as soon as each 10 ms frame is ready and trails the input

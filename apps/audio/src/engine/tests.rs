@@ -1112,6 +1112,10 @@ fn a_soft_voice_is_brought_to_a_good_level_also_in_the_next_call() {
     bench.set_voice(false);
     let state = bench.until("it is off", |state| !state.live.voice);
     assert!(!state.choices().voice);
+    bench.set_only_mine(true);
+    let state = bench.until("it is on", |state| state.live.only_mine);
+    assert!(state.choices().only_mine);
+    bench.set_only_mine(false);
     sleep(Duration::from_secs(1));
     let lift = bench.lift(3);
     println!("as it is: {lift:.1} dB");

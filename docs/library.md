@@ -139,6 +139,10 @@ microphone has cut off can come out up to 3 dB above. If that is played by a
 device, call `Denoiser::set_ceiling(true)`, and it is turned down for a moment
 instead of being cut off again.
 
+`Config::only_near(true)`, or `quell_set_only_near(denoiser, 1)`, holds back
+others in the room while that person pauses, as far as they are well softer: 7
+dB or more below the voice at every moment. It adds no delay either.
+
 ## On an audio thread
 
 `Denoiser` never allocates, locks or makes a system call while it processes a

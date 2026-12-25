@@ -35,6 +35,7 @@ States come in the order in which things happen, about 30 times a second at the 
 | `live.limit_db` | The most by which noise is lowered, 6 to 60. 60 stands for all of it |
 | `live.echo`, `live.echo_active` | Take out what the loudspeakers play; whether that is really happening. It is not if they cannot be recorded, stand still, or are heard earlier than Quell can know what they play |
 | `live.voice` | Make the voice sound better than the microphone lets it: a more natural tone, and a level that is neither too low nor too high. On at first. The engine adapts to the voice and the microphone while somebody speaks: the level is right after about three seconds, the tone after about ten. What it has learned about each microphone it keeps until the app ends. Files are cleaned in the same way if it is on when the work on them begins |
+| `live.only_mine` | Hold back others in the room while the person pauses, if they are well softer than that one, and a television or a song as well. Off at first. It takes half a second of speech until the engine knows how loud the person is. Files are cleaned without it: there everybody may matter |
 | `live.model` | `neural`: every noise. `statistical`: steady noise only, with a fraction of the work |
 | `live.listening` | The person hears the clean sound. Ends with `live.on`, when the window closes, and when there is nothing to listen with, which `live.error` then says. If the person has already heard something, that takes five seconds without an output, since outputs often come back; until then it stays true without an error |
 | `names.input`, `names.output` | Names of the chosen devices, also while they are not connected. `null` if none was chosen or the name is not known |
@@ -67,7 +68,7 @@ sentence for the person.
 | Call | What it does |
 |---|---|
 | `greet()` | The window is there: it is told the state, and from then on whatever is new |
-| `set_live({ on })`, `set_limit({ db })`, `set_echo({ on })`, `set_voice({ on })`, `set_model({ model })`, `set_listening({ on })` | |
+| `set_live({ on })`, `set_limit({ db })`, `set_echo({ on })`, `set_voice({ on })`, `set_only_mine({ on })`, `set_model({ model })`, `set_listening({ on })` | |
 | `set_every_app({ on })` | Make the Quell microphone the default of the system, or give that place back. It is given back as well whenever Quell ends. What has come of it is in `live.every_app_active` |
 | `choose_input({ id })`, `choose_output({ id })` | `null` as in the state |
 | `trial_record()` | Records for `trial.seconds`, also while Quell is off |

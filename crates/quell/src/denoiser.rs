@@ -173,6 +173,21 @@ pub struct Config {
     /// This is made for one voice per stream. Several people at one
     /// microphone share one correction.
     pub voice_enhancement: bool,
+    /// Let only the voice at the microphone through. The denoiser learns how
+    /// loud it is, and while nothing comes within 7 dB of that for half a
+    /// second, the output goes silent: other people in the room, a television
+    /// or a song in the background are gone in the pauses of this voice, if
+    /// they are well softer than it. While it speaks, they can be heard behind
+    /// it as before.
+    ///
+    /// The price: somebody who suddenly whispers or leans far back is cut off,
+    /// and a word that begins very softly can lose a little of its beginning.
+    /// If soft speech goes on for some 30 seconds, it is taken for this voice.
+    ///
+    /// Nothing is held back before half a second of speech has been heard. The
+    /// output comes no later than without this. It works best with the neural
+    /// model, as the other one lets more sounds through that are no speech.
+    pub only_near: bool,
 }
 
 impl Config {
@@ -185,6 +200,7 @@ impl Config {
             high_pass: true,
             echo_cancellation: false,
             voice_enhancement: false,
+            only_near: false,
         }
     }
 
@@ -215,6 +231,12 @@ impl Config {
     /// Enable or disable voice enhancement.
     pub fn voice_enhancement(mut self, on: bool) -> Self {
         self.voice_enhancement = on;
+        self
+    }
+
+    /// Let only the voice at the microphone through, or everybody's.
+    pub fn only_near(mut self, on: bool) -> Self {
+        self.only_near = on;
         self
     }
 
@@ -396,16 +418,18 @@ impl Denoiser {
         let plan = Plan::get(config.sample_rate)?;
         let bins = plan.bins();
         let need = scratch_len(plan.hop(), plan.transform_size());
+        let mut voice = Voice::new(
+            &plan,
+            config.voice_enhancement,
+            config.model == Model::Neural,
+        );
+        voice.only_near(config.only_near);
         Ok(Self {
             echo: config
                 .echo_cancellation
                 .then(|| Box::new(Echo::new(plan.clone()))),
             expects_echo: true,
-            voice: Voice::new(
-                &plan,
-                config.voice_enhancement,
-                config.model == Model::Neural,
-            ),
+            voice,
             linked: false,
             heard: Heard::NOTHING,
             stft: Stft::new(plan),
@@ -546,6 +570,15 @@ impl Denoiser {
     pub fn set_voice_enhancement(&mut self, on: bool) {
         self.config.voice_enhancement = on;
         self.voice.turn(on);
+    }
+
+    /// Let only the voice at the microphone through, or everybody's again; see
+    /// [`Config::only_near`]. How loud the voice is has to be learned first if
+    /// neither this nor voice enhancement was on. This may be called on a
+    /// real-time audio thread.
+    pub fn set_only_near(&mut self, on: bool) {
+        self.config.only_near = on;
+        self.voice.only_near(on);
     }
 
     /// Let nothing leave above full scale, also without voice enhancement,

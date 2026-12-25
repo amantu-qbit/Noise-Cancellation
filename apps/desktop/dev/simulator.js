@@ -100,7 +100,7 @@ const state = {
     input: wrong === "microphone_lost" ? "in-2" : null,
     output: wrong === "no_output" ? "out-2" : null,
     every_app: every !== "0", every_app_active: false,
-    limit_db: 60, echo: true, echo_active: false, voice: true, model: "neural", listening: false,
+    limit_db: 60, echo: true, echo_active: false, voice: true, only_mine: false, model: "neural", listening: false,
   },
   names: { input: null, output: null },
   devices: { inputs: wrong === "no_microphone" ? [] : there(inputs), outputs: there(outputs) },
@@ -283,6 +283,7 @@ const commands = {
   set_limit: ({ db }) => void (state.live.limit_db = db),
   set_echo: ({ on }) => void (state.live.echo = on),
   set_voice: ({ on }) => void (state.live.voice = on),
+  set_only_mine: ({ on }) => void (state.live.only_mine = on),
   set_model: ({ model }) => void (state.live.model = model),
   set_listening: ({ on }) => void (state.live.listening = on && state.live.on),
 

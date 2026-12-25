@@ -187,6 +187,19 @@ pub unsafe extern "C" fn quell_set_voice_enhancement(
 
 /// # Safety
 /// `denoiser` is null or a live denoiser from [`quell_create`] that no other
+/// thread is using.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quell_set_only_near(denoiser: *mut QuellDenoiser, on: c_int) -> c_int {
+    // SAFETY: null or valid and not shared, as the caller promises.
+    let Some(denoiser) = (unsafe { denoiser.as_mut() }) else {
+        return QUELL_ERROR_NULL;
+    };
+    denoiser.denoiser.set_only_near(on != 0);
+    QUELL_OK
+}
+
+/// # Safety
+/// `denoiser` is null or a live denoiser from [`quell_create`] that no other
 /// thread is using. `played` is null or points to [`quell_frame_size`]
 /// samples.
 #[unsafe(no_mangle)]
@@ -382,6 +395,7 @@ mod tests {
             assert_eq!(quell_set_high_pass(null_mut(), 1), QUELL_ERROR_NULL);
             assert_eq!(quell_set_echo_cancellation(null_mut(), 1), QUELL_ERROR_NULL);
             assert_eq!(quell_set_voice_enhancement(null_mut(), 1), QUELL_ERROR_NULL);
+            assert_eq!(quell_set_only_near(null_mut(), 1), QUELL_ERROR_NULL);
             assert_eq!(quell_play(null_mut(), null()), QUELL_ERROR_NULL);
             assert_eq!(quell_play_i16(null_mut(), null()), QUELL_ERROR_NULL);
             assert_eq!(

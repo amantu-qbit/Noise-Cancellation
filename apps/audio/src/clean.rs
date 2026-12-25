@@ -9,6 +9,7 @@ pub struct Cleaner {
     model: Model,
     limit_db: f32,
     voice: bool,
+    only_mine: bool,
 }
 
 impl Cleaner {
@@ -23,6 +24,7 @@ impl Cleaner {
             model,
             limit_db,
             voice: false,
+            only_mine: false,
         })
     }
 
@@ -47,6 +49,15 @@ impl Cleaner {
         if on != self.voice {
             self.voice = on;
             self.denoiser.set_voice_enhancement(on);
+        }
+    }
+
+    /// Whether others in the room are held back while the person pauses, as far as they are much
+    /// softer.
+    pub fn set_only_mine(&mut self, on: bool) {
+        if on != self.only_mine {
+            self.only_mine = on;
+            self.denoiser.set_only_near(on);
         }
     }
 

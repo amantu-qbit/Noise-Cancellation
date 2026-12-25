@@ -46,6 +46,7 @@ function complete(state) {
 const PLACES = {
   set_echo: ({ on }) => ["live", "echo", on],
   set_voice: ({ on }) => ["live", "voice", on],
+  set_only_mine: ({ on }) => ["live", "only_mine", on],
   set_every_app: ({ on }) => ["live", "every_app", on],
   set_limit: ({ db }) => ["live", "limit_db", db],
   set_listening: ({ on }) => ["live", "listening", on],

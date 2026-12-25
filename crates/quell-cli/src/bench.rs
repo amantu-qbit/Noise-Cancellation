@@ -26,6 +26,7 @@ Options:
   -e, --echo                Also remove the echo of a loudspeaker that plays
                             somebody talking all the time
       --voice               Also make the voice sound better
+      --only-near           Also hold back who is much softer than the voice
       --portable            Do not use SIMD variants picked at run time
   -h, --help                Show this help
 ";
