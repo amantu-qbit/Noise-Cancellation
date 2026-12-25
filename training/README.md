@@ -195,6 +195,11 @@ That is 740,000 multiplications per 10 ms with 125,000 weights; the hints add
 14,000 of each. A single network for both kinds of streams would be simpler,
 but was a little worse where there is no echo.
 
+The engine does one thing that the reference does not. A bump against the desk
+can leave the running mean of the first step far above a voice that is too soft
+to bring it down again; the engine then does so while somebody talks. In
+ordinary speech the mean hardly ever gets that far, and both compute the same.
+
 The loss compares compressed spectra at three resolutions, and speech that goes
 missing counts more than noise that stays. The matrices are trained with
 [Muon](https://kellerjordan.github.io/posts/muon/), which got about 1.4 times

@@ -44,9 +44,12 @@ everything up to 8 kHz at any sample rate. A much smaller one, which knows what
 the large one thinks, turns down what lies above in eight bands.
 
 The network has no notion of loudness: every number it sees is divided by the
-usual level of the microphone. It has been trained from the ground up on openly
-licensed recordings; [`training/`](../training/README.md) names them all and
-has the program.
+usual level of the microphone. A bump against the desk drives that level up. If
+it ends up far above the voice, it comes down again as soon as somebody talks,
+even into a very quiet microphone.
+
+It has been trained from the ground up on openly licensed recordings;
+[`training/`](../training/README.md) names them all and has the program.
 
 ## The echo
 

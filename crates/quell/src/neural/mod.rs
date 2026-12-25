@@ -71,6 +71,19 @@ const INPUT_SCALE: f32 = 160.0;
 /// or a quiet room says nothing about how loud somebody is who talks next.
 const LEVEL_RATE: f32 = 0.005;
 const QUIET: f32 = 0.16;
+/// How loud the voice is by itself is a mean over about five seconds, of all
+/// frames in which somebody speaks, however quiet they are. It says nothing
+/// before it has seen so many of them: at the beginning of a stream the network
+/// takes some of an empty room for a voice as well.
+const VOICE_RATE: f32 = 0.002;
+const VOICE_KNOWN: u32 = 100;
+/// If the level is more than this many times that, it goes so much of the way
+/// back to it per frame. Speech alone does not get it there: at the usual
+/// loudness the two are about the same, and a voice so soft that only its
+/// loudest frames count keeps the level below this, even in noise as loud as
+/// itself.
+const LEVEL_OVER_VOICE: f32 = 1.8;
+const LEVEL_RETURN: f32 = 0.05;
 
 /// The complex filters come as separate runs of real and imaginary parts,
 /// one of each per tap.
@@ -101,6 +114,9 @@ pub(crate) struct NeuralSuppressor {
     /// has seen.
     level: f32,
     frames: u32,
+    /// The same of the frames in which somebody speaks.
+    voice_level: f32,
+    voice_frames: u32,
     /// The same for the signal that an echo stems from.
     played_level: f32,
     played_frames: u32,
@@ -149,6 +165,8 @@ impl NeuralSuppressor {
             quiet: TAPS,
             level: 0.0,
             frames: 0,
+            voice_level: 0.0,
+            voice_frames: 0,
             played_level: 0.0,
             played_frames: 0,
         }
@@ -181,6 +199,8 @@ impl NeuralSuppressor {
         self.memory.fill(0.0);
         self.level = 0.0;
         self.frames = 0;
+        self.voice_level = 0.0;
+        self.voice_frames = 0;
         self.played_level = 0.0;
         self.played_frames = 0;
     }
@@ -305,7 +325,7 @@ impl NeuralSuppressor {
         let mut gains = [0.0; above::BANDS];
         let (high_re, high_im) = (&mut re[present..], &mut im[present..]);
         if self.quiet < TAPS {
-            self.read::<S>(now_re, now_im, features);
+            let loudness = self.read::<S>(now_re, now_im, features);
             // SAFETY: there are as many of them.
             let bias = std::slice::from_raw_parts(self.weights.encode_bias(), x.len());
             x.copy_from_slice(bias);
@@ -326,6 +346,11 @@ impl NeuralSuppressor {
             if let Some(above) = &mut self.above {
                 let known = scaled.last_chunk().expect("there are more bands than that");
                 gains = above.gains::<S>(self.weights, high_re, high_im, known, self.level);
+            }
+            // This is about the frame before, which a mean over seconds does
+            // not mind.
+            if voice > 0.5 {
+                self.hold_level(loudness);
             }
         }
 
@@ -376,9 +401,15 @@ impl NeuralSuppressor {
         voice
     }
 
-    /// Compress the spectrum and divide it by its usual level.
+    /// Compress the spectrum and divide it by its usual level. Returns the
+    /// mean of the compressed magnitudes.
     #[inline(always)]
-    unsafe fn read<S: Lanes>(&mut self, re: &[f32], im: &[f32], features: &mut [f32; 3 * STRIDE]) {
+    unsafe fn read<S: Lanes>(
+        &mut self,
+        re: &[f32],
+        im: &[f32],
+        features: &mut [f32; 3 * STRIDE],
+    ) -> f32 {
         let (root, rest) = features.split_at_mut(STRIDE);
         let (turned_re, turned_im) = rest.split_at_mut(STRIDE);
         let (scale, silence) = (S::splat(INPUT_SCALE), S::splat(SILENCE));
@@ -387,7 +418,7 @@ impl NeuralSuppressor {
             let power = r.mul(r).add(i.mul(i)).mul_add(scale, silence);
             power.sqrt().sqrt().sqrt().store(root.as_mut_ptr().add(k));
         }
-        follow(&mut self.level, &mut self.frames, root);
+        let loudness = follow(&mut self.level, &mut self.frames, root);
         let level = S::splat(1.0 / self.level);
         let turn = S::splat(INPUT_SCALE.sqrt());
         for k in (0..SPAN).step_by(S::N) {
@@ -401,6 +432,25 @@ impl NeuralSuppressor {
             S::load(im.as_ptr().add(k))
                 .mul(factor)
                 .store(turned_im.as_mut_ptr().add(k));
+        }
+        loudness
+    }
+
+    /// Bring the usual level back to a voice that it is far above, given the
+    /// loudness of a frame in which somebody speaks.
+    ///
+    /// A bump against the desk raises the level. A voice of the usual loudness
+    /// gets it down again in a second or two. That of a very quiet microphone
+    /// cannot, because its frames do not count, and most of it would be taken
+    /// for background from then on. The training code does not do this: where
+    /// it would make a difference, there is something louder than speech.
+    #[inline(always)]
+    fn hold_level(&mut self, loudness: f32) {
+        let (level, frames) = (&mut self.voice_level, &mut self.voice_frames);
+        average(level, frames, loudness, VOICE_RATE);
+        let most = LEVEL_OVER_VOICE * self.voice_level;
+        if self.voice_frames >= VOICE_KNOWN && self.level > most {
+            self.level += (most - self.level) * LEVEL_RETURN;
         }
     }
 
@@ -438,14 +488,23 @@ impl NeuralSuppressor {
     }
 }
 
-/// Bring a usual level up to date with the magnitudes of a frame.
+/// Bring a usual level up to date with the magnitudes of a frame, and return
+/// the mean of these.
 #[inline(always)]
-fn follow(level: &mut f32, frames: &mut u32, root: &[f32]) {
+fn follow(level: &mut f32, frames: &mut u32, root: &[f32]) -> f32 {
     let mean = crate::spectral::sum(&root[..BINS + 1]) / (BINS + 1) as f32;
     if *frames == 0 || mean > QUIET {
-        *frames = frames.saturating_add(1);
-        *level += (mean - *level) * (1.0 / *frames as f32).max(LEVEL_RATE);
+        average(level, frames, mean, LEVEL_RATE);
     }
+    mean
+}
+
+/// Add a frame to a running mean, which begins as the plain mean of the
+/// frames so far.
+#[inline(always)]
+fn average(level: &mut f32, frames: &mut u32, mean: f32, rate: f32) {
+    *frames = frames.saturating_add(1);
+    *level += (mean - *level) * (1.0 / *frames as f32).max(rate);
 }
 
 /// Bins a band reads: its own and one more on each side, where there is one.
@@ -655,6 +714,7 @@ mod tests {
     use super::*;
     use crate::echo::{EchoCanceller, Task};
     use crate::stft::{Plan, Stft};
+    use crate::synth::{rms, white_noise, Rng};
     use crate::wav;
 
     /// The recordings that `tests/data/README.md` describes.
@@ -766,6 +826,30 @@ mod tests {
         output.drain(..2 * hop);
         voice.remove(0);
         (output, voice)
+    }
+
+    /// With a very quiet microphone the frames of the voice do not count for
+    /// the usual level, so they cannot make up for what a bump does to it.
+    #[test]
+    fn a_bump_does_not_turn_a_soft_voice_into_background() {
+        let (spec, voice) = wav::read_file(format!("{DATA}/typing_clean.wav")).unwrap();
+        let voice: Vec<f32> = voice.iter().map(|x| 0.03 * x).collect();
+        let bump = white_noise(&mut Rng::new(1), 4800, 0.5);
+        for played in [false, true] {
+            for kernel in kernels() {
+                // How loud the sentence is that comes after the event.
+                let after = |event: &[f32]| {
+                    let heard = [&voice, event, &voice, &voice].concat();
+                    let silence = vec![0.0; heard.len()];
+                    let played = played.then_some(silence.as_slice());
+                    let (output, _) = compute(kernel, spec.sample_rate, &heard, played);
+                    rms(&output[output.len() - voice.len()..])
+                };
+                let lost = 20.0 * (after(&[0.0; 4800]) / after(&bump)).log10();
+                println!("echo {played}, {kernel:?}: {lost:.1} dB");
+                assert!(lost < 2.0, "echo {played}, {kernel:?}: {lost:.1} dB softer");
+            }
+        }
     }
 
     #[test]
