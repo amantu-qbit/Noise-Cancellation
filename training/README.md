@@ -140,7 +140,9 @@ heard through one of the rooms, from much quieter to a good deal louder than
 the person who speaks. The echo canceller of the engine goes first, and in most
 scenes it has already been listening for up to eight seconds, so the network
 learns to deal with what that really leaves over. It is the very same code:
-`canceller` makes a library of it for Python.
+`canceller` makes a library of it for Python. In some scenes somebody wears
+headphones instead. The canceller notices after a few seconds that there is no
+echo, and from then on the network is told nothing about one, as in the engine.
 
 A step takes four seconds from each of eight streams, in which one scene
 follows the other. What the network remembers goes on from step to step, and
@@ -183,7 +185,7 @@ sample rate:
    and gathered into 32 bands, 100 to 650 Hz wide, with 32 numbers each. In
    the network for echoes two hints are treated in the same way and added: how
    much of an echo was taken out there, and how loud the sound was that the
-   loudspeaker played.
+   loudspeaker played. Both are zero while the canceller finds no echo.
 2. Four times: a layer that mixes the bands of one frame, then a gated memory
    that runs along the time axis, one per band. Eight neighbouring bands at a
    time share its weights.

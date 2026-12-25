@@ -29,6 +29,10 @@ const ALIGN: usize = 16;
 /// an echo could be heard in that part.
 const AUDIBLE: f32 = 0.01;
 
+/// What is louder than this share of a predicted echo is no rest of it: at
+/// least 15 dB are taken out of an echo.
+const REST: f32 = 0.03;
+
 const fn aligned(len: usize) -> usize {
     len.next_multiple_of(ALIGN)
 }
@@ -365,6 +369,8 @@ pub struct Denoiser {
     stft: Stft,
     /// Works on the microphone before anything else does.
     echo: Option<Box<Echo>>,
+    /// See [`expect_echo`](Self::expect_echo).
+    expects_echo: bool,
     suppressor: Suppressor,
     /// Works on what the suppressor lets through.
     pub(crate) voice: Voice,
@@ -394,6 +400,7 @@ impl Denoiser {
             echo: config
                 .echo_cancellation
                 .then(|| Box::new(Echo::new(plan.clone()))),
+            expects_echo: true,
             voice: Voice::new(
                 &plan,
                 config.voice_enhancement,
@@ -470,6 +477,38 @@ impl Denoiser {
         }
     }
 
+    /// Whether the microphone hears what the loudspeaker plays, as far as
+    /// that is known by now. It does not if somebody wears headphones, and
+    /// the models then work as if nothing were played: what others say at the
+    /// same time would cost pieces of the voice otherwise.
+    ///
+    /// Always `false` unless [`Config::echo_cancellation`] is on. Before
+    /// anything has been played it is what was
+    /// [expected](Self::expect_echo).
+    pub fn finds_echo(&self) -> bool {
+        let echo = self.echo.as_ref();
+        echo.is_some_and(|echo| echo.canceller.finds_echo())
+    }
+
+    /// Say whether an echo is to be expected, if you know it: because of what
+    /// [`finds_echo`](Self::finds_echo) said at the end of the last call with
+    /// the same devices, or because somebody wears headphones.
+    ///
+    /// This holds until the sound shows what is true. That takes two or three
+    /// seconds in which something is played where an echo was expected and
+    /// does not come, and one or two where one comes that nobody expected; its
+    /// first words get through then. So a denoiser expects an echo unless it
+    /// is told otherwise.
+    ///
+    /// The denoiser begins with it again after a [`reset`](Self::reset), and
+    /// when echo cancellation is turned on.
+    pub fn expect_echo(&mut self, there: bool) {
+        self.expects_echo = there;
+        if let Some(echo) = &mut self.echo {
+            echo.canceller.expect(there);
+        }
+    }
+
     /// Turn the cut of rumble below 50 Hz on or off while running.
     pub fn set_high_pass(&mut self, on: bool) {
         self.config.high_pass = on;
@@ -489,6 +528,7 @@ impl Denoiser {
         if on != self.echo.is_some() {
             self.echo = on.then(|| {
                 let mut echo = Echo::new(self.stft.plan().clone());
+                echo.canceller.expect(self.expects_echo);
                 if self.kernel == Kernel::Portable {
                     echo.canceller.set_kernel(neural::Kernel::Base);
                 }
@@ -570,6 +610,7 @@ impl Denoiser {
         self.stft.reset();
         if let Some(echo) = &mut self.echo {
             echo.reset();
+            echo.canceller.expect(self.expects_echo);
         }
         match &mut self.suppressor {
             Suppressor::Neural(net) => net.reset(),
@@ -812,8 +853,10 @@ impl Denoiser {
                 pcm
             }
         };
-        // Whether there may be an echo in this frame.
-        let mut heard = false;
+        // Whether there may be an echo in this frame, and whether the suppressor
+        // is told so. In headphones it would take the voice for one now and
+        // then.
+        let (mut heard, mut told) = (false, false);
         let mut echo_ahead = 0;
         let input = match &mut self.echo {
             None => input,
@@ -829,6 +872,7 @@ impl Denoiser {
                     hints: &mut echo.hints,
                 };
                 heard = echo.canceller.process(task, re, im, transform);
+                told = heard && echo.canceller.finds_echo();
                 echo_ahead = echo.canceller.ahead();
                 &gain[..hop]
             }
@@ -843,7 +887,7 @@ impl Denoiser {
 
         // What is left of the echo. The network finds that out by itself.
         let left = &mut transform[..bins];
-        if let (true, Some(echo)) = (heard && self.estimate_echo, &mut self.echo) {
+        if let (true, Some(echo)) = (told && self.estimate_echo, &mut self.echo) {
             let noise = match &self.suppressor {
                 Suppressor::Neural(_) => &[],
                 Suppressor::Statistical(stat) => stat.noise(),
@@ -855,10 +899,10 @@ impl Denoiser {
             Suppressor::Neural(net) => match &mut self.echo {
                 None => net.process(re, im, silent, None, &Through::ALL),
                 Some(echo) => {
-                    let hints = heard.then_some(&echo.hints);
+                    let hints = told.then_some(&echo.hints);
                     let speech = net.process(re, im, silent, hints, &echo.through);
                     // That was for the frame before; this one is next.
-                    if heard && self.estimate_echo {
+                    if told && self.estimate_echo {
                         echo.through.beside(power, left);
                     } else {
                         echo.through = Through::ALL;
@@ -874,7 +918,7 @@ impl Denoiser {
                     gain.fill(1.0);
                     0.0
                 } else {
-                    let speech = if heard {
+                    let speech = if told {
                         stat.gains::<true>(power, left, gain, suppressor)
                     } else {
                         stat.gains::<false>(power, &[], gain, suppressor)
@@ -894,7 +938,7 @@ impl Denoiser {
             let own = match (heard, &self.echo) {
                 (true, Some(echo)) => {
                     let mine = sum_by(re, im, |re, im| re * re + im * im);
-                    mine > sum(&echo.hints.echo)
+                    mine > REST * sum(&echo.hints.echo)
                 }
                 _ => true,
             };

@@ -821,6 +821,34 @@ fn how_early_an_echo_comes_is_remembered_for_each_pair_of_devices() {
 }
 
 #[test]
+fn whether_there_is_an_echo_is_remembered_for_each_pair_of_devices() {
+    let bench = Bench::with(Choices::default(), |room| {
+        // The microphone does not hear what they play: they are headphones, but do not say so.
+        room.quirks("speaker").shares = true;
+    });
+    let echo = || bench.figures().is_some_and(|figures| figures.echo);
+    let never = |output| {
+        bench.until_open(&["mic", OURS[0], output]);
+        bench.until_running();
+        for _ in 0..100 {
+            assert!(!echo(), "{output}: nobody should have expected an echo");
+            sleep(Duration::from_millis(10));
+        }
+    };
+    bench.set_live(true);
+    bench.until("there might be an echo", |_| echo());
+    bench.until("there is none", |_| !echo());
+    // A headset need not be listened to for that, and what is known is not found out again.
+    for output in ["headset", "speaker"] {
+        bench.computer.room().set_default_output(output);
+        never(output);
+    }
+    // Now they are pulled out.
+    bench.computer.room().quirks("mic").shares = true;
+    bench.until("the microphone hears the speakers", |_| echo());
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn speakers_that_say_nothing_are_noticed() {
     let bench = Bench::with(Choices::default(), |_| {});

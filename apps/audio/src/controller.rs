@@ -16,9 +16,11 @@ use crate::player::Player;
 use crate::scout::{settle, Scout, Then, View};
 use crate::slot::{Key, Moving, Slot};
 use crate::sound::{mute, odd, Lost, Own, Sound};
-use crate::state::{Choices, Code, Event, MicrophoneState, Model, Problem, State, Status, LIMITS};
+use crate::state::{
+    Choices, Code, Event, Kind, MicrophoneState, Model, Problem, State, Status, LIMITS,
+};
 use crate::trial::{Recording, Take};
-use crate::work::{Outlet, FRAME};
+use crate::work::{Known, Outlet, FRAME};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -85,6 +87,8 @@ pub struct Figures {
     /// Seconds of these by which the microphone is held back, because the echo of the
     /// loudspeakers comes before it is known what they play.
     pub held: f64,
+    /// Whether the microphone hears the loudspeakers at all, as far as that is known by now.
+    pub echo: bool,
     /// Seconds that the engine adds.
     pub engine_delay: f64,
     /// By how much the clock of the microphone is faster than that of the output, as a ratio.
@@ -119,8 +123,8 @@ pub struct Controller {
     names: HashMap<String, String>,
     /// The output that was the default before.
     usual: Option<String>,
-    /// By how many frames a microphone had to be held back for the echo of an output.
-    held: HashMap<[String; 2], u32>,
+    /// What was found out about the echo of an output in a microphone.
+    echoes: HashMap<[String; 2], Known>,
     /// What has been learned about the voice through each microphone.
     voices: Voices,
     /// Whether the Quell microphone is being installed or removed, and which of both.
@@ -203,7 +207,7 @@ impl Controller {
             seen: None,
             names: HashMap::new(),
             usual: None,
-            held: HashMap::new(),
+            echoes: HashMap::new(),
             voices: Voices::default(),
             changing: None,
             then: Vec::new(),
@@ -453,12 +457,21 @@ impl Controller {
         if let Some((ticket, lost)) = self.open(|c| &mut c.speakers, speakers.map(some), now) {
             let (sound, id) = (self.sound.clone(), self.speakers.device());
             let pair = [self.input.device(), id.clone()];
-            let held = self.held.get(&pair).copied().unwrap_or(0);
+            let known = self.echoes.get(&pair).copied().unwrap_or_else(|| {
+                let mut outputs = self.state.devices.outputs.iter();
+                // The first words of an echo would get through if nobody expected it. But where the
+                // system itself speaks of headphones, there will be none.
+                let worn = outputs.any(|device| device.id == id && device.kind == Kind::Headset);
+                Known {
+                    there: !worn,
+                    held: 0,
+                }
+            });
             if let Some(rate) = self.input.item().map(|input| input.rate) {
                 self.spawn(
                     |c| &mut c.speakers,
                     ticket,
-                    move || Loopback::open(&*sound, id, rate, held, lost),
+                    move || Loopback::open(&*sound, id, rate, known, lost),
                 );
             }
         }
@@ -482,9 +495,9 @@ impl Controller {
         if input.method != method && self.recording.is_none() {
             input.change_method(method, self.state.live.limit_db);
         }
-        if let Some(held) = self.speakers.item().map(|speakers| speakers.echo.held()) {
+        if let Some(known) = self.speakers.item().map(|speakers| speakers.echo.known()) {
             let pair = [self.input.device(), self.speakers.device()];
-            self.held.insert(pair, held);
+            self.echoes.insert(pair, known);
         }
     }
 
@@ -666,12 +679,13 @@ impl Controller {
         let mut shared = lock(&self.shared);
         if let (Some(input), Some(output)) = (self.input.item(), self.main.item()) {
             let gauge = output.gauge();
-            let echo = self.speakers.item().map(|speakers| &speakers.echo);
+            let echo = self.speakers.item().map(|speakers| speakers.echo.known());
             shared.figures = Some(Figures {
                 rate: input.rate,
                 load: input.worker.load(),
                 delay: gauge.delay,
-                held: echo.map_or(0, |echo| echo.held()) as f64 * FRAME,
+                held: echo.map_or(0, |echo| echo.held) as f64 * FRAME,
+                echo: echo.is_some_and(|echo| echo.there),
                 engine_delay: input.latency as f64 / input.rate as f64,
                 drift: gauge.drift,
                 gaps: gauge.gaps,

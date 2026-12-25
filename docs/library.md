@@ -118,6 +118,12 @@ What to look after:
 - Mix several loudspeaker channels to one.
 - A frame without a call of `play` counts as silence from the loudspeaker. When
   the loudspeaker is muted, pass silence.
+- In headphones there is no echo, and as soon as Quell has noticed that, the
+  voice is left alone. Until then others who talk at the same time cost it a
+  few short pieces. That takes two or three seconds in which something is
+  played, so if you know it already, say so with `Denoiser::expect_echo`:
+  because the system speaks of headphones, or because `Denoiser::finds_echo`
+  said so at the end of the last call with the same devices.
 - An echo takes 210 KiB more memory, which is allocated when echo cancellation
   is switched on, not while audio runs.
 

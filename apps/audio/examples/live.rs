@@ -107,12 +107,13 @@ fn main() {
                     print!("{input:5.0} dB in, {output:5.0} dB out, speech {speech:.2} | ");
                 }
                 println!(
-                    "{} Hz, {:.1} + {:.0} ms, {:.0} of them held back, {:+.0} ppm, {} gaps, \
-                     {:.2} % of a core",
+                    "{} Hz, {:.1} + {:.0} ms, {:.0} of them held back, {} echo, {:+.0} ppm, \
+                     {} gaps, {:.2} % of a core",
                     figures.rate,
                     1e3 * figures.delay,
                     1e3 * figures.engine_delay,
                     1e3 * figures.held,
+                    if figures.echo { "an" } else { "no" },
                     1e6 * figures.drift,
                     figures.gaps,
                     1e2 * figures.load,

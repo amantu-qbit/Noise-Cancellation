@@ -8,7 +8,7 @@ use crate::slot::Moving;
 use crate::sound::{capture, odd, Alarm, Begin, Lost, Sound, Source, Stream, Supply, Voice};
 use crate::state::{Model, Problem};
 use crate::timeline::Progress;
-use crate::work::{engine_rate, Echo, Outlet, Part, Speakers, Worker, HANDOVER};
+use crate::work::{engine_rate, Echo, Known, Outlet, Part, Speakers, Worker, HANDOVER};
 use quell::LearnedVoice;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -215,20 +215,20 @@ pub struct Loopback {
 }
 
 impl Loopback {
-    /// Record what the output `id` plays, for a microphone whose sound is cleaned at `rate` and had
-    /// to be held back by `held` frames the last time.
+    /// Record what the output `id` plays, for a microphone whose sound is cleaned at `rate`. What is
+    /// `known` about its echo there is where the work begins.
     pub fn open(
         sound: &dyn Sound,
         id: String,
         rate: u32,
-        held: u32,
+        known: Known,
         lost: Lost,
     ) -> Result<Self, Problem> {
         let mut parts = None;
         let begin = |format| {
             let (capture, recorded) = capture(format, Alarm::default());
             let progress = recorded.progress.clone();
-            parts = Some((Speakers::new(recorded, rate, held), progress));
+            parts = Some((Speakers::new(recorded, rate, known), progress));
             capture
         };
         let stream = sound.record(&Source::Speakers(id), Box::new(begin), lost)?;

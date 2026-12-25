@@ -341,9 +341,22 @@ impl Core {
                 outlet,
                 std::mem::replace(&mut self.outlets[outlet as usize], new),
             ),
-            Part::Speakers(new) => Part::Speakers(std::mem::replace(&mut self.speakers, new)),
+            Part::Speakers(new) => {
+                if let Some(speakers) = &new {
+                    // What has been found out about others says nothing about these.
+                    let there = speakers.echo.known().there;
+                    self.cleaner.expect_echo(there);
+                    if let Some((next, _)) = &mut self.next {
+                        next.expect_echo(there);
+                    }
+                }
+                Part::Speakers(std::mem::replace(&mut self.speakers, new))
+            }
             Part::Recorder(new) => Part::Recorder(std::mem::replace(&mut self.recorder, new)),
-            Part::Cleaner(new) => {
+            Part::Cleaner(mut new) => {
+                if let (Some(cleaner), Some(speakers)) = (&mut new, &self.speakers) {
+                    cleaner.expect_echo(speakers.echo.known().there);
+                }
                 let new = new.map(|cleaner| (cleaner, 0));
                 Part::Cleaner(std::mem::replace(&mut self.next, new).map(|(cleaner, _)| cleaner))
             }
@@ -466,6 +479,10 @@ impl Core {
         if let Some(speakers) = &mut self.speakers {
             let heed = self.alone > FORGOTTEN;
             speakers.hold(if heed { info.echo_ahead } else { 0 });
+            let newest = self.next.as_ref().map_or(&self.cleaner, |(next, _)| next);
+            if let Some(there) = newest.finds_echo() {
+                speakers.echo.there.store(there, Relaxed);
+            }
         }
 
         self.blend();
@@ -525,14 +542,32 @@ pub struct Speakers {
     echo: Arc<Echo>,
 }
 
+/// What is known about the echo of an output in a microphone. In the next call with both, nobody
+/// should have to wait until it is found out anew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    /// Whether there is one: headphones have none.
+    pub there: bool,
+    /// Frames by which the microphone has to be held back.
+    pub held: u32,
+}
+
 /// What the worker finds out about the echo of loudspeakers, for whoever has opened them.
 #[derive(Default)]
 pub struct Echo {
+    there: AtomicBool,
     held: AtomicU32,
     missed: AtomicBool,
 }
 
 impl Echo {
+    pub fn known(&self) -> Known {
+        Known {
+            there: self.there.load(Relaxed),
+            held: self.held(),
+        }
+    }
+
     /// Frames by which the microphone has to be held back.
     pub fn held(&self) -> u32 {
         self.held.load(Relaxed)
@@ -545,15 +580,16 @@ impl Echo {
 }
 
 impl Speakers {
-    /// Prepare `recorded` for a microphone at `rate`, the rate at which its sound is cleaned. For
-    /// their sake it had to be held back by `held` frames the last time.
-    pub fn new(recorded: Recorded, rate: u32, held: u32) -> Self {
+    /// Prepare `recorded` for a microphone at `rate`, the rate at which its sound is cleaned. The
+    /// work begins with what is `known` about the echo.
+    pub fn new(recorded: Recorded, rate: u32, known: Known) -> Self {
         let speakers = Self {
             reference: Reference::new(recorded, rate),
-            held: HELD.min(held as usize),
+            held: HELD.min(known.held as usize),
             missed: GONE,
             echo: Arc::default(),
         };
+        speakers.echo.there.store(known.there, Relaxed);
         speakers.echo.held.store(speakers.held as u32, Relaxed);
         speakers
     }
@@ -828,20 +864,31 @@ mod tests {
         );
     }
 
+    /// What is taken for granted about loudspeakers that nobody knows.
+    const HEARD: Known = Known {
+        there: true,
+        held: 0,
+    };
+
     /// Rates of a microphone and of loudspeakers whose clocks go wrong in opposite ways.
     const APART: [f64; 2] = [48_000.0 * 1.000_15, 44_100.0 * 0.999_85];
 
+    /// Loudspeakers at 44.1 kHz for a microphone at 48.
+    fn loudspeakers(known: Known) -> (Speakers, Capture) {
+        let format = Format {
+            rate: 44_100,
+            channels: 2,
+        };
+        let (speaker, recorded) = capture(format, Alarm::default());
+        (Speakers::new(recorded, 48_000, known), speaker)
+    }
+
     impl Bench {
-        /// Let the worker hear loudspeakers at 44.1 kHz as well.
+        /// Let the worker hear loudspeakers as well.
         fn with_speakers(model: Model, echo: bool) -> (Self, Capture) {
             let mut bench = Self::new(48_000, 1, model);
             bench.core.cleaner = Box::new(Cleaner::new(48_000, model, 60.0, echo).unwrap());
-            let format = Format {
-                rate: 44_100,
-                channels: 2,
-            };
-            let (speaker, recorded) = capture(format, Alarm::default());
-            let speakers = Speakers::new(recorded, 48_000, 0);
+            let (speakers, speaker) = loudspeakers(HEARD);
             let part = Part::Speakers(Some(Box::new(speakers)));
             bench.parts.send(part).unwrap();
             (bench, speaker)
@@ -902,6 +949,54 @@ mod tests {
     }
 
     #[test]
+    fn whoever_begins_knows_whether_there_is_an_echo() {
+        // Somebody in headphones: the microphone hears nothing of what they play.
+        let played = speech_like(&mut Rng::new(7), 48_000, 48_000);
+        let noise = white_noise(&mut Rng::new(8), 48_000, 0.01);
+        let (mut bench, mut speaker) = Bench::with_speakers(Model::Statistical, true);
+        let mut block = 0;
+        let mut run = |bench: &mut Bench, blocks: usize| -> Vec<bool> {
+            let blocks = (0..blocks).map(|_| {
+                let now = (block + 1) as f64 * 0.01;
+                let samples = (0..2 * 441).map(|i| played[(block * 441 + i / 2) % 48_000]);
+                speaker.take(now, samples);
+                bench
+                    .capture
+                    .take(now, noise[block % 100 * 480..][..480].iter().copied());
+                assert_eq!(bench.core.work(now), 1);
+                block += 1;
+                bench.core.speakers.as_ref().unwrap().echo.known().there
+            });
+            blocks.collect()
+        };
+        let there = run(&mut bench, 800);
+        assert!(there[0], "nobody knew it");
+        assert!(!there[799], "there is none");
+        // Another cleaner does not have to find that out again, nor one that does not even look.
+        for (model, echo) in [(Model::Neural, true), (Model::Statistical, false)] {
+            let next = Cleaner::new(48_000, model, 60.0, echo).unwrap();
+            bench
+                .parts
+                .send(Part::Cleaner(Some(Box::new(next))))
+                .unwrap();
+            let there = run(&mut bench, LISTEN + BLEND);
+            assert!(!there.contains(&true), "{model:?}");
+            assert!(bench.core.next.is_none(), "it has taken over");
+            assert_eq!(bench.core.cleaner.finds_echo(), echo.then_some(false));
+        }
+        // About other loudspeakers it says nothing.
+        let next = Cleaner::new(48_000, Model::Statistical, 60.0, true).unwrap();
+        for part in [
+            Part::Cleaner(Some(Box::new(next))),
+            Part::Speakers(Some(Box::new(loudspeakers(HEARD).0))),
+        ] {
+            bench.core.accept(part);
+        }
+        let (next, _) = bench.core.next.as_ref().unwrap();
+        assert_eq!(next.finds_echo(), Some(true));
+    }
+
+    #[test]
     fn who_hears_themselves_is_not_held_back() {
         // The loudspeakers play what is said, but later.
         let voice = speech_like(&mut Rng::new(3), 48_000, 14 * 48_000);
@@ -928,12 +1023,7 @@ mod tests {
 
     #[test]
     fn an_echo_that_comes_too_early_is_told() {
-        let format = Format {
-            rate: 48_000,
-            channels: 2,
-        };
-        let (_, recorded) = capture(format, Alarm::default());
-        let mut speakers = Speakers::new(recorded, 48_000, 0);
+        let (mut speakers, _) = loudspeakers(HEARD);
         let echo = speakers.echo();
         speakers.hold(4);
         assert_eq!((echo.held(), echo.is_missed()), (4, false));

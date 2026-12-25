@@ -60,6 +60,18 @@ impl Cleaner {
         self.denoiser.set_voice(learned);
     }
 
+    /// Whether the microphone hears the loudspeakers, as far as that is known by now. Nobody can
+    /// tell if no echo is to be removed.
+    pub fn finds_echo(&self) -> Option<bool> {
+        let looks = self.denoiser.config().echo_cancellation;
+        looks.then(|| self.denoiser.finds_echo())
+    }
+
+    /// Begin with what is known about that already.
+    pub fn expect_echo(&mut self, there: bool) {
+        self.denoiser.expect_echo(there);
+    }
+
     /// Clean a frame of 10 ms, and tell what has been learned about it.
     ///
     /// `speaker` is what the loudspeakers play, on the clock of the microphone and always the same

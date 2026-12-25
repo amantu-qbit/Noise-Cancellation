@@ -54,7 +54,7 @@ It has been trained from the ground up on openly licensed recordings;
 ## The echo
 
 An echo is what the loudspeaker played, later, softer, and changed by the
-loudspeaker, the room and the case of the device. Four parts deal with it:
+loudspeaker, the room and the case of the device. Five parts deal with it:
 
 1. **Finding the delay.** Between the moment a program plays something and the
    moment the microphone picks it up lie 10 ms on one device and more than a
@@ -73,12 +73,19 @@ loudspeaker, the room and the case of the device. Four parts deal with it:
    spectrum Quell keeps account of how much good the prediction does, and takes
    out only that share. A prediction louder than all that is heard is cut back
    at once.
-4. **What is left.** A small loudspeaker distorts, and no such filter can
+4. **Noticing that there is none.** In headphones hardly any prediction comes
+   true, in no zone. After two or three seconds in which something is played,
+   Quell knows that. From then on nothing is taken out unless the predictions
+   come true in most zones at once. An echo that begins later is noticed after
+   one or two seconds, and one that is too soft to be heard counts as none.
+5. **What is left.** A small loudspeaker distorts, and no such filter can
    predict that. The remainder looks like speech, because it is speech, so the
    noise models would keep it. They are therefore told how loud the predicted
    echo was and what the loudspeaker played, for every frequency. The network
    has learned what follows from that; the statistical model works it out from
-   how the ratio between them behaves.
+   how the ratio between them behaves. Without an echo they are told nothing:
+   whenever others talk, the network would take pieces of the voice for what is
+   left of one.
 
 The filters end at 8 kHz. Above, the models turn down what belongs to the echo.
 

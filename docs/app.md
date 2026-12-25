@@ -148,7 +148,8 @@ noise out, and what is right of it goes to the others.
   but your voice is left. Further down some of the room stays, which sounds
   more natural when it is not very loud.
 - **Take out loudspeaker echo** is for calls without headphones: the others no
-  longer hear themselves coming out of your loudspeakers.
+  longer hear themselves coming out of your loudspeakers. With headphones on
+  you can leave it on: Quell notices that there is no echo.
 - **Make my voice sound better** evens out what your microphone does to your
   voice. Quell listens to how you sound, and takes away boom and mud, softens a
   sharp s and brings you to the same comfortable loudness, whether you sit
@@ -232,7 +233,12 @@ look into System Settings, *Privacy & Security*, *Screen & System Audio
 Recording*: Quell has to be allowed to record system audio there. It does not
 work with a headset or device that is microphone and loudspeaker in one, but
 with those there is rarely an echo. The first words of an echo may still get
-through while Quell learns your room.
+through while Quell learns your room, or when you pull out your headphones.
+
+**I hear myself, and the others hardly hear me.** Another program plays your
+microphone back to you: *Listen to this device* in Windows, a program for
+recording, or that of your mixer or headset. To Quell this is an echo, and it
+takes your voice out with it. Switch that off, or *Take out loudspeaker echo*.
 
 **The others hear what my computer plays.** On Windows this happens when the
 cable has become the output for everything. Quell warns you then and opens the
