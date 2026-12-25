@@ -6,7 +6,7 @@ use crate::clock;
 use crate::everywhere::{Chosen, Defaults};
 use crate::pulse::{self, text, Connection, End, Layout, Line, SINK};
 use crate::state::{Code, Device, Devices, Kind, Problem};
-use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
+use pulseaudio::protocol::port_info::{PortAvailable, PortInfo, PortType};
 use pulseaudio::protocol::{self, Command, Prop, ProtocolError, PulseError};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -288,7 +288,10 @@ fn scan(server: &mut Connection) -> pulse::Result<Devices> {
         .filter(|sink| sink.name.as_c_str() != c"auto_null" && plugged(&sink.ports))
         .map(|sink| Device {
             default: Some(&sink.name) == info.default_sink_name.as_ref(),
-            kind: kind(&sink.name, &sink.props),
+            kind: match sink.ports.get(sink.active_port) {
+                Some(port) if worn(port) => Kind::Headset,
+                _ => kind(&sink.name, &sink.props),
+            },
             ..device(&sink.name, sink.description.as_deref())
         });
     Ok(Devices {
@@ -309,6 +312,11 @@ fn device(name: &CStr, description: Option<&CStr>) -> Device {
 /// Whether anything is plugged into one of the jacks, as far as they can tell.
 fn plugged(ports: &[PortInfo]) -> bool {
     ports.is_empty() || ports.iter().any(|port| port.available != PortAvailable::No)
+}
+
+/// Whether what is plugged in there sits on the ears. The device is the same one without it.
+fn worn(port: &PortInfo) -> bool {
+    matches!(port.port_type, PortType::Headphones | PortType::Headset)
 }
 
 fn kind(name: &CStr, properties: &protocol::Props) -> Kind {
@@ -401,6 +409,28 @@ mod tests {
                 assert!(samples.iter().all(|sample| *sample == sound));
                 assert_eq!(holes.load(Relaxed), 1);
             }
+        }
+    }
+
+    #[test]
+    fn headphones_in_a_socket_are_worn_and_loudspeakers_are_not() {
+        for (port_type, expected) in [
+            (PortType::Headphones, true),
+            (PortType::Headset, true),
+            (PortType::Speaker, false),
+            (PortType::Line, false),
+            (PortType::Unknown, false),
+        ] {
+            let port = PortInfo {
+                name: c"port".into(),
+                port_type,
+                description: None,
+                dir: protocol::port_info::PortDirection::Output,
+                priority: 0,
+                available: PortAvailable::Yes,
+                availability_group: None,
+            };
+            assert_eq!(worn(&port), expected, "{port_type:?}");
         }
     }
 

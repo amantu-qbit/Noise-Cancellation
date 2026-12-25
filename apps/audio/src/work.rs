@@ -18,7 +18,7 @@ use crate::ring::Writer;
 use crate::sound::{Alarm, Recorded};
 use crate::timeline::Timeline;
 use quell::LearnedVoice;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -59,6 +59,14 @@ pub fn engine_rate(rate: u32) -> u32 {
     }
 }
 
+/// Frames of 10 ms with a peak above this, -40 dBFS, after which it is sure that there is an echo.
+/// If there were none, that would have been noticed in half the time.
+const PROOF: u32 = 600;
+const AUDIBLE: f32 = 0.01;
+/// What [`Worker::expect_echo`] says.
+const NONE: u8 = 1;
+const THERE: u8 = 2;
+
 /// What the worker works with and can be given anew while it runs.
 pub enum Part {
     /// The way to an output.
@@ -94,6 +102,8 @@ struct Controls {
     voice: AtomicBool,
     raw: AtomicBool,
     overheard: AtomicBool,
+    /// Whether an echo is to be expected from now on, or 0 if nothing is new about that.
+    expected: AtomicU8,
     watched: AtomicBool,
     stop: AtomicBool,
     /// The part of the time that the work takes.
@@ -181,6 +191,12 @@ impl Worker {
     /// Whether the loudspeakers play the clean sound, so that the person hears themselves.
     pub fn set_overheard(&self, overheard: bool) {
         self.controls.overheard.store(overheard, Relaxed);
+    }
+
+    /// Say whether there may be an echo now, because the headphones were pulled out or plugged in.
+    pub fn expect_echo(&self, there: bool) {
+        let expected = if there { THERE } else { NONE };
+        self.controls.expected.store(expected, Relaxed);
     }
 
     /// Whether anybody looks at the pictures. If not, none are drawn.
@@ -426,10 +442,32 @@ impl Core {
         let microphone = &self.microphone;
         let at = self.frames as f64 * FRAME;
         self.frames += 1;
+        // Who hears themselves later than they speak, as somebody who listens does, seems to come
+        // ahead of the loudspeakers. That is no echo.
+        self.alone = match self.controls.overheard.load(Relaxed) {
+            true => 0,
+            false => self.alone.saturating_add(1),
+        };
+        let alone = self.alone > FORGOTTEN;
         match &mut self.speakers {
             Some(speakers) => {
                 let complete = self.timeline.time(at + FRAME);
                 speakers.reference.take(complete, &mut self.speaker);
+                let known = match self.controls.expected.swap(0, Relaxed) {
+                    0 => None,
+                    expected => Some(expected == THERE),
+                };
+                if let Some(there) = known {
+                    speakers.echo.there.store(there, Relaxed);
+                    speakers.proof = 0;
+                    self.cleaner.expect_echo(there);
+                    if let Some((next, _)) = &mut self.next {
+                        next.expect_echo(there);
+                    }
+                }
+                if !speakers.are_heeded(alone, &self.speaker) {
+                    self.speaker.fill(0.0);
+                }
             }
             None => self.speaker.fill(0.0),
         }
@@ -470,15 +508,8 @@ impl Core {
             }
         }
 
-        // Who hears themselves later than they speak, as somebody who listens does, seems to come
-        // ahead of the loudspeakers. That is no echo.
-        self.alone = match self.controls.overheard.load(Relaxed) {
-            true => 0,
-            false => self.alone.saturating_add(1),
-        };
         if let Some(speakers) = &mut self.speakers {
-            let heed = self.alone > FORGOTTEN;
-            speakers.hold(if heed { info.echo_ahead } else { 0 });
+            speakers.hold(if alone { info.echo_ahead } else { 0 });
             let newest = self.next.as_ref().map_or(&self.cleaner, |(next, _)| next);
             if let Some(there) = newest.finds_echo() {
                 speakers.echo.there.store(there, Relaxed);
@@ -539,6 +570,8 @@ pub struct Speakers {
     held: usize,
     /// Frames since an echo came so early that this does not help.
     missed: u32,
+    /// Frames in which they played something while there was an echo, as far as that was known.
+    proof: u32,
     echo: Arc<Echo>,
 }
 
@@ -580,6 +613,22 @@ impl Echo {
 }
 
 impl Speakers {
+    /// Whether what they `play` is to be told to the cleaner. If they play anything but the voice
+    /// of the person, `alone`, it always is. But people listen to themselves in headphones, where
+    /// their own voice sounds so much like what they say that it would soon pass for an echo, and
+    /// be cut out. Only if there surely is an echo, it has to be told, or loudspeakers would howl.
+    fn are_heeded(&mut self, alone: bool, play: &[f32]) -> bool {
+        let there = self.echo.known().there;
+        if alone {
+            let loud = play.iter().any(|sample| sample.abs() > AUDIBLE);
+            self.proof = match there {
+                true => self.proof.saturating_add(loud as u32),
+                false => 0,
+            };
+        }
+        alone || (there && self.proof > PROOF)
+    }
+
     /// Prepare `recorded` for a microphone at `rate`, the rate at which its sound is cleaned. The
     /// work begins with what is `known` about the echo.
     pub fn new(recorded: Recorded, rate: u32, known: Known) -> Self {
@@ -587,6 +636,7 @@ impl Speakers {
             reference: Reference::new(recorded, rate),
             held: HELD.min(known.held as usize),
             missed: GONE,
+            proof: 0,
             echo: Arc::default(),
         };
         speakers.echo.there.store(known.there, Relaxed);
@@ -994,6 +1044,33 @@ mod tests {
         }
         let (next, _) = bench.core.next.as_ref().unwrap();
         assert_eq!(next.finds_echo(), Some(true));
+    }
+
+    #[test]
+    fn who_hears_themselves_in_headphones_has_no_echo() {
+        let said = speech_like(&mut Rng::new(7), 48_000, 48_000);
+        // Whether anything is known, and what.
+        for (there, proof) in [(false, 0), (true, 0), (true, PROOF + 1)] {
+            let mut bench = Bench::new(48_000, 1, Model::Statistical);
+            *bench.core.cleaner = Cleaner::new(48_000, Model::Statistical, 60.0, true).unwrap();
+            let (mut speakers, mut speaker) = loudspeakers(Known { there, held: 0 });
+            speakers.proof = proof;
+            let part = Part::Speakers(Some(Box::new(speakers)));
+            bench.parts.send(part).unwrap();
+            bench.controls.overheard.store(true, Relaxed);
+            let mut heard = false;
+            for block in 0..200 {
+                let now = (block + 1) as f64 * 0.01;
+                // Their own voice comes back a little later.
+                let samples = (0..2 * 441).map(|i| said[(block * 441 + i / 2) % 48_000]);
+                speaker.take(now, samples);
+                let samples = said[block % 100 * 480..][..480].iter().copied();
+                bench.capture.take(now, samples);
+                bench.core.work(now);
+                heard |= bench.core.speaker.iter().any(|sample| *sample != 0.0);
+            }
+            assert_eq!(heard, proof > PROOF, "only loudspeakers may howl");
+        }
     }
 
     #[test]

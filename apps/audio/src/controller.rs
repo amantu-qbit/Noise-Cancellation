@@ -108,6 +108,10 @@ pub fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A microphone and an output by their ids, and whether the output is worn on the ears: a socket
+/// often keeps its name when headphones are plugged in.
+type Pair = ([String; 2], bool);
+
 pub struct Controller {
     pub state: State,
     shared: Arc<Mutex<Shared>>,
@@ -124,7 +128,9 @@ pub struct Controller {
     /// The output that was the default before.
     usual: Option<String>,
     /// What was found out about the echo of an output in a microphone.
-    echoes: HashMap<[String; 2], Known>,
+    echoes: HashMap<Pair, Known>,
+    /// Whether the output that is listened to was one that is worn, when it was looked at last.
+    worn: bool,
     /// What has been learned about the voice through each microphone.
     voices: Voices,
     /// Whether the Quell microphone is being installed or removed, and which of both.
@@ -208,6 +214,7 @@ impl Controller {
             names: HashMap::new(),
             usual: None,
             echoes: HashMap::new(),
+            worn: false,
             voices: Voices::default(),
             changing: None,
             then: Vec::new(),
@@ -456,16 +463,13 @@ impl Controller {
         }
         if let Some((ticket, lost)) = self.open(|c| &mut c.speakers, speakers.map(some), now) {
             let (sound, id) = (self.sound.clone(), self.speakers.device());
-            let pair = [self.input.device(), id.clone()];
-            let known = self.echoes.get(&pair).copied().unwrap_or_else(|| {
-                let mut outputs = self.state.devices.outputs.iter();
-                // The first words of an echo would get through if nobody expected it. But where the
-                // system itself speaks of headphones, there will be none.
-                let worn = outputs.any(|device| device.id == id && device.kind == Kind::Headset);
-                Known {
-                    there: !worn,
-                    held: 0,
-                }
+            let pair = self.pair();
+            self.worn = pair.1;
+            // The first words of an echo would get through if nobody expected it. But where the
+            // system itself speaks of headphones, there will be none.
+            let known = self.echoes.get(&pair).copied().unwrap_or(Known {
+                there: !self.worn,
+                held: 0,
             });
             if let Some(rate) = self.input.item().map(|input| input.rate) {
                 self.spawn(
@@ -479,6 +483,7 @@ impl Controller {
         // Tell the worker what is there.
         let watched = self.watched && live;
         let method = self.method();
+        let pair = self.pair();
         let Some(input) = self.input.item() else {
             return;
         };
@@ -496,9 +501,23 @@ impl Controller {
             input.change_method(method, self.state.live.limit_db);
         }
         if let Some(known) = self.speakers.item().map(|speakers| speakers.echo.known()) {
-            let pair = [self.input.device(), self.speakers.device()];
-            self.echoes.insert(pair, known);
+            if pair.1 == self.worn {
+                self.echoes.insert(pair, known);
+            } else {
+                // The headphones were pulled out of a computer that goes on with its loudspeakers
+                // under the same name, or the other way round.
+                self.worn = pair.1;
+                input.worker.expect_echo(!self.worn);
+            }
         }
+    }
+
+    /// The microphone and the output whose echo it may hear.
+    fn pair(&self) -> Pair {
+        let id = self.speakers.device();
+        let mut outputs = self.state.devices.outputs.iter();
+        let worn = outputs.any(|device| device.id == id && device.kind == Kind::Headset);
+        ([self.input.device(), id], worn)
     }
 
     /// How the sound is to be cleaned. If it cannot be known what the loudspeakers play, their echo

@@ -849,6 +849,30 @@ fn whether_there_is_an_echo_is_remembered_for_each_pair_of_devices() {
 }
 
 #[test]
+fn headphones_that_share_a_name_with_loudspeakers_are_told_apart() {
+    let set_kind = |room: &mut Room, kind| {
+        let mut outputs = room.devices.outputs.iter_mut();
+        outputs.find(|device| device.id == "speaker").unwrap().kind = kind;
+    };
+    let bench = Bench::with(Choices::default(), |room| {
+        // The microphone does not hear what they play, so only the kind tells of an echo.
+        room.quirks("speaker").shares = true;
+        set_kind(room, Kind::Headset);
+    });
+    let echo = || bench.figures().is_some_and(|figures| figures.echo);
+    bench.set_live(true);
+    bench.until_running();
+    for _ in 0..50 {
+        assert!(!echo(), "they are headphones");
+        sleep(Duration::from_millis(10));
+    }
+    set_kind(&mut bench.computer.room(), Kind::Builtin);
+    bench.until("the loudspeakers may be heard", |_| echo());
+    set_kind(&mut bench.computer.room(), Kind::Headset);
+    bench.until("the headphones are back", |_| !echo());
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn speakers_that_say_nothing_are_noticed() {
     let bench = Bench::with(Choices::default(), |_| {});

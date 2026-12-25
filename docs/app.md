@@ -160,7 +160,8 @@ noise out, and what is right of it goes to the others.
   computer while Quell runs. Switch it off if you would rather pick it in each
   app by hand. If another program insists on a microphone of its own, Quell
   gives way and switches this off by itself.
-- **Hear yourself** plays to you what the others get. Put headphones on first.
+- **Hear yourself** plays to you what the others get. Put headphones on first:
+  loudspeakers may howl, because Quell leaves your own voice alone then.
 - **Hear the difference** records you for six seconds and lets you flip between
   before and after.
 - **Clean sound goes to** is *Your call app*, unless you want it to go to
