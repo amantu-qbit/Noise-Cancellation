@@ -145,6 +145,30 @@ fn others_are_not_brought_to_the_front() {
     assert!(voice > 12.0 && others < 1.0, "{voice}, {others}");
 }
 
+/// The one at the microphone leans back for a while, or lowers the voice.
+#[test]
+fn a_softer_voice_is_still_the_same_voice() {
+    let second = RATE as usize;
+    for softer in [4.0f32, 6.0, 8.0] {
+        let mut call = talk(26, -36.0);
+        let gain = 10f32.powf(-softer / 20.0);
+        call[12 * second..20 * second]
+            .iter_mut()
+            .for_each(|x| *x *= gain);
+        let plain = process(Config::new(RATE), &call);
+        let out = process(better(Model::Neural), &call);
+        let gains: Vec<f32> = (8 * second..26 * second)
+            .step_by(second / 2)
+            .map(|at| {
+                let part = at..at + second / 2;
+                level(&out[part.clone()]) - level(&plain[part])
+            })
+            .collect();
+        println!("{softer} dB softer: {gains:.0?}");
+        assert!(gains.iter().all(|&g| g > 9.0), "{softer}: {gains:.1?}");
+    }
+}
+
 #[test]
 fn quiet_and_loud_voices_reach_the_same_level_within_three_seconds() {
     for model in Model::ALL {

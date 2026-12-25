@@ -86,14 +86,21 @@ const HASTE: f32 = 200.0;
 const RISE: f32 = 0.2;
 const FALL: f32 = 0.25;
 
-/// Whoever speaks into the microphone comes within 6 dB of the level of the
+/// Whoever speaks into the microphone comes within 4 dB of the level of the
 /// voice in a third of the frames of speech, somebody in the background
 /// hardly ever. So one counts from 0 to [`CREDIT`]: up by [`EARN`] with a
 /// frame that is near, down by one with a frame of speech that is not, and by
 /// less with one that is more than 20 dB below: a breath and the last of a
 /// reverberation are that too. From [`BACK`] on, this is the voice; at 0 it is
-/// no more. Others are not lifted, and teach nothing.
+/// no more. In a pause the count sinks to [`BACK`], as somebody else may be the
+/// next to speak. What may be an echo counts for a pause, unless it is near.
+/// Others are not lifted, and teach nothing.
 const NEAR: f32 = 0.4;
+/// For the voice itself, 10 dB below its level is still near. People lean back
+/// or lower their voice, and the level, a mean over seconds, follows too late
+/// to know them by. So they may be 8 dB softer from one word to the next and
+/// keep their gain; somebody 14 dB below them does not get there often enough.
+const STILL_NEAR: f32 = 0.1;
 const FAINT: f32 = 0.01;
 const CREDIT: f32 = 60.0;
 const EARN: f32 = 3.0;
@@ -133,6 +140,10 @@ const CERTAIN: f32 = 0.9;
 const HOLD: f32 = 30.0;
 const FADE: f32 = 60.0;
 const WORTH: f32 = 8.0;
+/// How much of such a gain comes back per frame, so that it does not jump
+/// where a word has begun already. For that, the first tenth of a second of a
+/// word is half a dB softer.
+const OPENING: f32 = 0.2;
 /// Speech frames that the long-term spectrum is a mean of. The slow one is
 /// what the tone goes by. If the other one is this many dB away from it, the
 /// microphone has changed, and both start anew. With the same voice and
@@ -261,8 +272,9 @@ pub(crate) struct Voice {
     syllable: f32,
     hiss: f32,
     /// How many frames the voice will be remembered for, up to
-    /// `HOLD + FADE`.
+    /// `HOLD + FADE`, and how much of a gain above one applies.
     memory: f32,
+    open: f32,
     /// See [`CREDIT`]. How many frames of speech others have gone on for.
     credit: f32,
     present: bool,
@@ -304,6 +316,7 @@ impl Voice {
             syllable: 0.0,
             hiss: 0.0,
             memory: 0.0,
+            open: 0.0,
             credit: CREDIT,
             present: true,
             others: 0.0,
@@ -343,7 +356,8 @@ impl Voice {
     /// longer than one that has been heard for a moment.
     fn for_later(&mut self) {
         self.frames = self.frames.min(SHORTEST);
-        (self.syllable, self.hiss, self.memory) = (0.0, 0.0, 0.0);
+        (self.syllable, self.hiss) = (0.0, 0.0);
+        (self.memory, self.open) = (0.0, 0.0);
         (self.credit, self.present) = (CREDIT, true);
         (self.others, self.shouts, self.limit) = (0.0, 0.0, 1.0);
     }
@@ -408,8 +422,10 @@ impl Voice {
         let toned = self.tone.map(power);
         let now = self.total(&heard.voice, 0, &toned);
         let speaks = heard.speech > LIKELY;
-        if speaks {
-            self.credit += if now > NEAR * self.level {
+        let line = if self.present { STILL_NEAR } else { NEAR };
+        let near = now > line * self.level;
+        if speaks && (near || heard.own) {
+            self.credit += if near {
                 EARN
             } else if now > FAINT * self.level {
                 -1.0
@@ -418,6 +434,8 @@ impl Voice {
             };
             self.credit = self.credit.max(0.0).min(CREDIT);
             self.present = self.credit > if self.present { 0.0 } else { BACK };
+        } else if self.credit > BACK {
+            self.credit -= 1.0;
         }
         let speaks = speaks && self.present;
         let memory = self.memory + if speaks { WORTH } else { -1.0 };
@@ -451,6 +469,7 @@ impl Voice {
         } else {
             (self.memory / FADE).min(1.0)
         };
+        self.open = open.min(self.open + OPENING);
         for band in 0..BANDS {
             let mut gain = self.tone[band] + self.lift + self.syllable;
             if band >= HISS {
@@ -459,7 +478,7 @@ impl Voice {
                 gain += 0.5 * self.hiss;
             }
             if gain > 0.0 {
-                gain *= open;
+                gain *= self.open;
             }
             self.gains[band] = power(0.5 * self.amount * gain);
         }
@@ -888,6 +907,53 @@ mod tests {
         assert!((lift + 5.0).abs() < 3.0, "{lift}");
     }
 
+    /// Whoever leans back or lowers the voice is still the same, also if that
+    /// happens in a pause.
+    #[test]
+    fn a_voice_that_gets_softer_keeps_its_gain() {
+        for (softer, pause) in [(4.0, 0), (6.0, 0), (8.0, 0), (8.0, 100)] {
+            let mut speaker = Speaker::new(RATE, true);
+            speaker.level = -32.0;
+            speaker.speak(1500);
+            let lift = speaker.voice.lift;
+            speaker.pause(pause);
+            speaker.level -= softer;
+            speaker.speak(5);
+            for frame in 5..1000 {
+                speaker.speak(1);
+                let gain = speaker.gain();
+                assert!(gain > lift - 1.0, "-{softer} dB, frame {frame}: {gain}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gain_comes_and_goes_without_a_jump() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -38.0;
+        speaker.speak(1500);
+        let mut before = speaker.gain();
+        let mut follow = |speaks: bool, level: f32, end: f32| {
+            speaker.level = level;
+            for _ in 0..300 {
+                if speaks {
+                    speaker.speak(1);
+                } else {
+                    speaker.pause(1);
+                }
+                let gain = speaker.gain();
+                assert!((gain - before).abs() < 4.0, "{before} -> {gain}");
+                before = gain;
+            }
+            assert!((before - end).abs() < 3.5, "{before}, not {end}");
+        };
+        follow(false, -38.0, 0.0);
+        follow(true, -38.0, MOST_LIFT);
+        // Somebody at the back of the room.
+        follow(true, -58.0, 0.0);
+        follow(true, -38.0, MOST_LIFT);
+    }
+
     #[test]
     fn others_are_not_lifted_until_they_are_all_there_is() {
         let mut speaker = Speaker::new(RATE, true);
@@ -914,6 +980,24 @@ mod tests {
     }
 
     #[test]
+    fn others_who_begin_after_a_pause_are_found_out_sooner() {
+        let taken = [0, 100].map(|pause| {
+            let mut speaker = Speaker::new(RATE, true);
+            speaker.level = -35.0;
+            speaker.speak(1500);
+            speaker.pause(pause);
+            speaker.level = -50.0;
+            let frames = (0..500).take_while(|_| {
+                speaker.speak(1);
+                speaker.voice.present
+            });
+            frames.count()
+        });
+        println!("others are taken for the voice for {taken:?} frames");
+        assert!(taken[0] < 100 && taken[1] < 30, "{taken:?}");
+    }
+
+    #[test]
     fn others_in_a_noisy_room_take_longer() {
         let mut speaker = Speaker::new(RATE, true);
         speaker.level = -35.0;
@@ -935,6 +1019,20 @@ mod tests {
         speaker.speak(3000);
         assert_eq!(speaker.voice.level, level);
         assert_eq!(speaker.voice.long.bands, tone);
+    }
+
+    #[test]
+    fn whoever_answers_an_echo_has_the_gain_at_once() {
+        let mut speaker = Speaker::new(RATE, true);
+        speaker.level = -38.0;
+        speaker.speak(1500);
+        let lift = speaker.voice.lift;
+        (speaker.own, speaker.level) = (false, -53.0);
+        speaker.speak(500);
+        speaker.pause(100);
+        (speaker.own, speaker.level) = (true, -38.0);
+        speaker.speak(5);
+        assert!(speaker.gain() > lift - 1.0, "{} dB", speaker.gain());
     }
 
     #[test]

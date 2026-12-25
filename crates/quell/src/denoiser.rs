@@ -158,12 +158,13 @@ pub struct Config {
     /// The level is right after about three seconds of speech, the tone after
     /// about ten. Output comes no later than without this.
     ///
-    /// In a pause, nothing is lifted. Others in the room are lifted only if
-    /// they come close to the level of this voice, or if they talk for more
-    /// than some ten seconds while it is silent: then they cannot be told from
-    /// the same voice through a microphone that has become much quieter. So
-    /// call [`Denoiser::reset`] after a change of microphone, and it need not
-    /// wait for that.
+    /// In a pause, nothing is lifted. This voice may be 8 dB softer for a
+    /// while and is still lifted. Others in the room are lifted only if they
+    /// come close to that, or if they talk for more than some ten seconds
+    /// while it is silent: then they cannot be told from the same voice
+    /// through a microphone that has become much quieter. So call
+    /// [`Denoiser::reset`] after a change of microphone, and it need not wait
+    /// for that.
     ///
     /// This is made for one voice per stream. Several people at one
     /// microphone share one correction.
