@@ -37,6 +37,7 @@ pub fn all() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         set_limit,
         set_echo,
         set_voice,
+        set_only_mine,
         set_model,
         set_listening,
         trial_record,
@@ -168,6 +169,11 @@ fn set_echo(on: bool, quell: Quell) {
 #[tauri::command]
 fn set_voice(on: bool, quell: Quell) {
     quell.engine(|engine| engine.set_voice(on));
+}
+
+#[tauri::command]
+fn set_only_mine(on: bool, quell: Quell) {
+    quell.engine(|engine| engine.set_only_mine(on));
 }
 
 #[tauri::command]

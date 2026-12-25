@@ -471,6 +471,29 @@ fn the_echo_of_a_loudspeaker_is_removed() {
 }
 
 #[test]
+fn somebody_far_away_is_held_back_if_that_is_wanted() {
+    use quell::synth::rms;
+
+    let dir = Workspace::new("near");
+    let rate = 16000;
+    let mut rng = quell::synth::Rng::new(4);
+    let voice = quell::synth::speech_like(&mut rng, rate, 6 * rate as usize);
+    let sound: Vec<f32> = [0.5, 0.03]
+        .iter()
+        .flat_map(|gain| voice.iter().map(move |x| gain * x))
+        .collect();
+    let [both, plain, near] = ["both.wav", "plain.wav", "near.wav"].map(|name| dir.path(name));
+    let file = quell::wav::encode(quell::wav::WavSpec::float32(rate, 1), &sound).unwrap();
+    std::fs::write(&both, file).unwrap();
+    ok(&["denoise", "-q", &both, &plain]);
+    ok(&["denoise", "-q", "--only-near", &both, &near]);
+    let (plain, near) = (samples(&plain), samples(&near));
+    let (first, late) = (..6 * rate as usize, 7 * rate as usize..);
+    assert!(rms(&near[first]) > 0.95 * rms(&plain[first]));
+    assert!(rms(&near[late.clone()]) < 0.3 * rms(&plain[late]));
+}
+
+#[test]
 fn a_quiet_voice_becomes_louder_in_files_and_pipes() {
     use quell::synth::rms;
 

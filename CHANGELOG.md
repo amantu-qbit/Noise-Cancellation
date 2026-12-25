@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.0 (unreleased)
+
+- **Only my voice**, a new switch for a room with other people, a television or music. Quell goes silent
+  while nothing but voices much softer than yours can be heard. It is off at first, and works best with
+  the microphone close to you. Somebody right beside you is still heard, and so is everybody while you
+  talk yourself. It is `--only-near` on the command line, `only_near` on the server and in the Rust
+  library, and `quell_set_only_near` in the C library.
+- *Hear the difference*: right after a change of what is taken out, on a computer that stood still for a
+  moment, the sound after could be a hundredth of a second out of step with the sound before.
+
 ## 0.2.2 (25 December 2026)
 
 - **Your voice stays whole when you wear headphones.** While others talked, the echo removal took

@@ -135,6 +135,30 @@ const HISS: usize = 12;
 const SHARP: f32 = -9.0;
 const MOST_HISS: f32 = 8.0;
 
+/// If only the voice at the microphone is wanted, everything else is turned
+/// down while nothing comes within 7 dB of its level, by [`CLOSING`] per frame
+/// down to [`CLOSED`]. Speech goes up and down, so one waits for so many
+/// frames first.
+const CLOSE_BY: f32 = 0.2;
+const LINGER: f32 = 50.0;
+const CLOSING: f32 = 0.75;
+const CLOSED: f32 = 0.001;
+/// A word may begin softly, and nobody can tell yet whose it is. So the first
+/// frames of a sound after a pause of [`PAUSE`] frames are let through. What
+/// is 45 dB below the voice is a pause.
+const DOUBTFUL: f32 = 15.0;
+/// If that was not the voice, the next sounds that begin get only so much of
+/// this, until the voice is back.
+const MISTRUST: f32 = 0.3;
+const PAUSE: f32 = 30.0;
+const SILENT: f32 = 3e-5;
+/// Before so many frames of speech, the level is not known, and all is let
+/// through.
+const ACQUAINTED: f32 = 50.0;
+/// Then the voice is not thought to have become quieter before others have
+/// gone on for this many times as long.
+const STUBBORN: f32 = 3.0;
+
 /// Probability of speech from which a gain above one applies, and from which
 /// on a frame teaches something about the voice.
 const LIKELY: f32 = 0.5;
@@ -290,6 +314,17 @@ pub(crate) struct Voice {
     shouts: f32,
     gains: Bands,
 
+    /// Whether only the voice at the microphone is wanted, and how much of
+    /// everything is let through for that.
+    only_near: bool,
+    door: f32,
+    /// For how many frames it stays open yet, because of the voice or because
+    /// a sound has just begun, and for how many there has been a pause.
+    linger: f32,
+    doubtful: f32,
+    doubt: f32,
+    pause: f32,
+
     /// The gain of the limiter, and the lowest that the last frame needed.
     limit: f32,
     needed: f32,
@@ -332,6 +367,12 @@ impl Voice {
             others: 0.0,
             shouts: 0.0,
             gains: [1.0; BANDS],
+            only_near: false,
+            door: 1.0,
+            linger: 0.0,
+            doubtful: 0.0,
+            doubt: 1.0,
+            pause: PAUSE,
             limit: 1.0,
             needed: 1.0,
         }
@@ -339,6 +380,10 @@ impl Voice {
 
     pub(crate) fn turn(&mut self, on: bool) {
         self.on = on;
+    }
+
+    pub(crate) fn only_near(&mut self, on: bool) {
+        self.only_near = on;
     }
 
     pub(crate) fn hold_ceiling(&mut self, on: bool) {
@@ -350,18 +395,24 @@ impl Voice {
     /// away.
     #[inline(always)]
     pub(crate) fn active(&self) -> bool {
+        self.improves() || self.only_near || self.door < 1.0
+    }
+
+    #[inline(always)]
+    fn improves(&self) -> bool {
         self.on || self.amount > 0.0
     }
 
     #[inline(always)]
     pub(crate) fn limits(&self) -> bool {
-        self.active() || self.ceiling || self.limit < 1.0
+        self.improves() || self.ceiling || self.limit < 1.0
     }
 
     /// Forget the voice.
     pub(crate) fn reset(&mut self, plan: &Plan) {
         *self = Self {
             ceiling: self.ceiling,
+            only_near: self.only_near,
             ..Self::new(plan, self.on, self.most_lift == MOST_LIFT)
         };
     }
@@ -372,6 +423,7 @@ impl Voice {
         *self = Self {
             on: self.on,
             ceiling: self.ceiling,
+            only_near: self.only_near,
             most_lift: self.most_lift,
             ..known.clone()
         };
@@ -386,6 +438,8 @@ impl Voice {
         (self.credit, self.present) = (CREDIT, true);
         (self.others, self.shouts) = (0.0, 0.0);
         (self.limit, self.needed) = (1.0, 1.0);
+        (self.door, self.linger) = (1.0, 0.0);
+        (self.doubtful, self.doubt, self.pause) = (0.0, 1.0, PAUSE);
     }
 
     /// Go straight to what has been learned, where nothing has been heard yet
@@ -514,6 +568,45 @@ impl Voice {
             }
             self.gains[band] = power(0.5 * self.amount * gain);
         }
+        self.tend(now);
+        if self.door < 1.0 {
+            for gain in &mut self.gains {
+                *gain *= self.door;
+            }
+        }
+    }
+
+    /// Open or close the door for a frame with the power `now`.
+    #[inline(always)]
+    fn tend(&mut self, now: f32) {
+        let near = now > CLOSE_BY * self.level;
+        let sounds = now > SILENT * self.level;
+        if near {
+            (self.linger, self.doubt) = (LINGER, 1.0);
+        } else {
+            self.linger = (self.linger - 1.0).max(0.0);
+        }
+        if sounds {
+            if self.pause >= PAUSE {
+                self.doubtful = DOUBTFUL;
+            } else if self.doubtful > 0.0 {
+                self.doubtful -= 1.0;
+                if self.doubtful == 0.0 && self.linger == 0.0 {
+                    self.doubt = MISTRUST;
+                }
+            }
+            self.pause = 0.0;
+        } else {
+            self.pause = (self.pause + 1.0).min(PAUSE);
+        }
+        let open = if !self.only_near || self.frames < ACQUAINTED || self.linger > 0.0 {
+            1.0
+        } else if sounds && self.doubtful > 0.0 {
+            self.doubt
+        } else {
+            CLOSED
+        };
+        self.door = open.max(CLOSING * self.door);
     }
 
     /// Learn from a frame of speech with the power `now`: by the voice, or by
@@ -523,7 +616,8 @@ impl Voice {
         if !self.present {
             let noise = self.total(&self.noise.bands, MIDDLE.start, &[1.0; BANDS]);
             self.others += if now > CLEAR * noise { 1.0 } else { 0.25 };
-            if self.others < self.frames.max(SHORTEST) {
+            let patience = if self.only_near { STUBBORN } else { 1.0 };
+            if self.others < patience * self.frames.max(SHORTEST) {
                 return;
             }
             (self.soon, self.long) = (Mean::NEW, Mean::NEW);

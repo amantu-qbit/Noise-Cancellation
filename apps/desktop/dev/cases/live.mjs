@@ -118,6 +118,7 @@ const cases = {
       choose_output: [(tab) => tab.selectOption("#output", "out-2"), (tab) => tab.inputValue("#output"), ""],
       set_echo: [(tab) => tab.click("#echo"), (tab) => tab.isChecked("#echo"), true],
       set_voice: [(tab) => tab.click("#voice"), (tab) => tab.isChecked("#voice"), true],
+      set_only_mine: [(tab) => tab.click("#only-mine"), (tab) => tab.isChecked("#only-mine"), false],
       set_every_app: [(tab) => tab.click("#every"), (tab) => tab.isChecked("#every"), true],
       set_listening: [(tab) => tab.click("#listening"), (tab) => tab.isChecked("#listening"), false],
       set_limit: [(tab) => tab.press("#staff [role=slider]", "PageDown"), (tab) => tab.getAttribute("#staff [role=slider]", "aria-valuenow"), "60"],

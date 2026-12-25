@@ -420,7 +420,7 @@ impl StreamDenoiser {
 /// Suppression of the noise in each channel of interleaved audio.
 ///
 /// The channels do not know of each other, with one exception. With
-/// [`Config::voice_enhancement`] they are taken for one voice recorded with
+/// [`Config::voice_enhancement`] or [`Config::only_near`] they are taken for one voice recorded with
 /// several microphones: all get the same gains at the same time, so that
 /// nobody moves between left and right. The channel that is loudest at the
 /// moment decides. Where every channel holds a voice of its own, as in many
@@ -459,7 +459,7 @@ impl MultiChannelDenoiser {
                 "channel count must be between 1 and 64",
             ));
         }
-        let linked = config.voice_enhancement && channels > 1;
+        let linked = (config.voice_enhancement || config.only_near) && channels > 1;
         let mut channels = (0..channels)
             .map(|_| StreamDenoiser::new(config.clone(), alignment))
             .collect::<Result<Vec<_>, _>>()?;

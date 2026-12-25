@@ -156,6 +156,13 @@ noise out, and what is right of it goes to the others.
   close or lean back. The loudness is right after a few seconds of talking, the
   rest after about ten. A good microphone is left almost as it is. This is
   meant for one person at one microphone, not for music.
+- **Only my voice** is for a room with other people, a television or music. It
+  is off at first. Quell learns how loud you are, and goes silent when nothing
+  but voices that are much softer than yours can be heard. That works best with
+  the microphone close to you, as on a headset. Somebody right beside you is
+  still heard, and so is everybody while you talk yourself. If you whisper all
+  of a sudden, you are cut off, and a word that begins very softly may lose a
+  little of its beginning. *Files* are cleaned without it.
 - **Use Quell in every app** makes the Quell microphone the default one of your
   computer while Quell runs. Switch it off if you would rather pick it in each
   app by hand. If another program insists on a microphone of its own, Quell
@@ -179,7 +186,7 @@ settings, does without it: fans, hiss and traffic go, sudden noises stay, and
 the computer has less to do.
 
 It does not take out other people who talk near you. To Quell that is a voice
-like yours.
+like yours. If they are farther away than you, switch on *Only my voice*.
 
 ## Recordings
 

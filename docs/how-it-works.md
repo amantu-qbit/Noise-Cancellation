@@ -110,6 +110,14 @@ spectrum that is there already, by one factor for each of 16 bands:
 - **A ceiling.** Nothing leaves louder than -1 dBFS. Neighbouring frames
   overlap, so Quell sees a peak coming and need not clip it.
 
+It can also hold back everybody but the voice at the microphone. For this it
+compares each frame with the loudness that it has learned. While nothing comes
+within 7 dB of that for half a second, it closes. A word may begin softly, so
+the first 150 ms of a sound after a pause pass, unless the last such sound
+turned out to be somebody else. This is a rule, not a network, and it knows
+nothing but loudness: who is as loud as the person passes, and nobody is taken
+out while the person speaks.
+
 ## Why it takes so little
 
 - **The network was shaped by what it costs.** It is little more than a handful

@@ -39,6 +39,7 @@ let isByHand = false; // the person has
 onChoice(byId("power"), (on) => ask("set_live", { on }));
 byId("echo").addEventListener("change", ({ target }) => ask("set_echo", { on: target.checked }));
 byId("voice").addEventListener("change", ({ target }) => ask("set_voice", { on: target.checked }));
+byId("only-mine").addEventListener("change", ({ target }) => ask("set_only_mine", { on: target.checked }));
 byId("every").addEventListener("change", ({ target }) => {
   isByHand = !target.checked;
   ask("set_every_app", { on: target.checked });
@@ -147,6 +148,7 @@ function showDevices() {
   const possible = isHearing(state) || (live.on && !live.error);
   byId("echo").checked = live.echo;
   byId("voice").checked = live.voice;
+  byId("only-mine").checked = live.only_mine;
   byId("listening").checked = live.listening;
   byId("listening").disabled = !possible;
   write(byId("listening-hint"), possible ? "Put on headphones first" : "When Quell hears you");

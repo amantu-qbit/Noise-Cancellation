@@ -418,7 +418,8 @@ impl Controller {
         if let Some((ticket, lost)) = self.open(|c| &mut c.input, input, now) {
             let (sound, id) = (self.sound.clone(), self.input.device());
             let live = &self.state.live;
-            let (method, amounts) = (self.method(), (live.limit_db, live.voice));
+            let amounts = (live.limit_db, live.voice, live.only_mine);
+            let method = self.method();
             let voices = self.voices.clone();
             self.spawn(
                 |c| &mut c.input,
@@ -493,6 +494,7 @@ impl Controller {
         input.worker.tidy();
         input.worker.set_limit(self.state.live.limit_db);
         input.worker.set_voice(self.state.live.voice);
+        input.worker.set_only_mine(self.state.live.only_mine);
         input.worker.set_raw(!live);
         input.worker.set_overheard(overheard);
         input.worker.set_watched(watched);
@@ -789,6 +791,11 @@ impl Controller {
     pub fn set_voice(&mut self, on: bool) {
         self.complaint = None;
         self.state.live.voice = on;
+    }
+
+    pub fn set_only_mine(&mut self, on: bool) {
+        self.complaint = None;
+        self.state.live.only_mine = on;
     }
 
     pub fn set_every_app(&mut self, on: bool) {

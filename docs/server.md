@@ -32,6 +32,7 @@ ws://host:8080/v1/stream?sample_rate=16000
 | `model` | `neural` | `neural` or `statistical` |
 | `attenuation_db` | `60` | Most that noise is turned down, 0 to 100; with the statistical model the default is 24 |
 | `voice` | `false` | Even out the tone and the loudness of the voice |
+| `only_near` | `false` | Silent while nothing but voices much softer than the one at the microphone can be heard |
 | `high_pass` | `true` | Cut rumble below 50 Hz |
 | `vad` | `0` | Send a speech-probability event per this many ms of audio, at least 10 |
 | `api_key` |  | For clients that cannot set headers |
@@ -82,8 +83,8 @@ The body is a WAV file, or raw PCM with `sample_rate`, `channels` and `format`
 in the query. The reply has the same sample rate, channels and duration. Raw
 PCM comes back in the format it was sent in, and a WAV file in its own where
 that can be written (8-bit, A-law and mu-law files come back as 16-bit PCM,
-64-bit float as 32-bit float). `model`, `attenuation_db`, `voice`, `high_pass`
-and `echo` work as above.
+64-bit float as 32-bit float). `model`, `attenuation_db`, `voice`, `only_near`,
+`high_pass` and `echo` work as above.
 
 The reply is produced while the upload is still arriving, so memory does not
 grow with the length of the recording. A client therefore has to read while it

@@ -76,6 +76,10 @@ that out: boom, mud and a sharp s go, and the loudness is brought to -20 dBFS
 while somebody speaks. That is meant for one person at one microphone. `stream`
 and `bench` take it as well.
 
+`--only-near` lets only the voice at the microphone through: the output goes
+silent while nothing but much softer voices can be heard. Do not use it where
+several people matter, as in a recording of a meeting.
+
 ## Less work, or less change
 
 `--model statistical` takes out steady noise only, such as fans and hiss, for a

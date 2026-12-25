@@ -120,6 +120,8 @@ pub struct EngineParams {
     pub echo: bool,
     /// Make the voice sound better, in all channels alike.
     pub voice: bool,
+    /// Let only the voice at the microphone through.
+    pub only_near: bool,
 }
 
 impl EngineParams {
@@ -140,12 +142,14 @@ impl EngineParams {
         let high_pass = query.flag(&["high_pass"])?.unwrap_or(true);
         let echo = query.flag(&["echo"])?.unwrap_or(false);
         let voice = query.flag(&["voice"])?.unwrap_or(false);
+        let only_near = query.flag(&["only_near"])?.unwrap_or(false);
         Ok(Self {
             model,
             attenuation_db,
             high_pass,
             echo,
             voice,
+            only_near,
         })
     }
 
@@ -172,7 +176,8 @@ impl EngineParams {
             .model(self.model)
             .attenuation_limit_db(self.attenuation_db)
             .high_pass(self.high_pass)
-            .voice_enhancement(self.voice);
+            .voice_enhancement(self.voice)
+            .only_near(self.only_near);
         if self.echo {
             MultiChannelDenoiser::with_loudspeaker(config, channels, alignment)
         } else {
@@ -437,6 +442,7 @@ mod tests {
         assert!(p.engine.high_pass);
         assert!(!p.engine.echo);
         assert!(!p.engine.voice);
+        assert!(!p.engine.only_near);
         assert_eq!(p.vad_frames, 0);
 
         let query = "sample_rate=16000&model=statistical";
@@ -464,6 +470,8 @@ mod tests {
         assert!(p.engine.echo);
         let p = StreamParams::parse(Some("sample_rate=16000&voice=true"), &limits()).unwrap();
         assert!(p.engine.voice);
+        let p = StreamParams::parse(Some("sample_rate=16000&only_near=1"), &limits()).unwrap();
+        assert!(p.engine.only_near);
 
         let code = |q: &str| StreamParams::parse(Some(q), &limits()).unwrap_err().code;
         assert_eq!(code("sample_rate=16000&echo=true"), "bad_channels");

@@ -152,6 +152,9 @@ int main(void) {
         }
     }
     CHECK(quell_set_voice_enhancement(denoiser, 0) == QUELL_OK);
+    CHECK(quell_set_only_near(denoiser, 1) == QUELL_OK);
+    CHECK(quell_set_only_near(NULL, 1) == QUELL_ERROR_NULL);
+    CHECK(quell_set_only_near(denoiser, 0) == QUELL_OK);
 
     quell_destroy(denoiser);
     quell_destroy(NULL);

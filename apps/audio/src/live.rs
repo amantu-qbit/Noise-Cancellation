@@ -8,7 +8,7 @@ use crate::slot::Moving;
 use crate::sound::{capture, odd, Alarm, Begin, Lost, Sound, Source, Stream, Supply, Voice};
 use crate::state::{Model, Problem};
 use crate::timeline::Progress;
-use crate::work::{engine_rate, Echo, Known, Outlet, Part, Speakers, Worker, HANDOVER};
+use crate::work::{engine_rate, Echo, Known, Outlet, Part, Recorder, Speakers, Worker};
 use quell::LearnedVoice;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -51,7 +51,7 @@ impl Input {
         sound: &dyn Sound,
         id: String,
         method: (Model, bool),
-        (limit_db, voice): (f32, bool),
+        (limit_db, voice, only_mine): (f32, bool, bool),
         voices: Voices,
         lost: Lost,
     ) -> Result<Self, Problem> {
@@ -84,7 +84,7 @@ impl Input {
             method,
             latency: cleaner.latency(),
             settled: clock::now() + SETTLE,
-            worker: Worker::start(recorded, alarm, cleaner, (limit_db, voice), end),
+            worker: Worker::start(recorded, alarm, cleaner, (limit_db, voice, only_mine), end),
             outlets: [false; 2],
             speakers: false,
             recorder: false,
@@ -96,7 +96,6 @@ impl Input {
         self.method = method;
         if let Ok(cleaner) = Cleaner::new(self.rate, method.0, limit_db, method.1) {
             self.latency = cleaner.latency();
-            self.settled = clock::now() + HANDOVER;
             self.worker.give(Part::Cleaner(Some(Box::new(cleaner))));
         }
     }
@@ -137,7 +136,11 @@ impl Input {
     /// Record the sound before and after, side by side.
     pub fn record(&mut self) -> Reader {
         let (writer, reader) = crate::ring::ring(self.rate as usize, 2);
-        self.worker.give(Part::Recorder(Some(Box::new(writer))));
+        let recorder = Recorder {
+            ring: writer,
+            waits: true,
+        };
+        self.worker.give(Part::Recorder(Some(Box::new(recorder))));
         self.recorder = true;
         reader
     }

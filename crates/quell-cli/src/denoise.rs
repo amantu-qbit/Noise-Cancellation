@@ -34,6 +34,9 @@ Options:
       --voice               Make the voice sound better, whatever microphone it
                             comes through: natural tone, even level, no sharp
                             s, no sample above -1 dBFS
+      --only-near           Let only the voice at the microphone through: go
+                            silent while nobody but others, much softer
+                            than it, can be heard
       --prime <seconds>     Learn the noise from this much of the opening
                             before cleaning it [default: 3 for a file, 0 for
                             standard input]
@@ -50,7 +53,7 @@ speech in the very first second is kept as well. Output then starts only
 after that much input has arrived, which is why a pipe is not primed unless
 asked.
 
-With '--voice', all channels get the same gains at the same time, so that
+With '--voice' or '--only-near', all channels get the same gains at the same time, so that
 nobody moves in a stereo recording. Where each channel holds another voice,
 clean them one by one instead.
 
@@ -77,6 +80,8 @@ pub struct EngineOptions {
     pub echo: bool,
     /// Whether to improve the voice.
     pub voice: bool,
+    /// Whether only the voice at the microphone is wanted.
+    pub only_near: bool,
 }
 
 impl Default for EngineOptions {
@@ -87,6 +92,7 @@ impl Default for EngineOptions {
             high_pass: true,
             echo: false,
             voice: false,
+            only_near: false,
         }
     }
 }
@@ -99,6 +105,7 @@ impl EngineOptions {
             "-a" | "--attenuation" => self.attenuation_db = Some(args.parse(arg)?),
             "--no-high-pass" => self.high_pass = false,
             "--voice" => self.voice = true,
+            "--only-near" => self.only_near = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -112,6 +119,7 @@ impl EngineOptions {
             high_pass: self.high_pass,
             echo_cancellation: self.echo,
             voice_enhancement: self.voice,
+            only_near: self.only_near,
         }
     }
 
