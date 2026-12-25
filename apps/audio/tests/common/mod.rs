@@ -354,15 +354,20 @@ fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &s
     // again when a busy computer loses some of the sound, so it is given time for that.
     let begun = Instant::now();
     let last = |heard: &Heard| rms(&heard.samples[heard.samples.len() - 6 * RATE..]);
-    let gone = || {
-        let [before, after] = others.each_ref().map(|other| other.heard());
+    let gone = |heard: &[Heard; 2]| {
+        let [before, after] = heard;
         before.samples.len().min(after.samples.len()) > 14 * RATE
-            && last(&after) < 0.03 * last(&before)
+            && last(after) < 0.03 * last(before)
     };
-    while !gone() && begun.elapsed() < Duration::from_secs(40) {
+    // What is looked at below is what has been found good here. A moment later the computer may lose
+    // some of the sound again, and then the echo is back until the canceller has found it anew.
+    let heard = loop {
+        let heard = others.each_ref().map(|other| other.heard());
+        if gone(&heard) || begun.elapsed() > Duration::from_secs(40) {
+            break heard;
+        }
         thread::sleep(Duration::from_millis(500));
-    }
-    let heard = others.map(|other| other.heard());
+    };
     #[cfg(target_os = "linux")]
     let fair = true;
     // If something is wrong, this says where to look.
