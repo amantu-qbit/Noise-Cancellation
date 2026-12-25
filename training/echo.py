@@ -6,6 +6,7 @@ as it does in the engine: the same code, called through ctypes.
 """
 
 import ctypes
+import os
 import pathlib
 import subprocess
 
@@ -21,7 +22,8 @@ LEAD = 8
 
 
 def _load():
-    folder = pathlib.Path(__file__).with_name("canceller")
+    # That of another version of the engine, if somebody wants it.
+    folder = pathlib.Path(os.environ.get("QUELL_CANCELLER") or pathlib.Path(__file__).with_name("canceller"))
     subprocess.run(["cargo", "build", "--release", "--quiet", "--manifest-path", folder / "Cargo.toml",
                     "--target-dir", folder / "target"], check=True)
     built = folder / "target/release"
@@ -265,7 +267,7 @@ class Echo:
         played = loud(self.content(random, lead + length), random.uniform(-42, -12))
         # What the canceller has heard before is like what comes after.
         heard = np.tile(noisy, 1 + -(-lead // length))[-lead - length:]
-        if random.random() > 0.08:  # else somebody wears headphones
+        if random.random() > (0.33 if self.mixer.hard else 0.08):  # else somebody wears headphones
             echo = self.through(random, played, length)
             usual = level(speech) if speech.any() else 0
             if usual > 0:
@@ -279,6 +281,8 @@ class Echo:
             if random.random() < 0.1:  # a codec on the way back
                 echo = self.coded(random, echo)
             heard = heard + echo
+        elif self.mixer.hard:
+            self.mixer.hard_of_example = True
         if random.random() < 0.15:  # the microphone sets its own level
             points = np.cumsum(random.normal(size=len(heard) // rate + 2)) * random.uniform(0.3, 2)
             gain = 10 ** (np.interp(np.arange(len(heard)) / rate, np.arange(len(points)), points) / 20)
