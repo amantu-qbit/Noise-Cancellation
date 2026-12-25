@@ -203,7 +203,7 @@ of MP4 and MKV videos, and saves WAV.
 ## What it costs
 
 - **Time.** The others hear you a little later: by about 65 to 85 milliseconds
-  on Linux and macOS, and by about 155 on Windows, some 100 of which pass in
+  on Linux and macOS, and by about 165 on Windows, some 100 of which pass in
   VB-CABLE. Up to 50 more come on top if that is what it takes to catch the
   echo of your loudspeakers, and on Linux up to 50 if the computer is so busy
   that your voice would have holes otherwise.
