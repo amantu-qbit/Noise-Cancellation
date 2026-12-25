@@ -18,7 +18,7 @@ recordings that its network has never heard. The short version:
 - **No listening test has been done.** PESQ, STOI and AECMOS predict what
   listeners would say, and only that.
 
-[Noise](#noise) · [Clean speech](#speech-that-is-clean-already) · [Echo](#echo)
+[Noise](#noise) · [Mouse clicks](#mouse-clicks) · [Clean speech](#speech-that-is-clean-already) · [Echo](#echo)
 · [What it does not do](#what-it-does-not-do) · [Try your
 own](#try-your-own-recordings)
 
@@ -100,6 +100,25 @@ packaged in [pyrnnoise](https://pypi.org/project/pyrnnoise/) 0.4.6, and timed
 in a build of its C sources with AVX2 and 8-bit weights, as its authors advise.
 The list of speech that RNNoise was trained on does not contain these speakers;
 which noise it was trained on is not known in detail.
+
+## Mouse clicks
+
+Whoever starts or stops a recording in a browser clicks, and
+[Common Voice](https://commonvoice.mozilla.org) has thousands of such
+recordings, each made with somebody's own mouse and microphone. 694 clicks of
+504 people in its English test set are more than 0.2 seconds away from any word.
+This is how many of them are left after Quell, measured by their loudest 5 ms
+against the voice of the same person:
+
+|                              | Above -35 dB | Above -25 dB | Above -25 dB among the 120 loudest |
+| ---------------------------- | ------------ | ------------ | ---------------------------------- |
+| Version 0.3.0                | 31 %         | 11.2 %       | 23 %                               |
+| Now                          | **17 %**     | **7.6 %**    | **14 %**                           |
+| Version 0.3.0, echo removal  | 28 %         | 10.4 %       | 26 %                               |
+| Now, echo removal            | **16 %**     | **6.6 %**    | **17 %**                           |
+
+What is above -35 dB can be heard in a quiet room, and what is above -25 dB
+is hard to miss. The network of the training code was measured here, at 16 kHz.
 
 ## Speech that is clean already
 
@@ -238,8 +257,12 @@ nothing.
   the beginnings of words.
 - The network looks at 8 kHz of bandwidth. Above that, noise is only turned
   down in eight wide bands, which is coarser.
-- It was trained on English, Spanish, Mandarin and German. Other languages
-  should work, since it does not know words, but have not been measured.
+- It was trained on 36 languages, but on most of them only a little, and has
+  been measured on five: English, Zulu, Georgian, Spanish and Mandarin. In all
+  of them a soft first sound of a word after a pause can still get lost.
+- Not every mouse click goes, see [Mouse clicks](#mouse-clicks). A click and a p,
+  t or k at the beginning of a word are alike for the first hundredths of a
+  second.
 - A sound that is close to a voice, singing for example, may be kept or chopped
   up.
 - Both models need a moment to settle in a live stream: if someone is already

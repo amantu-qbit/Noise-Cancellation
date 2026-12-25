@@ -1,5 +1,17 @@
 # Changes
 
+## Unreleased
+
+- **Fewer mouse clicks get through.** The neural network is twice as deep and newly trained. In
+  recordings of 504 people who clicked with their own mice, 6.6 % of the clicks between words are still
+  clearly heard with echo removal, instead of 10.4 %, and 7.6 % instead of 11.2 % without it. Loud ones
+  still come through at times: about one in six of the loudest.
+- High voices, such as those of children, lose much less, and so do soft consonants in languages other
+  than English. Less is left of fans, and without echo removal of music and barking as well.
+- After a bump against the microphone a very quiet voice is back sooner.
+- The network takes about half again as much time. In the app that is still about 1 % of one processor
+  core or less. A server carries fewer streams with it, and each needs 16 KiB more memory.
+
 ## 0.3.0 (25 December 2026)
 
 - **Only my voice**, a new switch for a room with other people, a television or music. Quell goes silent
