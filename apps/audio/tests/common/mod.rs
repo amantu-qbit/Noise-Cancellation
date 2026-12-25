@@ -316,8 +316,9 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
 }
 
 /// Try that, and return whether it was a fair trial. On a busy computer one of the players may fall
-/// so far behind the other that the echo comes before its sound, which it does in no room. And at
-/// times a Mac says that the loudspeakers play nothing at all, to us as well as to Quell.
+/// so far behind the other that the echo comes before its sound, which it does in no room. And a Mac
+/// that was held up may hand out silence from then on instead of what the loudspeakers play, to us
+/// as well as to Quell.
 fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) -> bool {
     let voice = speech_like(&mut Rng::new(11), RATE as u32, 11 * RATE);
     let mut players = vec![Player::start(loudspeakers, voice.clone())];
@@ -356,10 +357,20 @@ fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &s
             played.pace(),
             echo.pace()
         );
-        if rms(&played.samples) < 1e-6 {
-            println!("the loudspeakers are silent for whoever records them");
+        // The voice never pauses for as long as that.
+        let silent = |second: &[f32]| rms(second) < 1e-6;
+        if played.samples.rchunks(RATE).take(6).any(silent) {
+            let again = Listener::to_output(loudspeakers, clock);
+            thread::sleep(Duration::from_secs(2));
+            println!(
+                "whoever records the loudspeakers hears silence, and whoever begins now {}; \
+                 the player was asked for sound {:.2} s ago",
+                rms(&again.heard().samples),
+                players[0].asked().elapsed().as_secs_f64()
+            );
             fair = false;
-        } else if played.samples.len() > 8 * RATE {
+        }
+        if played.samples.len() > 8 * RATE {
             echo.begun += 0.1;
             let late = delay(&played, &echo) - 0.1;
             println!("the echo comes {:.0} ms after the sound", 1e3 * late);
