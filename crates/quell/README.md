@@ -14,7 +14,7 @@ denoiser.process_frame(&input, &mut output);
 ```
 
 - Any sample rate from 8 to 192 kHz that is a multiple of 100 Hz
-- Takes 20 µs for 10 ms of sound at 16 kHz and 24 µs at 48 kHz, on one core at
+- Takes 28 µs for 10 ms of sound at 16 kHz and 32 µs at 48 kHz, on one core at
   2.1 GHz
 - 20 ms of delay, or 10 ms with the model that removes steady noise only
 - Echo cancellation: tell it with `play` what the loudspeaker plays

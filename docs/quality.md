@@ -6,7 +6,7 @@ recordings that its network has never heard. The short version:
 - **Noise.** Next to RNNoise's current model, Quell's network keeps speech
   closer to the original on every kind of noise here. In PESQ it is ahead on
   the common benchmark, on everyday sounds and in murmur, and level on typing
-  and music, for about an eighth of the CPU time. RNNoise makes the pauses
+  and music, for about a sixth of the CPU time. RNNoise makes the pauses
   quieter still, by some 10 dB with typing, clatter and music.
 - **Echo.** Quell takes out more of it than WebRTC's AEC3 or SpeexDSP in every
   kind of call here, also where clocks drift, loudspeakers distort or delays
@@ -18,7 +18,7 @@ recordings that its network has never heard. The short version:
 - **No listening test has been done.** PESQ, STOI and AECMOS predict what
   listeners would say, and only that.
 
-[Noise](#noise) · [Clean speech](#speech-that-is-clean-already) · [Echo](#echo)
+[Noise](#noise) · [Mouse clicks](#mouse-clicks) · [Clean speech](#speech-that-is-clean-already) · [Echo](#echo)
 · [What it does not do](#what-it-does-not-do) · [Try your
 own](#try-your-own-recordings)
 
@@ -38,6 +38,14 @@ once, all of them by the same two speakers.
 The mixtures come from the same collections that Quell's network learned from.
 That suits it better than a program that was trained on something else, even
 with speakers and sounds kept apart.
+
+All tables here but the one on [mouse clicks](#mouse-clicks) show the network of
+version 0.3.0. The one that is in the engine now was compared with it on the
+common benchmark, at 16 kHz: PESQ is 2.39 instead of 2.38 and SI-SDR 16.5 dB
+instead of 16.1. With the 24 dB limit PESQ is a little worse, 2.52 instead of
+2.56, and SI-SDR better, 16.6 dB instead of 16.3. On the 69 [clean
+sentences](#speech-that-is-clean-already) PESQ is 3.92 instead of 3.89, and 4.16
+instead of 4.15 with the limit. The four mixtures were not repeated.
 
 Each program read the audio the way a live stream arrives, without learning the
 noise in advance. Delays were taken out, and the scores computed at 16 kHz.
@@ -90,9 +98,8 @@ to listen to, not easier to understand.
 | Quell, neural, 24 dB limit | 25               | 20     | 17              | 19     | 10     |
 
 On the machine of [these measurements](performance.md), a 48 kHz frame takes
-RNNoise's original model 49 µs, its 2024 model 197 µs, and Quell 24 µs with the
-network and 13 µs without. RNNoise had its turn on another day, when the
-machine was a little faster, which is to its advantage here.
+RNNoise's original model 49 µs, its 2024 model 197 µs, and Quell 32 µs with the
+network and 10 µs without. RNNoise had its turn on another day.
 
 RNNoise's original model was run as
 [nnnoiseless](https://crates.io/crates/nnnoiseless) 0.5.2, the 2024 model as
@@ -100,6 +107,25 @@ packaged in [pyrnnoise](https://pypi.org/project/pyrnnoise/) 0.4.6, and timed
 in a build of its C sources with AVX2 and 8-bit weights, as its authors advise.
 The list of speech that RNNoise was trained on does not contain these speakers;
 which noise it was trained on is not known in detail.
+
+## Mouse clicks
+
+Whoever starts or stops a recording in a browser clicks, and
+[Common Voice](https://commonvoice.mozilla.org) has thousands of such
+recordings, each made with somebody's own mouse and microphone. 694 clicks of
+504 people in its English test set are more than 0.2 seconds away from any word.
+This is how many of them are left after Quell, measured by their loudest 5 ms
+against the voice of the same person:
+
+|                              | Above -35 dB | Above -25 dB | Above -25 dB among the 120 loudest |
+| ---------------------------- | ------------ | ------------ | ---------------------------------- |
+| Version 0.3.0                | 31 %         | 11.2 %       | 23 %                               |
+| Now                          | **17 %**     | **7.6 %**    | **14 %**                           |
+| Version 0.3.0, echo removal  | 28 %         | 10.4 %       | 26 %                               |
+| Now, echo removal            | **16 %**     | **6.6 %**    | **17 %**                           |
+
+What is above -35 dB can be heard in a quiet room, and what is above -25 dB
+is hard to miss. The network of the training code was measured here, at 16 kHz.
 
 ## Speech that is clean already
 
@@ -124,6 +150,14 @@ is missing with any.
 ## Echo
 
 Measured on 600 simulated calls and on recordings of real devices.
+
+These tables, too, are of the network of version 0.3.0. With the one that is in
+the engine now, 396 recordings of [real devices](https://github.com/microsoft/AEC-Challenge)
+on which only the other side talks have an echo above -50 dBFS for 1.6 % of the
+time, as with the old one. On devices that nobody moves it is 1.6 % instead of
+1.4, and on others 1.6 % instead of 1.8. With an echo 10 dB louder than the
+voice, the voice breaks off clearly 38 times per minute of talking instead of
+32; with one as loud as the voice, about 4 times with either.
 
 A simulated call lasts 46 seconds. The far end talks alone for 12 seconds, then
 both for 12, then the person nearby for 10, then the far end again. All of it
@@ -238,8 +272,12 @@ nothing.
   the beginnings of words.
 - The network looks at 8 kHz of bandwidth. Above that, noise is only turned
   down in eight wide bands, which is coarser.
-- It was trained on English, Spanish, Mandarin and German. Other languages
-  should work, since it does not know words, but have not been measured.
+- It was trained on 36 languages, but on most of them only a little, and has
+  been measured on five: English, Zulu, Georgian, Spanish and Mandarin. In all
+  of them a soft first sound of a word after a pause can still get lost.
+- Not every mouse click goes, see [Mouse clicks](#mouse-clicks). A click and a p,
+  t or k at the beginning of a word are alike for the first hundredths of a
+  second.
 - A sound that is close to a voice, singing for example, may be kept or chopped
   up.
 - Both models need a moment to settle in a live stream: if someone is already

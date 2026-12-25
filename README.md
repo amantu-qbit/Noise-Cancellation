@@ -82,7 +82,7 @@ Measured next to widely used open-source programs, on recordings that Quell's ne
 | Listening quality, common benchmark (PESQ, 1 to 4.6) | **2.40** | 2.14 |
 | Listening quality while somebody types (PESQ) | 2.23 | 2.25 |
 | Voice above everything else that is left | **16 dB** | 12 dB |
-| CPU time per 10 ms of sound at 48 kHz | **24 µs** | 197 µs |
+| CPU time per 10 ms of sound at 48 kHz | **32 µs** | 197 µs |
 
 **Echo**
 
@@ -90,7 +90,7 @@ Measured next to widely used open-source programs, on recordings that Quell's ne
 | --- | ---: | ---: | ---: |
 | Echo made quieter by | **56 dB** | 42 dB | 33 dB |
 | Your words lost while both sides talk | 0.9 % | 20 % | **0.1 %** |
-| CPU time per 10 ms of sound at 16 kHz | 35 µs, noise included | 62 µs | 21 to 42 µs |
+| CPU time per 10 ms of sound at 16 kHz | 41 µs, noise included | 62 µs | 21 to 42 µs |
 
 [All results, including where others are better](docs/quality.md) · [How speed was measured](docs/performance.md)
 
@@ -103,10 +103,10 @@ The same engine runs in your program or on your server. It is written in Rust wi
 
 | | 8 kHz | 16 kHz | 48 kHz |
 | --- | ---: | ---: | ---: |
-| CPU time per 10 ms of sound | 19 µs | 20 µs | 24 µs |
-| … with echo cancellation | 30 µs | 35 µs | 45 µs |
-| Live streams per core | 450 | 420 | 340 |
-| Memory per stream | 19 KiB | 20 KiB | 25 KiB |
+| CPU time per 10 ms of sound | 28 µs | 28 µs | 32 µs |
+| … with echo cancellation | 37 µs | 41 µs | 49 µs |
+| Live streams per core | 300 | 290 | 260 |
+| Memory per stream | 35 KiB | 36 KiB | 41 KiB |
 
 <sub>One core of an Intel Xeon at 2.1 GHz, neural model. Streams per core are for the engine alone, without echo.</sub>
 

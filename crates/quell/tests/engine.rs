@@ -92,12 +92,16 @@ fn the_network_removes_typing_from_a_sentence() {
         let (before, after) = (snr_db(&clean, &noisy), snr_db(&clean, out));
         let quieter = quieter_in_pauses(&clean, &noisy, out);
         println!("{when}: SNR {before:.1} -> {after:.1} dB, pauses {quieter:.1} dB quieter");
+        // How exactly the voice under the typing comes back differs from sentence
+        // to sentence and from training to training, by some 3 dB in this one.
+        // Without the network it gains 1 dB, and the pauses 2 dB. They tell
+        // whether the typing is gone.
         assert!(
-            after > before + 9.0,
+            after > before + 7.5,
             "{when}: SNR {before:.1} -> {after:.1} dB"
         );
         assert!(
-            quieter > 25.0,
+            quieter > 32.0,
             "{when}: pauses only {quieter:.1} dB quieter"
         );
     }

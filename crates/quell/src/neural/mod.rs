@@ -23,7 +23,7 @@
 //! [`above`].
 //!
 //! All of it is a handful of matrix products over a few hundred kilobytes of
-//! weights, which every stream shares. A stream itself owns about 20 KiB.
+//! weights, which every stream shares. A stream itself owns about 36 KiB.
 //! `training/` in the repository holds the code that trained the weights.
 
 mod above;
@@ -47,7 +47,7 @@ const WIDTHS: [usize; BANDS] = [
 ];
 const BANDS: usize = 32;
 const DIM: usize = 32;
-const BLOCKS: usize = 4;
+const BLOCKS: usize = 8;
 const HIDDEN: usize = 32;
 /// Channels that share a pair of mixing matrices.
 const GROUP: usize = 16;
@@ -349,9 +349,7 @@ impl NeuralSuppressor {
             }
             // This is about the frame before, which a mean over seconds does
             // not mind.
-            if voice > 0.5 {
-                self.hold_level(loudness);
-            }
+            self.hold_level(loudness, voice > 0.5);
         }
 
         // Filter the frame before: tap 0 belongs to the frame just read.
@@ -437,17 +435,23 @@ impl NeuralSuppressor {
     }
 
     /// Bring the usual level back to a voice that it is far above, given the
-    /// loudness of a frame in which somebody speaks.
+    /// loudness of a frame and whether somebody speaks in it.
     ///
     /// A bump against the desk raises the level. A voice of the usual loudness
     /// gets it down again in a second or two. That of a very quiet microphone
     /// cannot, because its frames do not count, and most of it would be taken
-    /// for background from then on. The training code does not do this: where
-    /// it would make a difference, there is something louder than speech.
+    /// for background from then on. So the frames that do not count bring it back
+    /// as well, whether the network hears a voice in them or, because of that
+    /// level, does not. The training code does none of this: where it would make
+    /// a difference, there is something louder than speech.
     #[inline(always)]
-    fn hold_level(&mut self, loudness: f32) {
-        let (level, frames) = (&mut self.voice_level, &mut self.voice_frames);
-        average(level, frames, loudness, VOICE_RATE);
+    fn hold_level(&mut self, loudness: f32, spoken: bool) {
+        if spoken {
+            let (level, frames) = (&mut self.voice_level, &mut self.voice_frames);
+            average(level, frames, loudness, VOICE_RATE);
+        } else if loudness > QUIET {
+            return;
+        }
         let most = LEVEL_OVER_VOICE * self.voice_level;
         if self.voice_frames >= VOICE_KNOWN && self.level > most {
             self.level += (most - self.level) * LEVEL_RETURN;

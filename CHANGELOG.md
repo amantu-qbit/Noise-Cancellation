@@ -1,5 +1,22 @@
 # Changes
 
+## Unreleased
+
+- **Fewer mouse clicks get through.** The neural network is twice as deep and newly trained. In
+  recordings of 504 people who clicked with their own mice, 6.6 % of the clicks between words are still
+  clearly heard with echo removal, instead of 10.4 %, and 7.6 % instead of 11.2 % without it. Loud ones
+  still come through at times: about one in six of the loudest.
+- High voices, such as those of children, lose much less, and so do soft consonants in languages other
+  than English. Less is left of fans, and without echo removal of music and barking as well.
+- After a bump against the microphone a very quiet voice is back sooner.
+- The network takes about 60 % more time. In the app that is still less than 1 % of one processor core.
+- **Servers:** a core carries about a third fewer streams with the neural model, and each needs 16 KiB
+  more memory. So `quelld` accepts 130 streams per worker thread unless told otherwise, not 200, and 60
+  instead of 100 on processors without AVX2. `--max-streams` still sets any other number.
+- With noise removal limited to 24 dB, speech in noise scores slightly worse than before (PESQ 2.52
+  instead of 2.56). Next to loudspeakers whose echo is three times as strong as the voice, the voice
+  breaks off a little more often.
+
 ## 0.3.0 (25 December 2026)
 
 - **Only my voice**, a new switch for a room with other people, a television or music. Quell goes silent

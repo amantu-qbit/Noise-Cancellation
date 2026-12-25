@@ -109,10 +109,10 @@ def rule(net, mixed, hints):
 MIXER = None
 
 
-def start(folder, held_out, seconds):
+def start(folder, held_out, seconds, lone, strip, stops=0.0):
     global MIXER
     torch.set_num_threads(1)
-    MIXER = Mixer(folder, held_out, RATE, seconds)
+    MIXER = Mixer(folder, held_out, RATE, seconds, lone, strip, stops=stops, clear=stops > 0)
 
 
 def examples(seeds, share):
@@ -149,6 +149,11 @@ def main():
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--echo", type=float, default=0.0, help="how many of the scenes have a loudspeaker")
+    parser.add_argument("--lone", type=float, default=0.0,
+                        help="in how many of the scenes somebody clicks now and then")
+    parser.add_argument("--strip", action="store_true",
+                        help="count clicks of lips and mice in the clean recordings as noise")
+    parser.add_argument("--stops", type=float, default=0.0, help="how many clips get pauses before a p, t or k")
     options = parser.parse_args()
     net = load(options.checkpoint)
     torch.set_num_threads(2)
@@ -157,10 +162,12 @@ def main():
     spawn = multiprocessing.get_context("spawn")
 
     seeds = [[[8, i + k] for k in range(8)] for i in range(0, VALIDATION, 8)]
-    with spawn.Pool(options.workers, start, (options.store, True, SECONDS)) as pool:
-        held_out = {name: [tuple(map(torch.from_numpy, part)) for part in
-                           pool.starmap(examples, [(eight, share) for eight in seeds], chunksize=1)]
-                    for name, share in (("validation", 0), ("echo_validation", 1))}
+    held_out = {}
+    for lone in (0.0, 1.0):
+        with spawn.Pool(options.workers, start, (options.store, True, SECONDS, lone, True)) as pool:
+            for name, share in (("validation", 0), ("echo_validation", 1)):
+                parts = pool.starmap(examples, [(eight, share) for eight in seeds], chunksize=1)
+                held_out[("click_" if lone else "") + name] = [tuple(map(torch.from_numpy, part)) for part in parts]
 
     def validate(gains):
         with torch.no_grad():
@@ -178,7 +185,8 @@ def main():
     seeds = ([[3, scene, i] for i in range(options.batch)] for scene in range((options.steps + 1) // 2))
     carry, memory = net.nothing(options.batch), torch.zeros(options.batch, DIM)
     began, total = time.time(), 0.0
-    with spawn.Pool(options.workers, start, (options.store, False, 2 * SECONDS)) as pool:
+    with spawn.Pool(options.workers, start, (options.store, False, 2 * SECONDS, options.lone, options.strip,
+                                               options.stops)) as pool:
         halves = ((part, half) for part in ahead(pool, seeds, options.echo) for half in (0, 1))
         for step, (part, half) in enumerate(itertools.islice(halves, options.steps), 1):
             mixed, speech, hints, power = map(torch.from_numpy, part)
