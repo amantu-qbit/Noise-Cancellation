@@ -114,9 +114,9 @@ int quell_set_echo_cancellation(QuellDenoiser *denoiser, int on);
  * voice is lifted by 10 dB at the most, else by 18 dB. The level is right
  * after about three seconds of speech, the tone after about ten.
  *
- * In a pause, nothing is lifted. Others in the room are lifted only if they
- * come close to the level of this voice, or if they talk for more than some
- * ten seconds while it is silent.
+ * In a pause, nothing is lifted. This voice may be 8 dB softer for a while and
+ * is still lifted. Others in the room are lifted only if they come close to
+ * that, or if they talk for more than some ten seconds while it is silent.
  *
  * This adds no delay and may be changed at any time, on a real-time audio
  * thread as well: it fades in or out within 100 ms. quell_reset() forgets the

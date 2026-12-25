@@ -34,7 +34,8 @@ impl Canceller {
 
     /// Take the echo of 10 ms of `played` out of `heard`. `echo` and
     /// `reference` receive the power of the predicted echo and of what it
-    /// stems from in every bin up to 8 kHz.
+    /// stems from in every bin up to 8 kHz, or zeros as long as there seems
+    /// to be no echo: the engine does not tell the network about one then.
     pub fn process(
         &mut self,
         heard: &[f32],
@@ -48,6 +49,9 @@ impl Canceller {
         for task in [Task::Listen(played), Task::Cancel { heard, out, hints }] {
             self.inner
                 .process(task, &mut self.re, &mut self.im, &mut self.scratch);
+        }
+        if !self.inner.finds_echo() {
+            self.hints = Hints::NONE;
         }
         echo.copy_from_slice(&self.hints.echo[..BINS]);
         reference.copy_from_slice(&self.hints.played[..BINS]);

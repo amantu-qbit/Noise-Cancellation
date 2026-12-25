@@ -44,6 +44,12 @@ const COOKIE: usize = 256;
 /// Bytes that go to the server or come from it at a time, at the most.
 const ROOM: usize = 1 << 16;
 
+/// Blocks that an output is given at first: the device plays one while two wait.
+const BLOCKS: u32 = 3;
+/// The most that it gets on a computer that needs more. It may hold us up for 70 ms then, but all is
+/// heard 50 ms later than at first.
+const MOST: u32 = 8;
+
 /// A line to the server on which one question is asked at a time, or a stream runs.
 pub struct Connection {
     socket: BufReader<UnixStream>,
@@ -341,14 +347,16 @@ impl Connection {
     }
 
     /// Play to the sink with the name `sink`, at `full` volume or at the one that the server
-    /// remembers. `fill` writes the samples of every block, interleaved.
+    /// remembers. `fill` writes the samples of every block, interleaved, and returns whether anybody
+    /// hears them. It is told if there was a hole before them, because the device has run dry while
+    /// somebody listened.
     pub fn play(
         mut self,
         sink: &CStr,
         name: &CStr,
         full: bool,
         layout: Layout,
-        mut fill: impl FnMut(&mut [f32]) + Send + 'static,
+        fill: impl FnMut(&mut [f32], bool) -> bool + Send + 'static,
         ended: impl FnOnce(End) + Send + 'static,
     ) -> Result<Stream> {
         let command = Command::CreatePlaybackStream(protocol::PlaybackStreamParams {
@@ -356,10 +364,10 @@ impl Connection {
             channel_map: layout.channels,
             sink_name: Some(sink.into()),
             buffer_attr: protocol::stream::BufferAttr {
-                // The device plays one block while two wait. How servers share out what they are
-                // given depends on the least that they may ask for: if that were a whole block,
-                // PulseAudio would run the device in steps of half a millisecond.
-                target_length: layout.bytes(3 * layout.period),
+                // How servers share out what they are given depends on the least that they may ask
+                // for: if that were a whole block, PulseAudio would run the device in steps of half
+                // a millisecond.
+                target_length: layout.bytes(BLOCKS * layout.period),
                 minimum_request_length: layout.bytes(layout.period / 2),
                 // Start at once, and go on after a gap: what is late is worth nothing.
                 pre_buffering: 0,
@@ -372,37 +380,125 @@ impl Connection {
         });
         let reply: protocol::CreatePlaybackStreamReply = self.ask(command)?;
         let most = layout.room();
-        let mut samples = vec![0.0; most / 4];
-        let mut message = Vec::with_capacity(protocol::DESCRIPTOR_SIZE + most);
-        let mut answer = move |mut wanted: usize, socket: &mut UnixStream| -> Result<()> {
-            while wanted > 0 {
-                let samples = &mut samples[..wanted.min(most) / 4];
-                wanted -= wanted.min(most);
-                fill(samples);
-                message.clear();
-                let descriptor = protocol::Descriptor {
-                    length: 4 * samples.len() as u32,
-                    channel: reply.channel,
-                    offset: 0,
-                    flags: protocol::DescriptorFlags::empty(),
-                };
-                protocol::write_descriptor(&mut message, &descriptor)?;
-                message.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
-                socket.write_all(&message)?;
-            }
-            Ok(())
-        };
-        answer(reply.requested_bytes as usize, self.socket.get_mut())?;
-        run(
-            self,
-            name,
+        let mut playback = Playback {
+            fill,
             layout,
-            ended,
-            move |message, socket| match message {
-                Message::Request(bytes) => answer(bytes, socket),
-                Message::Sound(_) => Ok(()),
+            version: self.version,
+            channel: reply.channel,
+            wanted: reply.requested_bytes as usize,
+            queue: reply.buffer_attr.target_length as usize,
+            spare: MOST - BLOCKS,
+            silence: 0,
+            heard: false,
+            broke: false,
+            samples: vec![0.0; most / 4],
+            message: Vec::with_capacity(protocol::DESCRIPTOR_SIZE + most),
+        };
+        playback.answer(self.socket.get_mut())?;
+        let react =
+            move |message: Message, socket: &mut UnixStream| playback.react(message, socket);
+        run(self, name, layout, ended, react)
+    }
+}
+
+/// A stream that plays.
+///
+/// A busy computer holds up its thread, now and then for longer than the blocks last that wait for
+/// the device. Then the device runs dry, and a hole is heard. If more of them waited, all would be
+/// heard later. So there are few at first, and one more whenever they were not enough.
+struct Playback<F> {
+    fill: F,
+    layout: Layout,
+    version: u16,
+    /// The number of the stream.
+    channel: u32,
+    /// Bytes that the server wants now, and those that it wants to have waiting.
+    wanted: usize,
+    queue: usize,
+    /// Blocks by which the queue may still grow.
+    spare: u32,
+    /// Bytes of silence that go before the next sound, because the queue has grown.
+    silence: usize,
+    /// Whether anybody hears what was sent last, and whether there was a hole after it.
+    heard: bool,
+    broke: bool,
+    samples: Vec<f32>,
+    message: Vec<u8>,
+}
+
+impl<F: FnMut(&mut [f32], bool) -> bool> Playback<F> {
+    fn react(&mut self, message: Message, socket: &mut UnixStream) -> Result<()> {
+        match message {
+            Message::Request(bytes) => self.wanted += bytes,
+            Message::Queue(bytes) => self.queue = bytes,
+            Message::Underflow if self.heard => {
+                (self.heard, self.broke) = (false, true);
+                if self.spare > 0 {
+                    self.lengthen(socket)?;
+                }
+            }
+            // Nobody misses anything before the first sound or in a silence.
+            Message::Underflow | Message::Sound(_) => {}
+            Message::Last => self.answer(socket)?,
+        }
+        Ok(())
+    }
+
+    /// Have one more block wait for the device from now on.
+    fn lengthen(&mut self, socket: &mut UnixStream) -> Result<()> {
+        let block = self.layout.bytes(self.layout.period);
+        self.spare -= 1;
+        self.queue += block as usize;
+        // Nobody has a block of sound to spare, so it is one of silence. It comes first. That is
+        // where the hole has been, unless we were late by a hair and have just sent something.
+        self.silence += block as usize;
+        let change = protocol::SetPlaybackStreamBufferAttrParams {
+            index: self.channel,
+            buffer_attr: protocol::stream::BufferAttr {
+                target_length: self.queue as u32,
+                minimum_request_length: block,
+                pre_buffering: 0,
+                ..Default::default()
             },
-        )
+            // The device goes on in blocks of this length. If the server were to share out the
+            // rest once more, it would make them longer instead of having more of them wait.
+            adjust_latency: false,
+            early_requests: true,
+        };
+        let change = Command::SetPlaybackStreamBufferAttr(change);
+        self.message.clear();
+        // The answer says nothing new. If it is no, all stays as it is.
+        let length = protocol::encode_command_message(&mut self.message, 0, &change, self.version)?;
+        Ok(socket.write_all(&self.message[..length])?)
+    }
+
+    /// Send all that is wanted. Never allocates.
+    fn answer(&mut self, socket: &mut UnixStream) -> Result<()> {
+        while self.wanted > 0 {
+            let most = self.wanted.min(self.layout.room());
+            let silence = most.min(self.silence);
+            let part = if silence > 0 { silence } else { most };
+            self.wanted -= part;
+            self.silence -= silence;
+            let samples = &mut self.samples[..part / 4];
+            if silence > 0 {
+                samples.fill(0.0);
+            } else {
+                self.heard = (self.fill)(samples, std::mem::take(&mut self.broke));
+            }
+            self.message.clear();
+            let descriptor = protocol::Descriptor {
+                length: 4 * samples.len() as u32,
+                channel: self.channel,
+                offset: 0,
+                flags: protocol::DescriptorFlags::empty(),
+            };
+            protocol::write_descriptor(&mut self.message, &descriptor)?;
+            let bytes = samples.iter().flat_map(|sample| sample.to_le_bytes());
+            self.message.extend(bytes);
+            socket.write_all(&self.message)?;
+        }
+        Ok(())
     }
 }
 
@@ -411,6 +507,12 @@ enum Message<'a> {
     Sound(&'a [u8]),
     /// So many bytes are wanted.
     Request(usize),
+    /// So many bytes are to wait for the device from now on.
+    Queue(usize),
+    /// Nothing waits any more, and the device has run dry.
+    Underflow,
+    /// That was all for now. A stream that was held up hears several things at once.
+    Last,
 }
 
 /// Hand everything the server says to `react`, on a thread with a high priority, until the stream
@@ -481,11 +583,22 @@ fn listen(
         CommandTag::Request => {
             let request: protocol::Request = body.read()?;
             react(Message::Request(request.length as usize), socket.get_mut())?;
-            Ok(None)
         }
-        CommandTag::PlaybackStreamKilled | CommandTag::RecordStreamKilled => Ok(Some(End::Killed)),
-        _ => Ok(None),
+        CommandTag::PlaybackBufferAttrChanged => {
+            let changed: protocol::PlaybackBufferAttrChanged = body.read()?;
+            let queue = changed.buffer_attr.target_length;
+            react(Message::Queue(queue as usize), socket.get_mut())?;
+        }
+        CommandTag::Underflow => react(Message::Underflow, socket.get_mut())?,
+        CommandTag::PlaybackStreamKilled | CommandTag::RecordStreamKilled => {
+            return Ok(Some(End::Killed));
+        }
+        _ => {}
     }
+    if socket.buffer().is_empty() {
+        react(Message::Last, socket.get_mut())?;
+    }
+    Ok(None)
 }
 
 /// A line to a server that exists only in tests. `answer` gets every question with its number, and
@@ -513,6 +626,7 @@ pub fn pretend(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::atomic::AtomicU32;
     use std::sync::mpsc::channel;
 
     #[test]
@@ -583,7 +697,7 @@ mod tests {
         let recording = server().record(c"mic", c"Microphone", layout, |_| {}, |_| {});
         assert!(recording.is_err());
         for (name, full) in [(c"For calls", true), (c"For oneself", false)] {
-            let stream = server().play(c"cable", name, full, layout, |_| {}, |_| {});
+            let stream = server().play(c"cable", name, full, layout, |_, _| true, |_| {});
             assert!(stream.is_err());
         }
         let mut memories = HashSet::new();
@@ -602,6 +716,206 @@ mod tests {
             memories.insert(id.unwrap().to_vec());
         }
         assert_eq!(memories.len(), 3, "each has its own");
+    }
+
+    /// Bytes of a block of `stereo()`.
+    const BLOCK: u32 = 3840;
+
+    fn stereo() -> Layout {
+        Layout {
+            rate: 48_000,
+            channels: protocol::ChannelMap::stereo(),
+            period: Duration::from_millis(10),
+        }
+    }
+
+    /// A server to which a stream plays, with two blocks that wait for the device at first.
+    struct Player {
+        line: BufReader<UnixStream>,
+        _stream: Stream,
+        /// Whether anybody hears the stream.
+        heard: Arc<AtomicBool>,
+        /// How many holes it was told of.
+        holes: Arc<AtomicU32>,
+    }
+
+    impl Player {
+        /// Every sample of the stream is the number of its block, from 1 on.
+        fn start(heard: bool) -> Self {
+            let (socket, server) = UnixStream::pair().unwrap();
+            let connection = Connection {
+                socket: BufReader::with_capacity(ROOM, socket),
+                version: protocol::MAX_VERSION,
+                questions: 0,
+            };
+            let version = connection.version;
+            let begin = thread::spawn(move || {
+                let mut line = BufReader::new(server);
+                let (question, _) = protocol::read_command_message(&mut line, version).unwrap();
+                let reply = protocol::CreatePlaybackStreamReply {
+                    channel: 7,
+                    requested_bytes: 2 * BLOCK,
+                    buffer_attr: waiting(2),
+                    ..Default::default()
+                };
+                protocol::write_reply_message(line.get_mut(), question, &reply, version).unwrap();
+                line
+            });
+            let (heard, holes) = (Arc::new(AtomicBool::new(heard)), Arc::default());
+            let (listens, told, mut number) = (heard.clone(), Arc::clone(&holes), 0);
+            let fill = move |samples: &mut [f32], broke: bool| {
+                AtomicU32::fetch_add(&told, broke.into(), Relaxed);
+                for block in samples.chunks_mut(BLOCK as usize / 4) {
+                    number += 1;
+                    block.fill(number as f32);
+                }
+                listens.load(Relaxed)
+            };
+            let stream = connection.play(c"cable", c"Sound", true, stereo(), fill, |_| {});
+            Self {
+                line: begin.join().unwrap(),
+                _stream: stream.unwrap(),
+                heard,
+                holes,
+            }
+        }
+
+        /// Say all this at once, as a stream hears it that has been held up.
+        fn say(&mut self, news: &[Command]) {
+            let mut messages = Vec::new();
+            for news in news {
+                let version = protocol::MAX_VERSION;
+                protocol::write_command_message(&mut messages, CONTROL, news, version).unwrap();
+            }
+            self.line.get_mut().write_all(&messages).unwrap();
+        }
+
+        /// The numbers of the next blocks that come, 0 for silence, and how many are to wait from
+        /// now on, if the stream asks for a change before them.
+        fn hear(&mut self, blocks: usize) -> (Vec<u32>, Option<u32>) {
+            let (mut sound, mut change) = (Vec::new(), None);
+            while sound.len() < blocks * BLOCK as usize / 4 {
+                let descriptor = protocol::read_descriptor(&mut self.line).unwrap();
+                let mut message = vec![0; descriptor.length as usize];
+                self.line.read_exact(&mut message).unwrap();
+                if descriptor.channel == 7 {
+                    let samples = message.as_chunks().0.iter();
+                    sound.extend(samples.map(|bytes| f32::from_le_bytes(*bytes)));
+                    continue;
+                }
+                let body = &mut message.as_slice();
+                let command = Command::read_tag_prefixed(body, protocol::MAX_VERSION).unwrap();
+                let Command::SetPlaybackStreamBufferAttr(wish) = command.1 else {
+                    panic!("{command:?}");
+                };
+                assert!(wish.index == 7 && wish.buffer_attr.pre_buffering == 0);
+                assert!(sound.is_empty() && change.is_none());
+                change = Some(wish.buffer_attr.target_length / BLOCK);
+            }
+            let blocks = sound.chunks(BLOCK as usize / 4).map(|block| {
+                assert!(block.iter().all(|sample| *sample == block[0]));
+                block[0] as u32
+            });
+            (blocks.collect(), change)
+        }
+    }
+
+    /// So many blocks wait for the device.
+    fn waiting(blocks: u32) -> protocol::stream::BufferAttr {
+        protocol::stream::BufferAttr {
+            target_length: blocks * BLOCK,
+            ..Default::default()
+        }
+    }
+
+    /// So many blocks are wanted.
+    fn request(blocks: u32) -> Command {
+        Command::Request(protocol::Request {
+            channel: 7,
+            length: blocks * BLOCK,
+        })
+    }
+
+    /// The device has run dry.
+    const UNDERFLOW: Command = Command::Underflow(protocol::Underflow {
+        channel: 7,
+        offset: 0,
+    });
+
+    /// What a stream hears that is held up while `queue` blocks wait, and two blocks longer.
+    fn held_up(queue: u32) -> Vec<Command> {
+        let mut news = vec![request(1); queue as usize + 2];
+        news.insert(queue as usize, UNDERFLOW);
+        news
+    }
+
+    #[test]
+    fn a_device_that_runs_dry_gets_one_block_more_to_wait_for_it() {
+        let mut server = Player::start(true);
+        assert_eq!(server.hear(2), (vec![1, 2], None));
+        server.say(&[request(1)]);
+        assert_eq!(server.hear(1), (vec![3], None));
+        // Whatever waits, the device itself has one more.
+        let mut number = 3;
+        for queue in 2..MOST - 1 {
+            server.say(&held_up(queue));
+            // The silence comes first, where the hole has been. No sound is lost for it.
+            let sound = (number + 1..number + queue + 2).collect::<Vec<_>>();
+            let expected = [vec![0], sound].concat();
+            assert_eq!(server.hear(queue as usize + 2), (expected, Some(queue + 1)));
+            // The server asks for the new block with the next one.
+            number += queue + 1;
+            server.say(&[request(2)]);
+            assert_eq!(server.hear(2), (vec![number + 1, number + 2], None));
+            number += 2;
+        }
+        // Now that is enough. Everybody would hear everything later and later.
+        server.say(&held_up(MOST - 1));
+        let sound = (number + 1..=number + MOST + 1).collect();
+        assert_eq!(server.hear(MOST as usize + 1), (sound, None));
+        assert_eq!(server.holes.load(Relaxed), MOST - 2);
+    }
+
+    #[test]
+    fn silence_that_is_due_comes_with_the_next_request() {
+        let mut server = Player::start(true);
+        assert_eq!(server.hear(2), (vec![1, 2], None));
+        server.say(&[UNDERFLOW]);
+        server.say(&[request(1)]);
+        server.say(&[request(2)]);
+        assert_eq!(server.hear(3), (vec![0, 3, 4], Some(3)));
+    }
+
+    #[test]
+    fn more_waits_than_the_server_has_chosen_itself() {
+        let mut server = Player::start(true);
+        assert_eq!(server.hear(2), (vec![1, 2], None));
+        let changed = protocol::PlaybackBufferAttrChanged {
+            buffer_attr: waiting(4),
+            ..Default::default()
+        };
+        server.say(&[Command::PlaybackBufferAttrChanged(changed), request(3)]);
+        assert_eq!(server.hear(3), (vec![3, 4, 5], None));
+        server.say(&[UNDERFLOW, request(2)]);
+        assert_eq!(server.hear(2), (vec![0, 6], Some(5)));
+    }
+
+    #[test]
+    fn nobody_is_heard_later_because_of_a_hole_that_nobody_hears() {
+        let mut server = Player::start(false);
+        // At the beginning, when there is no sound yet.
+        assert_eq!(server.hear(2), (vec![1, 2], None));
+        server.say(&held_up(2));
+        assert_eq!(server.hear(4), (vec![3, 4, 5, 6], None));
+        // And once nobody hears it any more.
+        for (heard, number) in [(true, 7), (false, 8)] {
+            server.heard.store(heard, Relaxed);
+            server.say(&[request(1)]);
+            assert_eq!(server.hear(1), (vec![number], None));
+        }
+        server.say(&held_up(2));
+        assert_eq!(server.hear(4), (vec![9, 10, 11, 12], None));
+        assert_eq!(server.holes.load(Relaxed), 0);
     }
 
     #[test]

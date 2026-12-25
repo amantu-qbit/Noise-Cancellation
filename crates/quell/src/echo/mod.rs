@@ -25,6 +25,12 @@
 //! signal of the loudspeaker as hints ([`Hints`]). The network has learned
 //! what to do with them, for the statistical model see [`residual`].
 //!
+//! Somebody who wears headphones has no echo, and then the hints do harm: the
+//! network takes pieces of the voice for what is left of one whenever
+//! something is played. So they are given only while the predictions come true
+//! ([`EchoCanceller::finds_echo`]). Until they do, hardly anything is
+//! subtracted either.
+//!
 //! The filters work up to 8 kHz. All spectra are of the last 20 ms, or
 //! slightly more (see [`crate::stft`]), where a block of the microphone only
 //! fills the second half: a product of such spectra is a filter whose output
@@ -88,6 +94,44 @@ const TRUST_KEEP: f32 = 0.95;
 const DOUBT: f32 = 0.3;
 /// From here on a prediction counts as fully trusted.
 const TRUSTED: f32 = 0.92;
+/// Whether there is an echo at all shows in the trust in all zones. Its mean
+/// is followed over 0.6 s upwards, and over 3 s downwards, because somebody
+/// who talks on this side makes it fall for a while. Below the first of these
+/// values there is no echo, and above the second there is one again. Chance
+/// alone makes 0.2, and an echo 0.6 to 1.
+const GONE: f32 = 0.4;
+const THERE: f32 = 0.55;
+const FOUND_UP: f32 = 1.0 / 60.0;
+const FOUND_DOWN: f32 = 1.0 / 300.0;
+const CHANCE: f32 = 0.2;
+/// An echo that is only expected counts for less than one that was found, so
+/// that it takes 2.5 s and not 4 to notice that somebody wears headphones.
+const LIKELY: f32 = 0.7;
+/// Only blocks tell something about that in which the loudspeaker is louder
+/// than this, about noise at -50 dBFS, and than this share of the loudest
+/// block, which is forgotten by 1.5 dB in 10 s. While the far side is silent
+/// its noise may go on, and that is no echo that anybody could find.
+const PLAYS: f32 = 7.5e-6;
+const USUAL: f32 = 0.005;
+const FORGET: f32 = 1.0 - 1.0 / 3000.0;
+/// Headphones leak a little, and the filters find that. But nobody can hear
+/// what they leave of it if even the loudest echo of the last second is softer
+/// than the first of these, about noise at -44 dBFS, and than this share of
+/// the loudest block of the microphone: 27 dB below the voice next to it. Such
+/// an echo counts as none.
+const FAINT: f32 = 3e-5;
+const BESIDE: f32 = 0.002;
+const PASSES: f32 = 1.0 - 1.0 / 100.0;
+/// Where nothing comes back, the filters are soon certain that nothing ever
+/// will. If somebody then pulled out the headphones, it would take them up to
+/// twelve seconds to learn the echo. So they keep this share of their first
+/// doubt while there seems to be none.
+const OPEN: f32 = 0.01;
+/// A filter with doubts learns from a voice as well if that happens to sound
+/// like what is played, and then takes pieces out of it. So while there seems
+/// to be no echo, nothing is subtracted unless the mean trust is above
+/// [`GONE`], and all that was predicted only from this value on.
+const SURE: f32 = 0.8;
 /// Added to powers that something is divided by.
 const TINY: f32 = 4e-12;
 
@@ -244,6 +288,15 @@ pub(crate) struct EchoCanceller {
     /// Sums of how the predictions matched what came, and of their own power.
     matched: [f32; ZONES],
     predicted: [f32; ZONES],
+    /// The power of the loudest blocks of late: of what was played, of what
+    /// was heard, and of the echo in it.
+    loudest_played: f32,
+    loudest_heard: f32,
+    loudest_echo: f32,
+    /// How far the predictions could be trusted of late, and whether that
+    /// means that there is an echo.
+    found: f32,
+    there: bool,
 }
 
 /// What there is to do with a block of 10 ms.
@@ -296,6 +349,11 @@ impl EchoCanceller {
             convinced: [None; ZONES],
             matched: [0.0; ZONES],
             predicted: [0.0; ZONES],
+            loudest_played: 0.0,
+            loudest_heard: 0.0,
+            loudest_echo: 0.0,
+            found: LIKELY,
+            there: true,
             plan,
             kernel,
         }
@@ -319,6 +377,21 @@ impl EchoCanceller {
         self.ahead
     }
 
+    /// Take it for granted that there is an echo, or that there is none, until
+    /// what is heard shows otherwise. If nothing is said, there is one.
+    pub(crate) fn expect(&mut self, there: bool) {
+        self.there = there;
+        self.found = if there { LIKELY } else { CHANCE };
+        self.loudest_played = 0.0;
+        self.loudest_heard = 0.0;
+        self.loudest_echo = 0.0;
+    }
+
+    /// Whether the microphone hears what is played.
+    pub(crate) fn finds_echo(&self) -> bool {
+        self.there
+    }
+
     /// Forget everything about the stream.
     pub(crate) fn reset(&mut self) {
         self.told = false;
@@ -330,6 +403,7 @@ impl EchoCanceller {
         self.evidence = [0.0; ZONES];
         self.matched = [0.0; ZONES];
         self.predicted = [0.0; ZONES];
+        self.expect(true);
     }
 
     /// Forget what was played, but not what was learned from it. Only what
@@ -461,8 +535,9 @@ impl EchoCanceller {
         // Predict, and see what is left.
         let mut expected = [Expected::NOTHING, Expected::NOTHING];
         let mut left = [Complex::ZERO, Complex::ZERO];
+        let open = if self.there { 0.0 } else { OPEN };
         for (i, filter) in [&mut self.slow, &mut self.quick].into_iter().enumerate() {
-            filter.expect::<S>(&self.spectra, self.start, &mut expected[i]);
+            filter.expect::<S>(&self.spectra, self.start, open, &mut expected[i]);
         }
         let (low, hop) = self.plan.low();
         for (i, filter) in [&mut self.slow, &mut self.quick].into_iter().enumerate() {
@@ -490,10 +565,18 @@ impl EchoCanceller {
             echo.im[from..to].copy_from_slice(&expected[i].echo.im[from..to]);
             trust[zone] = self.trust(zone, &now, &left[i], from, to);
         }
+        // At 8 kHz there are fewer zones.
+        let zones = EDGES[..ZONES].iter().filter(|&&edge| edge < self.bins);
+        let mean = trust.iter().sum::<f32>() / zones.count() as f32;
+        let share = if self.there {
+            1.0
+        } else {
+            ((mean - GONE) / (SURE - GONE)).max(0.0).min(1.0)
+        };
         scale(&mut echo, &trust);
         self.samples_of::<S>(&echo, work);
         for (out, &echo) in out.iter_mut().zip(&work.time[self.before.len()..]) {
-            *out -= echo;
+            *out -= share * echo;
         }
         windowed_power::<S>(&echo, &mut hints.echo);
         windowed_power::<S>(&self.spectra.unpacked(self.start + 1), &mut hints.played);
@@ -501,6 +584,7 @@ impl EchoCanceller {
             hints.echo[k] = hints.echo[self.bins - 1];
             hints.played[k] = hints.played[self.bins - 1];
         }
+        self.look_for_echo(mean, now.power(1, self.bins), hints);
 
         // Learn from what was left.
         for (i, filter) in [&mut self.slow, &mut self.quick].into_iter().enumerate() {
@@ -656,6 +740,28 @@ impl EchoCanceller {
             .max(0.0)
             .min(1.0)
             .min(possible * possible)
+    }
+
+    /// Settle whether there is an echo at all, with the mean `trust` in what
+    /// was predicted for a block, the power that was `heard` in it, and what
+    /// is known about the echo.
+    fn look_for_echo(&mut self, trust: f32, heard: f32, hints: &Hints) {
+        let [echo, played] = [&hints.echo, &hints.played].map(|x| x[..self.bins].iter().sum());
+        self.loudest_played = (FORGET * self.loudest_played).max(played);
+        self.loudest_heard = (FORGET * self.loudest_heard).max(heard);
+        if played < PLAYS.max(USUAL * self.loudest_played) {
+            return;
+        }
+        self.loudest_echo = (PASSES * self.loudest_echo).max(echo);
+        let faint = self.loudest_echo < FAINT.min(BESIDE * self.loudest_heard);
+        let trust = if faint { 0.0 } else { trust };
+        let rate = if trust > self.found {
+            FOUND_UP
+        } else {
+            FOUND_DOWN
+        };
+        self.found += rate * (trust - self.found);
+        self.there = self.found > if self.there { GONE } else { THERE };
     }
 }
 

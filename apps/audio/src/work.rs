@@ -18,7 +18,7 @@ use crate::ring::Writer;
 use crate::sound::{Alarm, Recorded};
 use crate::timeline::Timeline;
 use quell::LearnedVoice;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -38,6 +38,13 @@ pub const HANDOVER: f64 = (LISTEN + BLEND) as f64 * FRAME + 0.1;
 const PARTS: usize = 16;
 /// Frames by which the microphone is held back at the most.
 const HELD: usize = 5;
+/// Before that changes it waits for a pause: for frames that are this many times softer than the
+/// loudest of late. Less and less is enough for it, and after so many frames it waits no longer.
+const SOFTER: f32 = 10.0;
+const PATIENCE: usize = 50;
+/// It does not wait while the loudspeakers are louder than this, about -50 dB, because their echo
+/// would be heard for as long.
+const SILENT: f32 = 0.003;
 /// Frames after which nothing is left of what the person has heard of themselves.
 const FORGOTTEN: u32 = 300;
 /// Frames after which an echo that could not be reached is one no longer, if nobody hears of it.
@@ -51,6 +58,14 @@ pub fn engine_rate(rate: u32) -> u32 {
         FALLBACK
     }
 }
+
+/// Frames of 10 ms with a peak above this, -40 dBFS, after which it is sure that there is an echo.
+/// If there were none, that would have been noticed in half the time.
+const PROOF: u32 = 600;
+const AUDIBLE: f32 = 0.01;
+/// What [`Worker::expect_echo`] says.
+const NONE: u8 = 1;
+const THERE: u8 = 2;
 
 /// What the worker works with and can be given anew while it runs.
 pub enum Part {
@@ -87,6 +102,8 @@ struct Controls {
     voice: AtomicBool,
     raw: AtomicBool,
     overheard: AtomicBool,
+    /// Whether an echo is to be expected from now on, or 0 if nothing is new about that.
+    expected: AtomicU8,
     watched: AtomicBool,
     stop: AtomicBool,
     /// The part of the time that the work takes.
@@ -176,6 +193,12 @@ impl Worker {
         self.controls.overheard.store(overheard, Relaxed);
     }
 
+    /// Say whether there may be an echo now, because the headphones were pulled out or plugged in.
+    pub fn expect_echo(&self, there: bool) {
+        let expected = if there { THERE } else { NONE };
+        self.controls.expected.store(expected, Relaxed);
+    }
+
     /// Whether anybody looks at the pictures. If not, none are drawn.
     pub fn set_watched(&self, watched: bool) {
         self.controls.watched.store(watched, Relaxed);
@@ -226,6 +249,10 @@ struct Core {
     latest: Vec<f32>,
     held: usize,
     microphone: Vec<f32>,
+    /// The energy of the loudest frame of late, and for how many frames `held` has been due to
+    /// change, which is forgotten in as many.
+    loudest: f32,
+    due: usize,
     cleaner: Box<Cleaner>,
     /// A cleaner that listens in, and for how many frames it has.
     next: Option<(Box<Cleaner>, usize)>,
@@ -281,6 +308,8 @@ impl Core {
             latest: vec![0.0; (HELD + 1) * frame],
             held: 0,
             microphone: vec![0.0; frame],
+            loudest: 0.0,
+            due: 0,
             cleaner: Box::new(cleaner),
             next: None,
             outlets: [None, None],
@@ -328,9 +357,22 @@ impl Core {
                 outlet,
                 std::mem::replace(&mut self.outlets[outlet as usize], new),
             ),
-            Part::Speakers(new) => Part::Speakers(std::mem::replace(&mut self.speakers, new)),
+            Part::Speakers(new) => {
+                if let Some(speakers) = &new {
+                    // What has been found out about others says nothing about these.
+                    let there = speakers.echo.known().there;
+                    self.cleaner.expect_echo(there);
+                    if let Some((next, _)) = &mut self.next {
+                        next.expect_echo(there);
+                    }
+                }
+                Part::Speakers(std::mem::replace(&mut self.speakers, new))
+            }
             Part::Recorder(new) => Part::Recorder(std::mem::replace(&mut self.recorder, new)),
-            Part::Cleaner(new) => {
+            Part::Cleaner(mut new) => {
+                if let (Some(cleaner), Some(speakers)) = (&mut new, &self.speakers) {
+                    cleaner.expect_echo(speakers.echo.known().there);
+                }
                 let new = new.map(|cleaner| (cleaner, 0));
                 Part::Cleaner(std::mem::replace(&mut self.next, new).map(|(cleaner, _)| cleaner))
             }
@@ -366,15 +408,33 @@ impl Core {
         self.latest[newest..].copy_from_slice(&self.waiting[..self.frame]);
         let back = |frames: usize| &self.latest[newest - frames * self.frame..][..self.frame];
         self.microphone.copy_from_slice(back(self.held));
+        let energy = |sound: &[f32]| sound.iter().map(|x| x * x).sum::<f32>();
+        // Half of it is forgotten in a third of a second.
+        self.loudest = energy(back(0)).max(0.98 * self.loudest);
         let held = self.speakers.as_ref().map_or(0, |speakers| speakers.held);
-        if held != self.held {
-            // Some of the sound comes twice then, or is left out, but it does not click.
-            let step = 1.0 / self.frame as f32;
-            for (i, (sample, new)) in self.microphone.iter_mut().zip(back(held)).enumerate() {
-                *sample += (new - *sample) * step * i as f32;
-            }
-            self.held = held;
+        if held == self.held {
+            self.due = self.due.saturating_sub(1);
+            return;
         }
+        // Some of the sound comes twice then, or is left out. In a pause nobody hears that.
+        self.due += 1;
+        let between = held.min(self.held)..=held.max(self.held);
+        let loud = between
+            .map(|frames| energy(back(frames)))
+            .fold(0.0, f32::max);
+        let softer = SOFTER - (SOFTER - 1.0) * self.due as f32 / PATIENCE as f32;
+        let pause = loud * softer * softer <= self.loudest;
+        let silent = energy(&self.speaker) < SILENT * SILENT * self.frame as f32;
+        let echo = self.speakers.is_some() && !silent;
+        if !pause && !echo && self.due < PATIENCE {
+            return;
+        }
+        // It does not click either.
+        let step = 1.0 / self.frame as f32;
+        for (i, (sample, new)) in self.microphone.iter_mut().zip(back(held)).enumerate() {
+            *sample += (new - *sample) * step * i as f32;
+        }
+        self.held = held;
     }
 
     /// Clean the frame and pass it on.
@@ -382,10 +442,32 @@ impl Core {
         let microphone = &self.microphone;
         let at = self.frames as f64 * FRAME;
         self.frames += 1;
+        // Who hears themselves later than they speak, as somebody who listens does, seems to come
+        // ahead of the loudspeakers. That is no echo.
+        self.alone = match self.controls.overheard.load(Relaxed) {
+            true => 0,
+            false => self.alone.saturating_add(1),
+        };
+        let alone = self.alone > FORGOTTEN;
         match &mut self.speakers {
             Some(speakers) => {
                 let complete = self.timeline.time(at + FRAME);
                 speakers.reference.take(complete, &mut self.speaker);
+                let known = match self.controls.expected.swap(0, Relaxed) {
+                    0 => None,
+                    expected => Some(expected == THERE),
+                };
+                if let Some(there) = known {
+                    speakers.echo.there.store(there, Relaxed);
+                    speakers.proof = 0;
+                    self.cleaner.expect_echo(there);
+                    if let Some((next, _)) = &mut self.next {
+                        next.expect_echo(there);
+                    }
+                }
+                if !speakers.are_heeded(alone, &self.speaker) {
+                    self.speaker.fill(0.0);
+                }
             }
             None => self.speaker.fill(0.0),
         }
@@ -426,15 +508,15 @@ impl Core {
             }
         }
 
-        // Who hears themselves later than they speak, as somebody who listens does, seems to come
-        // ahead of the loudspeakers. That is no echo.
-        self.alone = match self.controls.overheard.load(Relaxed) {
-            true => 0,
-            false => self.alone.saturating_add(1),
-        };
         if let Some(speakers) = &mut self.speakers {
-            let heed = self.alone > FORGOTTEN;
+            // While the microphone has yet to be held back for an echo, and for a moment after
+            // that, the same one can be found once more. It must not count twice.
+            let heed = alone && self.due == 0;
             speakers.hold(if heed { info.echo_ahead } else { 0 });
+            let newest = self.next.as_ref().map_or(&self.cleaner, |(next, _)| next);
+            if let Some(there) = newest.finds_echo() {
+                speakers.echo.there.store(there, Relaxed);
+            }
         }
 
         self.blend();
@@ -491,17 +573,37 @@ pub struct Speakers {
     held: usize,
     /// Frames since an echo came so early that this does not help.
     missed: u32,
+    /// Frames in which they played something while there was an echo, as far as that was known.
+    proof: u32,
     echo: Arc<Echo>,
+}
+
+/// What is known about the echo of an output in a microphone. In the next call with both, nobody
+/// should have to wait until it is found out anew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    /// Whether there is one: headphones have none.
+    pub there: bool,
+    /// Frames by which the microphone has to be held back.
+    pub held: u32,
 }
 
 /// What the worker finds out about the echo of loudspeakers, for whoever has opened them.
 #[derive(Default)]
 pub struct Echo {
+    there: AtomicBool,
     held: AtomicU32,
     missed: AtomicBool,
 }
 
 impl Echo {
+    pub fn known(&self) -> Known {
+        Known {
+            there: self.there.load(Relaxed),
+            held: self.held(),
+        }
+    }
+
     /// Frames by which the microphone has to be held back.
     pub fn held(&self) -> u32 {
         self.held.load(Relaxed)
@@ -514,15 +616,33 @@ impl Echo {
 }
 
 impl Speakers {
-    /// Prepare `recorded` for a microphone at `rate`, the rate at which its sound is cleaned. For
-    /// their sake it had to be held back by `held` frames the last time.
-    pub fn new(recorded: Recorded, rate: u32, held: u32) -> Self {
+    /// Whether what they `play` is to be told to the cleaner. If they play anything but the voice
+    /// of the person, `alone`, it always is. But people listen to themselves in headphones, where
+    /// their own voice sounds so much like what they say that it would soon pass for an echo, and
+    /// be cut out. Only if there surely is an echo, it has to be told, or loudspeakers would howl.
+    fn are_heeded(&mut self, alone: bool, play: &[f32]) -> bool {
+        let there = self.echo.known().there;
+        if alone {
+            let loud = play.iter().any(|sample| sample.abs() > AUDIBLE);
+            self.proof = match there {
+                true => self.proof.saturating_add(loud as u32),
+                false => 0,
+            };
+        }
+        alone || (there && self.proof > PROOF)
+    }
+
+    /// Prepare `recorded` for a microphone at `rate`, the rate at which its sound is cleaned. The
+    /// work begins with what is `known` about the echo.
+    pub fn new(recorded: Recorded, rate: u32, known: Known) -> Self {
         let speakers = Self {
             reference: Reference::new(recorded, rate),
-            held: HELD.min(held as usize),
+            held: HELD.min(known.held as usize),
             missed: GONE,
+            proof: 0,
             echo: Arc::default(),
         };
+        speakers.echo.there.store(known.there, Relaxed);
         speakers.echo.held.store(speakers.held as u32, Relaxed);
         speakers
     }
@@ -797,20 +917,31 @@ mod tests {
         );
     }
 
+    /// What is taken for granted about loudspeakers that nobody knows.
+    const HEARD: Known = Known {
+        there: true,
+        held: 0,
+    };
+
     /// Rates of a microphone and of loudspeakers whose clocks go wrong in opposite ways.
     const APART: [f64; 2] = [48_000.0 * 1.000_15, 44_100.0 * 0.999_85];
 
+    /// Loudspeakers at 44.1 kHz for a microphone at 48.
+    fn loudspeakers(known: Known) -> (Speakers, Capture) {
+        let format = Format {
+            rate: 44_100,
+            channels: 2,
+        };
+        let (speaker, recorded) = capture(format, Alarm::default());
+        (Speakers::new(recorded, 48_000, known), speaker)
+    }
+
     impl Bench {
-        /// Let the worker hear loudspeakers at 44.1 kHz as well.
+        /// Let the worker hear loudspeakers as well.
         fn with_speakers(model: Model, echo: bool) -> (Self, Capture) {
             let mut bench = Self::new(48_000, 1, model);
             bench.core.cleaner = Box::new(Cleaner::new(48_000, model, 60.0, echo).unwrap());
-            let format = Format {
-                rate: 44_100,
-                channels: 2,
-            };
-            let (speaker, recorded) = capture(format, Alarm::default());
-            let speakers = Speakers::new(recorded, 48_000, 0);
+            let (speakers, speaker) = loudspeakers(HEARD);
             let part = Part::Speakers(Some(Box::new(speakers)));
             bench.parts.send(part).unwrap();
             (bench, speaker)
@@ -871,6 +1002,81 @@ mod tests {
     }
 
     #[test]
+    fn whoever_begins_knows_whether_there_is_an_echo() {
+        // Somebody in headphones: the microphone hears nothing of what they play.
+        let played = speech_like(&mut Rng::new(7), 48_000, 48_000);
+        let noise = white_noise(&mut Rng::new(8), 48_000, 0.01);
+        let (mut bench, mut speaker) = Bench::with_speakers(Model::Statistical, true);
+        let mut block = 0;
+        let mut run = |bench: &mut Bench, blocks: usize| -> Vec<bool> {
+            let blocks = (0..blocks).map(|_| {
+                let now = (block + 1) as f64 * 0.01;
+                let samples = (0..2 * 441).map(|i| played[(block * 441 + i / 2) % 48_000]);
+                speaker.take(now, samples);
+                bench
+                    .capture
+                    .take(now, noise[block % 100 * 480..][..480].iter().copied());
+                assert_eq!(bench.core.work(now), 1);
+                block += 1;
+                bench.core.speakers.as_ref().unwrap().echo.known().there
+            });
+            blocks.collect()
+        };
+        let there = run(&mut bench, 800);
+        assert!(there[0], "nobody knew it");
+        assert!(!there[799], "there is none");
+        // Another cleaner does not have to find that out again, nor one that does not even look.
+        for (model, echo) in [(Model::Neural, true), (Model::Statistical, false)] {
+            let next = Cleaner::new(48_000, model, 60.0, echo).unwrap();
+            bench
+                .parts
+                .send(Part::Cleaner(Some(Box::new(next))))
+                .unwrap();
+            let there = run(&mut bench, LISTEN + BLEND);
+            assert!(!there.contains(&true), "{model:?}");
+            assert!(bench.core.next.is_none(), "it has taken over");
+            assert_eq!(bench.core.cleaner.finds_echo(), echo.then_some(false));
+        }
+        // About other loudspeakers it says nothing.
+        let next = Cleaner::new(48_000, Model::Statistical, 60.0, true).unwrap();
+        for part in [
+            Part::Cleaner(Some(Box::new(next))),
+            Part::Speakers(Some(Box::new(loudspeakers(HEARD).0))),
+        ] {
+            bench.core.accept(part);
+        }
+        let (next, _) = bench.core.next.as_ref().unwrap();
+        assert_eq!(next.finds_echo(), Some(true));
+    }
+
+    #[test]
+    fn who_hears_themselves_in_headphones_has_no_echo() {
+        let said = speech_like(&mut Rng::new(7), 48_000, 48_000);
+        // Whether anything is known, and what.
+        for (there, proof) in [(false, 0), (true, 0), (true, PROOF + 1)] {
+            let mut bench = Bench::new(48_000, 1, Model::Statistical);
+            *bench.core.cleaner = Cleaner::new(48_000, Model::Statistical, 60.0, true).unwrap();
+            let (mut speakers, mut speaker) = loudspeakers(Known { there, held: 0 });
+            speakers.proof = proof;
+            let part = Part::Speakers(Some(Box::new(speakers)));
+            bench.parts.send(part).unwrap();
+            bench.controls.overheard.store(true, Relaxed);
+            let mut heard = false;
+            for block in 0..200 {
+                let now = (block + 1) as f64 * 0.01;
+                // Their own voice comes back a little later.
+                let samples = (0..2 * 441).map(|i| said[(block * 441 + i / 2) % 48_000]);
+                speaker.take(now, samples);
+                let samples = said[block % 100 * 480..][..480].iter().copied();
+                bench.capture.take(now, samples);
+                bench.core.work(now);
+                heard |= bench.core.speaker.iter().any(|sample| *sample != 0.0);
+            }
+            assert_eq!(heard, proof > PROOF, "only loudspeakers may howl");
+        }
+    }
+
+    #[test]
     fn who_hears_themselves_is_not_held_back() {
         // The loudspeakers play what is said, but later.
         let voice = speech_like(&mut Rng::new(3), 48_000, 14 * 48_000);
@@ -897,12 +1103,7 @@ mod tests {
 
     #[test]
     fn an_echo_that_comes_too_early_is_told() {
-        let format = Format {
-            rate: 48_000,
-            channels: 2,
-        };
-        let (_, recorded) = capture(format, Alarm::default());
-        let mut speakers = Speakers::new(recorded, 48_000, 0);
+        let (mut speakers, _) = loudspeakers(HEARD);
         let echo = speakers.echo();
         speakers.hold(4);
         assert_eq!((echo.held(), echo.is_missed()), (4, false));
@@ -922,7 +1123,7 @@ mod tests {
         };
         let voice = speech_like(&mut Rng::new(3), 48_000, 3 * 48_000);
         let (mut bench, _speaker) = Bench::with_speakers(Model::Statistical, true);
-        let mut heard = Vec::new();
+        let (mut heard, mut before) = (Vec::new(), 0);
         for (i, block) in voice.as_chunks::<480>().0.iter().enumerate() {
             if i == 150 {
                 bench.core.speakers.as_mut().unwrap().held = HELD;
@@ -930,21 +1131,143 @@ mod tests {
             bench.capture.take(i as f64 * 0.01, block.iter().copied());
             assert_eq!(bench.core.work(i as f64 * 0.01), 1);
             heard.extend_from_slice(&bench.core.microphone);
+            if bench.core.held == 0 {
+                before = i + 1;
+            }
         }
+        assert!((150..=150 + PATIENCE).contains(&before), "{before}");
         assert!(steepest(&heard) <= steepest(&voice));
-        assert_eq!(heard[..150 * 480], voice[..150 * 480]);
+        assert_eq!(heard[..before * 480], voice[..before * 480]);
         assert_eq!(
-            heard[151 * 480..],
-            voice[(151 - HELD) * 480..(300 - HELD) * 480]
+            heard[(before + 1) * 480..],
+            voice[(before + 1 - HELD) * 480..(300 - HELD) * 480]
         );
         // Without loudspeakers there is no reason for it.
         bench.parts.send(Part::Speakers(None)).unwrap();
-        for i in 300..302 {
+        for i in 300..302 + PATIENCE {
             bench.capture.take(i as f64 * 0.01, [0.1; 480].into_iter());
             bench.core.work(i as f64 * 0.01);
         }
         assert_eq!(bench.core.microphone, [0.1; 480]);
         assert_eq!(bench.core.held, 0);
+    }
+
+    #[test]
+    fn the_microphone_is_held_back_in_a_pause() {
+        const COUNT: usize = 6 * 48_000;
+        let voice = speech_like(&mut Rng::new(3), 48_000, COUNT);
+        let (blocks, usual) = (voice.as_chunks::<480>().0, rms(&voice));
+        // Once it is quiet, and once a fan is running all the time.
+        for fan in [0.0, 0.1 * usual] {
+            let noise = white_noise(&mut Rng::new(4), COUNT, fan);
+            let mut loudest = f32::MIN;
+            for (asked, held) in (200..500).step_by(10).zip((1..=HELD).cycle()) {
+                let (mut bench, _speaker) = Bench::with_speakers(Model::Statistical, true);
+                let mut frames = 0;
+                while bench.core.held == 0 {
+                    if frames == asked {
+                        bench.core.speakers.as_mut().unwrap().held = held;
+                    }
+                    let now = frames as f64 * 0.01;
+                    let both = blocks[frames].iter().zip(&noise[frames * 480..]);
+                    bench
+                        .capture
+                        .take(now, both.map(|(voice, noise)| voice + noise));
+                    assert_eq!(bench.core.work(now), 1);
+                    frames += 1;
+                }
+                // This much of the voice comes twice.
+                let part = blocks[frames - 1 - held..frames].as_flattened();
+                let level = 20.0 * (rms(part) / usual).log10();
+                println!("{held} frames due at {asked}, held back at {frames}, {level:.1} dB");
+                assert!(frames - asked < PATIENCE);
+                loudest = loudest.max(level);
+            }
+            assert!(
+                loudest < -10.0,
+                "a part of a word comes twice: {loudest} dB"
+            );
+        }
+    }
+
+    /// Open loudspeakers that play `sound` after so many frames, and return for how many the
+    /// microphone waits to be held back.
+    ///
+    /// The echo comes after 2 ms, but the sound itself 15 ms late. Either that is found out, or it
+    /// is `known` by how many frames the microphone has to be held back.
+    fn waits_for_loudspeakers(sound: &[f32], opened: usize, known: usize) -> usize {
+        let noise = white_noise(&mut Rng::new(2), sound.len(), 1e-4);
+        let (mut bench, mut speaker) = Bench::with_speakers(Model::Statistical, true);
+        let (mut played, mut waited) = (0, 0);
+        for (i, noise) in noise.as_chunks::<480>().0.iter().enumerate() {
+            let now = (i + 1) as f64 * 0.01;
+            while (played + 441) as f64 / APART[1] <= now {
+                let at = |i: usize| sound[(played + i) * 480 / 441];
+                if i >= opened {
+                    speaker.take(now, (0..2 * 441).map(|i| at(i / 2)));
+                }
+                played += 441;
+            }
+            let heard = sound[..(i + 1) * 480 - 96].iter().rev().take(480).rev();
+            let echo = heard.zip(noise).map(|(sound, noise)| 0.3 * sound + noise);
+            bench.capture.take(now, echo);
+            bench.core.work(now);
+            let speakers = bench.core.speakers.as_mut().unwrap();
+            if i == opened {
+                speakers.held = known;
+            }
+            waited += (speakers.held != bench.core.held) as usize;
+        }
+        let (held, echo) = (bench.core.held, bench.core.speakers.unwrap().echo());
+        println!("opened at {opened}, {known} known: waited for {waited}, held back by {held}");
+        assert!((2..=3).contains(&held) && !echo.is_missed());
+        waited
+    }
+
+    #[test]
+    fn the_microphone_does_not_wait_while_an_echo_is_heard() {
+        let voice = speech_like(&mut Rng::new(1), 48_000, 4 * 48_000);
+        for (opened, known) in [(0, 0), (60, 3), (80, 3), (100, 3), (120, 3), (140, 3)] {
+            let waited = waits_for_loudspeakers(&voice, opened, known);
+            assert!(waited <= 5, "{waited} frames of echo");
+        }
+    }
+
+    #[test]
+    fn an_echo_does_not_count_twice_while_the_microphone_waits() {
+        // Nobody minds the echo of a hiss that is so soft, but it tells how early it comes.
+        let mut hiss = white_noise(&mut Rng::new(1), 4 * 48_000, 0.002);
+        for (opened, known) in [(0, 0), (60, 3)] {
+            let waited = waits_for_loudspeakers(&hiss, opened, known);
+            assert!(waited > PATIENCE / 2, "{waited}");
+        }
+        // Nor does it if the wait is over just before the echo is found once more.
+        hiss[102 * 480..130 * 480].fill(0.0);
+        let waited = waits_for_loudspeakers(&hiss, 60, 3);
+        assert!((PATIENCE / 2..PATIENCE).contains(&waited), "{waited}");
+    }
+
+    #[test]
+    fn who_never_pauses_is_held_back_after_half_a_second() {
+        let (mut bench, _speaker) = Bench::with_speakers(Model::Statistical, true);
+        let mut frames = 0;
+        let mut held = |bench: &mut Bench| {
+            let now = frames as f64 * 0.01;
+            frames += 1;
+            bench.capture.take(now, [0.1; 480].into_iter());
+            assert_eq!(bench.core.work(now), 1);
+            bench.core.held
+        };
+        assert!((0..100).all(|_| held(&mut bench) == 0));
+        bench.core.speakers.as_mut().unwrap().held = HELD;
+        let waited = (1..).find(|_| held(&mut bench) == HELD);
+        assert_eq!(waited, Some(PATIENCE));
+        // It is the same when loudspeakers go later, whatever they have played last.
+        assert!((0..100).all(|_| held(&mut bench) == HELD));
+        bench.core.speaker.fill(0.1);
+        bench.parts.send(Part::Speakers(None)).unwrap();
+        let waited = (1..).find(|_| held(&mut bench) == 0);
+        assert_eq!(waited, Some(PATIENCE));
     }
 
     #[test]

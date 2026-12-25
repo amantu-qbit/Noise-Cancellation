@@ -165,6 +165,9 @@ pub trait Supply: Send {
     /// Fill `frames`, the left and the right side of what the output asks for at `now`. Never
     /// waits and never allocates.
     fn fill(&mut self, now: f64, frames: &mut [[f32; 2]]);
+
+    /// The output had nothing left to play, and there will be a hole before what it gets next.
+    fn broke(&mut self) {}
 }
 
 /// Seconds of sound that wait for the worker at the most.
@@ -254,11 +257,16 @@ impl Supply for Voice {
             }
         }
     }
+
+    fn broke(&mut self) {
+        self.pipe.broke();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipe::pipe;
 
     #[test]
     fn what_is_no_sound_becomes_silence() {
@@ -280,5 +288,15 @@ mod tests {
         let mut taken = [1.0; 7];
         assert_eq!(recorded.ring.read(&mut taken), 7);
         assert_eq!(taken, [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -1.5]);
+    }
+
+    #[test]
+    fn a_hole_in_the_output_counts_like_one_in_the_pipe() {
+        let (inflow, outflow) = pipe(48_000, 48_000, Arc::default());
+        let mut voice = Voice::new(outflow, 48_000);
+        for holes in 1..3 {
+            voice.broke();
+            assert_eq!(inflow.watch().gauge().gaps, holes);
+        }
     }
 }

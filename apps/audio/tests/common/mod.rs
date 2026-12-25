@@ -56,6 +56,13 @@ impl Heard {
         self.blocks.push((now, self.samples.len()));
     }
 
+    /// Seconds of sound that the system did not hand over in time, and then never did.
+    fn lost(&self) -> f64 {
+        let latest = self.blocks.iter().rev().take(100);
+        let late = latest.map(|&(now, count)| now - self.begun - count as f64 / RATE as f64);
+        late.fold(f64::MAX, f64::min)
+    }
+
     /// In what blocks the sound came.
     #[cfg(not(target_os = "linux"))]
     fn pace(&self) -> String {
@@ -257,6 +264,13 @@ fn voice_in_noise() -> Vec<f32> {
 
 /// Compare what others hear from the Quell microphone, `ours`, with what the real one hears.
 fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
+    let mut tries = (0..4).map(|_| hear_the_voice(app, real, ours));
+    assert!(tries.any(|fair| fair), "there is never a fair trial");
+}
+
+/// Try that, and return whether it was a fair trial. A computer that is far too busy loses some of
+/// what is recorded here as well, and what comes after that seems to be early.
+fn hear_the_voice(app: &App, real: &str, ours: &str) -> bool {
     let clock = Instant::now();
     app.engine.set_live(true);
     let state = app.wait("it runs", running);
@@ -273,6 +287,7 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
     let loud = [&before, &after].map(|heard| rms(&heard.samples[2 * RATE..]));
     let decibels = |ratio: f32| 20.0 * ratio.log10();
     let delay = delay(&before, &after);
+    let lost = [&before, &after].map(Heard::lost);
     println!(
         "pauses {:.0} dB lower, all of it {:.1} dB lower, {:.0} ms later than the microphone",
         decibels(quiet[0] / quiet[1]),
@@ -280,9 +295,12 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
         1e3 * delay,
     );
     println!("{:?}", app.engine.figures().unwrap());
+    println!("the test itself has lost {lost:.3?} s of both");
     assert!(quiet[1] < 0.03 * quiet[0], "{quiet:?}");
     assert!(loud[1] > 0.5 * loud[0], "{loud:?}");
-    assert!((0.01..0.2).contains(&delay));
+    let fair = lost.iter().all(|lost| *lost < 0.02);
+    assert!((0.01..0.2).contains(&delay) || !fair, "{delay}");
+    fair
 }
 
 /// How much louder the pauses are for a program that has not been told what to record from than for
@@ -312,11 +330,13 @@ fn noise_by_default(real: &str) -> f32 {
 fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) {
     let tries = 0..4;
     let mut tries = tries.map(|_| hear_the_echo(app, loudspeakers, room, real, ours));
-    assert!(tries.any(|fair| fair), "the players never stay together");
+    assert!(tries.any(|fair| fair), "there is never a fair trial");
 }
 
-/// Try that, and return whether it was a fair trial: on a busy computer one of the players may
-/// fall so far behind the other that the echo comes before its sound, which it does in no room.
+/// Try that, and return whether it was a fair trial. On a busy computer one of the players may fall
+/// so far behind the other that the echo comes before its sound, which it does in no room. And a Mac
+/// that was held up may hand out silence from then on instead of what the loudspeakers play, to us
+/// as well as to Quell.
 fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) -> bool {
     let voice = speech_like(&mut Rng::new(11), RATE as u32, 11 * RATE);
     let mut players = vec![Player::start(loudspeakers, voice.clone())];
@@ -355,6 +375,19 @@ fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &s
             played.pace(),
             echo.pace()
         );
+        // The voice never pauses for as long as that.
+        let silent = |second: &[f32]| rms(second) < 1e-6;
+        if played.samples.rchunks(RATE).take(6).any(silent) {
+            let again = Listener::to_output(loudspeakers, clock);
+            thread::sleep(Duration::from_secs(2));
+            println!(
+                "whoever records the loudspeakers hears silence, and whoever begins now {}; \
+                 the player was asked for sound {:.2} s ago",
+                rms(&again.heard().samples),
+                players[0].asked().elapsed().as_secs_f64()
+            );
+            fair = false;
+        }
         if played.samples.len() > 8 * RATE {
             echo.begun += 0.1;
             let late = delay(&played, &echo) - 0.1;

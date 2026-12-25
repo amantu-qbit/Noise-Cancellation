@@ -13,6 +13,8 @@ pub struct Player {
     _stream: Stream,
     /// When the first sample was handed over, as the earliest block of all tells.
     begun: Arc<Mutex<Instant>>,
+    /// When it was asked for sound the last time.
+    asked: Arc<Mutex<Instant>>,
 }
 
 impl Player {
@@ -22,9 +24,12 @@ impl Player {
         let (step, channels) = shape(&config);
         let begun = Arc::new(Mutex::new(Instant::now() + LONG));
         let shared = begun.clone();
+        let asked = Arc::new(Mutex::new(Instant::now()));
+        let last = asked.clone();
         let mut given = 0.0;
         let fill = move |samples: &mut [f32], _: &_| {
             let first = Instant::now() - Duration::from_secs_f64(given / RATE as f64);
+            *last.lock().unwrap() = Instant::now();
             let mut begun = shared.lock().unwrap();
             *begun = first.min(*begun);
             for frame in samples.chunks_exact_mut(channels) {
@@ -39,7 +44,12 @@ impl Player {
         Self {
             _stream: run(stream),
             begun,
+            asked,
         }
+    }
+
+    pub fn asked(&self) -> Instant {
+        *self.asked.lock().unwrap()
     }
 }
 

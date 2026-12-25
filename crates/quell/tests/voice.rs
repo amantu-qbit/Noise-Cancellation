@@ -145,6 +145,30 @@ fn others_are_not_brought_to_the_front() {
     assert!(voice > 12.0 && others < 1.0, "{voice}, {others}");
 }
 
+/// The one at the microphone leans back for a while, or lowers the voice.
+#[test]
+fn a_softer_voice_is_still_the_same_voice() {
+    let second = RATE as usize;
+    for softer in [4.0f32, 6.0, 8.0] {
+        let mut call = talk(26, -36.0);
+        let gain = 10f32.powf(-softer / 20.0);
+        call[12 * second..20 * second]
+            .iter_mut()
+            .for_each(|x| *x *= gain);
+        let plain = process(Config::new(RATE), &call);
+        let out = process(better(Model::Neural), &call);
+        let gains: Vec<f32> = (8 * second..26 * second)
+            .step_by(second / 2)
+            .map(|at| {
+                let part = at..at + second / 2;
+                level(&out[part.clone()]) - level(&plain[part])
+            })
+            .collect();
+        println!("{softer} dB softer: {gains:.0?}");
+        assert!(gains.iter().all(|&g| g > 9.0), "{softer}: {gains:.1?}");
+    }
+}
+
 #[test]
 fn quiet_and_loud_voices_reach_the_same_level_within_three_seconds() {
     for model in Model::ALL {
@@ -239,6 +263,33 @@ fn nothing_gets_over_the_ceiling() {
             assert!(pcm.iter().all(|x| x.unsigned_abs() <= 29_230));
         }
     }
+}
+
+/// A microphone that is turned up too far cuts the voice off, and what is left
+/// of it without the noise reaches further than that.
+#[test]
+fn full_scale_is_the_ceiling_without_it_where_that_is_wanted() {
+    let mut rng = Rng::new(3);
+    let voice: Vec<f32> = talk(10, -6.0)
+        .iter()
+        .zip(pink_noise(&mut rng, 10 * RATE as usize, 0.1))
+        .map(|(v, n)| (v + n).clamp(-1.0, 1.0))
+        .collect();
+    let mut plain = Denoiser::new(Config::new(RATE)).unwrap();
+    let mut held = Denoiser::new(Config::new(RATE)).unwrap();
+    held.set_ceiling(true);
+    let (mut want, mut got) = (vec![0.0f32; 160], vec![0.0f32; 160]);
+    let (mut over, mut same) = (0, 0);
+    for (i, frame) in voice.as_chunks::<160>().0.iter().enumerate() {
+        plain.process_frame(frame, &mut want);
+        held.process_frame(frame, &mut got);
+        let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak(&got) <= 1.0, "frame {i}: {}", peak(&got));
+        over += (peak(&want) > 1.0) as usize;
+        same += (got == want) as usize;
+    }
+    println!("{over} of 1000 frames are above full scale, {same} are left alone");
+    assert!(over > 10 && same > 700, "{over}, {same}");
 }
 
 /// A loud voice is turned down, not cut off: next to nothing is added to it.

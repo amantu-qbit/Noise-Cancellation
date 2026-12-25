@@ -2,6 +2,25 @@
 
 ## 0.2.2 (unreleased)
 
+- **Your voice stays whole when you wear headphones.** While others talked, the echo removal took
+  short pieces out of your voice, several times a minute, because it expected an echo even where there
+  was none. Now Quell notices that your microphone does not hear what is played, and leaves your voice
+  alone. With loudspeakers it takes fewer pieces out as well.
+- *Hear yourself* no longer cuts pieces out of the voice of somebody who wears headphones.
+- When you speak more softly for a while, your voice no longer drops and jumps back. After a bump
+  against the microphone a quiet voice is soon as loud as before. A sudden shout no longer sounds
+  crushed. In return, somebody else in the room who talks a little more softly than you is heard
+  better than before.
+- Without the voice enhancement the app no longer clips a loud voice either.
+- Fewer holes in the sound on a busy computer. Quell remembers for longer that it was held up and keeps
+  a little more sound in reserve, and hides the holes that are left. On a computer that is never that
+  busy nothing gets slower.
+- Windows: Quell loses nothing of what you say when the computer holds it up for a moment, and what the
+  others hear has fewer holes. They hear you about 10 milliseconds later for that.
+- Linux: a busy computer tears fewer holes into your voice.
+- Microphones on an interface with an open second input: sentences no longer begin too softly after a
+  pause, and hum on that input no longer makes your voice louder and softer. A voice that a device
+  delivers twice, once upside down, no longer comes and goes.
 - **A clean background.** It is plain white now, and a neutral dark grey in the dark theme. Before, it
   had a greenish tint in both. The design is otherwise as it was. The icon stands on white as well.
 - The mark beside an error is red, and so is the switch while Quell cannot work. Before, they had the

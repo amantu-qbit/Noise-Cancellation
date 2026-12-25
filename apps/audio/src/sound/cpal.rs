@@ -6,8 +6,9 @@ use crate::everywhere::Defaults;
 use crate::state::{Devices, Problem};
 use crate::{clock, priority};
 use ::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ::cpal::{BufferSize, StreamConfig, SupportedStreamConfig, I24};
 use ::cpal::{Device, DeviceId, Error, ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
-use ::cpal::{SupportedStreamConfig, I24};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 #[cfg(target_os = "macos")]
 #[path = "cpal/macos.rs"]
@@ -18,6 +19,22 @@ mod system;
 
 /// What Windows returns to those who may not use the microphone. There is no kind of error for it.
 const DENIED: &str = "-2147024891";
+
+/// Milliseconds of sound that the buffer of a stream on Windows has room for.
+///
+/// If nobody asks for more, Windows makes it as short as it can: 22 ms. When a busy computer holds
+/// up our thread for longer than 20 ms, a piece of what is recorded is lost then, and what is
+/// played has a hole. What is recorded is fetched as soon as it is there, so that room to spare
+/// delays nothing.
+const RECORDED: u32 = 100;
+/// What is played always fills its buffer, and is heard later by as much as that is longer. So
+/// there is one block of 10 ms more in it than Windows would have, and no more than that.
+const PLAYED: u32 = 32;
+
+/// Whether the last attempt to open a stream has failed for no reason that is known. It may have
+/// been the buffer: by the book, Windows chooses that for streams like ours. The next attempt,
+/// which is made in a moment, leaves the choice to it.
+static DECLINED: AtomicBool = AtomicBool::new(false);
 
 pub struct Host;
 
@@ -111,9 +128,23 @@ fn find(id: &str) -> Result<Device, Problem> {
 }
 
 fn run(stream: Result<::cpal::Stream, Error>) -> Result<Stream, Problem> {
-    let stream = stream.map_err(told)?;
+    let stream = stream.map_err(|error| {
+        let problem = told(error);
+        DECLINED.store(problem == odd(), Relaxed);
+        problem
+    })?;
     stream.play().map_err(told)?;
     Ok(Box::new(stream))
+}
+
+/// `config` with a buffer that has room for so many milliseconds, if it is ours. On a Mac it is that
+/// of the device, and would change for every program.
+fn roomy(config: &SupportedStreamConfig, milliseconds: u32) -> StreamConfig {
+    let mut config = config.config();
+    if cfg!(target_os = "windows") && !DECLINED.swap(false, Relaxed) {
+        config.buffer_size = BufferSize::Fixed(config.sample_rate * milliseconds / 1000);
+    }
+    config
 }
 
 fn record<T>(
@@ -134,7 +165,7 @@ where
             samples.iter().map(|sample| f32::from_sample(*sample)),
         );
     };
-    device.build_input_stream(config.config(), take, ended(lost), None)
+    device.build_input_stream(roomy(&config, RECORDED), take, ended(lost), None)
 }
 
 fn play<T>(
@@ -149,13 +180,17 @@ where
     let channels = config.channels() as usize;
     // More than any device asks for at once.
     let mut frames = vec![[0.0; 2]; config.sample_rate() as usize];
-    let mut raise = first();
+    let (mut raise, mut dry, mut heard) = (first(), dry(), false);
     let fill = move |samples: &mut [T], _: &_| {
         let now = clock::now();
         raise();
+        if dry(samples.len()) && heard {
+            supply.broke();
+        }
         for samples in samples.chunks_mut(channels * frames.len()) {
             let frames = &mut frames[..samples.len() / channels];
             supply.fill(now, frames);
+            heard = frames.iter().any(|frame| *frame != [0.0; 2]);
             for (samples, [left, right]) in samples.chunks_exact_mut(channels).zip(frames) {
                 match samples {
                     [front_left, front_right, others @ ..] => {
@@ -168,7 +203,7 @@ where
             }
         }
     };
-    device.build_output_stream(config.config(), fill, ended(lost), None)
+    device.build_output_stream(roomy(&config, PLAYED), fill, ended(lost), None)
 }
 
 /// Raises the priority of the thread that calls it first. On Windows cpal leaves the thread of a
@@ -178,6 +213,19 @@ fn first() -> impl FnMut() + Send {
     move || {
         if !std::mem::replace(&mut done, true) {
             priority::raise();
+        }
+    }
+}
+
+/// Tells whether an output has run dry, by how many samples it asks for. On Windows every block
+/// fills the buffer up, so all of it is asked for at first, and never again while anything is left.
+fn dry() -> impl FnMut(usize) -> bool + Send {
+    let mut room = None;
+    move |asked| match room {
+        Some(room) => cfg!(target_os = "windows") && asked >= room,
+        None => {
+            room = Some(asked);
+            false
         }
     }
 }
@@ -208,5 +256,49 @@ fn told(error: Error) -> Problem {
         ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => gone(),
         ErrorKind::HostUnavailable => mute(),
         _ => odd(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::cpal::SupportedBufferSize;
+
+    #[test]
+    fn windows_gives_more_room_than_it_must_unless_it_declines() {
+        let blocks = SupportedBufferSize::Range { min: 480, max: 480 };
+        let config = SupportedStreamConfig::new(2, 48_000, blocks, SampleFormat::F32);
+        let asks = |milliseconds| roomy(&config, milliseconds).buffer_size;
+        let room = |frames| match cfg!(target_os = "windows") {
+            true => BufferSize::Fixed(frames),
+            false => BufferSize::Default,
+        };
+        let fails = |kind| assert!(run(Err(Error::new(kind))).is_err());
+        assert_eq!(asks(RECORDED), room(4800));
+        assert_eq!(asks(PLAYED), room(1536));
+        // What Windows says to a buffer that it does not want is no kind of its own.
+        for kind in [ErrorKind::UnsupportedConfig, ErrorKind::BackendError] {
+            fails(kind);
+            assert_eq!(asks(RECORDED), BufferSize::Default);
+            assert_eq!(asks(RECORDED), room(4800), "only once");
+        }
+        // Another buffer would not help here.
+        fails(ErrorKind::DeviceBusy);
+        assert_eq!(asks(PLAYED), room(1536));
+    }
+
+    #[test]
+    fn an_output_of_windows_has_run_dry_when_it_asks_for_everything_again() {
+        let mut dry = dry();
+        for (asked, empty) in [
+            (3072, false),
+            (960, false),
+            // Two blocks late, and there is still a little left.
+            (2880, false),
+            (3072, true),
+            (960, false),
+        ] {
+            assert_eq!(dry(asked), empty && cfg!(target_os = "windows"), "{asked}");
+        }
     }
 }

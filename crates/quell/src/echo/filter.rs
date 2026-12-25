@@ -187,6 +187,7 @@ impl Filter {
 
     /// What of the blocks from `delay` on comes back now. Before that the
     /// doubt grows a little: the way may have changed since the last block.
+    /// No factor is left with less than the share `open` of its first doubt.
     ///
     /// # Safety
     /// The processor must have the instructions of `S`.
@@ -195,6 +196,7 @@ impl Filter {
         &mut self,
         spectra: &Spectra,
         delay: usize,
+        open: f32,
         expected: &mut Expected,
     ) {
         let half = S::splat(0.5);
@@ -212,6 +214,7 @@ impl Filter {
                 // neighbours.
                 let own = S::splat(0.5 * self.change);
                 let others = S::splat(0.5 * self.change * *size);
+                let least = S::splat(open * ignorance(i));
                 let mut sum = S::splat(0.0);
                 for k in (0..STRIDE).step_by(S::N) {
                     let x_re = S::load_i16(played.re.as_ptr().add(k)).mul(scale);
@@ -230,7 +233,7 @@ impl Filter {
                     let square = w_im.mul_add(w_im, w_re.mul(w_re));
                     sum = sum.add(square);
                     let at = part.doubt.as_mut_ptr().add(k);
-                    let doubt = square.mul_add(own, S::load(at).add(others));
+                    let doubt = square.mul_add(own, S::load(at).add(others)).max(least);
                     doubt.store(at);
                     let power = x_im.mul_add(x_im, x_re.mul(x_re));
                     // A block of the microphone is half a block of the

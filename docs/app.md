@@ -148,7 +148,8 @@ noise out, and what is right of it goes to the others.
   but your voice is left. Further down some of the room stays, which sounds
   more natural when it is not very loud.
 - **Take out loudspeaker echo** is for calls without headphones: the others no
-  longer hear themselves coming out of your loudspeakers.
+  longer hear themselves coming out of your loudspeakers. With headphones on
+  you can leave it on: Quell notices that there is no echo.
 - **Make my voice sound better** evens out what your microphone does to your
   voice. Quell listens to how you sound, and takes away boom and mud, softens a
   sharp s and brings you to the same comfortable loudness, whether you sit
@@ -159,7 +160,8 @@ noise out, and what is right of it goes to the others.
   computer while Quell runs. Switch it off if you would rather pick it in each
   app by hand. If another program insists on a microphone of its own, Quell
   gives way and switches this off by itself.
-- **Hear yourself** plays to you what the others get. Put headphones on first.
+- **Hear yourself** plays to you what the others get. Put headphones on first:
+  loudspeakers may howl, because Quell leaves your own voice alone then.
 - **Hear the difference** records you for six seconds and lets you flip between
   before and after.
 - **Clean sound goes to** is *Your call app*, unless you want it to go to
@@ -203,9 +205,12 @@ of MP4 and MKV videos, and saves WAV.
 ## What it costs
 
 - **Time.** The others hear you a little later: by about 65 to 85 milliseconds
-  on Linux and macOS, and by about 155 on Windows, some 100 of which pass in
+  on Linux and macOS, and by about 165 on Windows, some 100 of which pass in
   VB-CABLE. Up to 50 more come on top if that is what it takes to catch the
-  echo of your loudspeakers.
+  echo of your loudspeakers. A computer that is so busy with other work that it
+  keeps holding up the sound needs another 10 to 50, and 75 at the most, or your
+  voice would break off each time. On Linux up to 50 more can wait for the
+  device then.
 - **Work.** Cleaning your voice takes less than 1 % of one processor core
   during a call, and nothing in between. Passing the sound on comes on top, and
   drawing the window while it is on show takes more than either.
@@ -229,7 +234,12 @@ look into System Settings, *Privacy & Security*, *Screen & System Audio
 Recording*: Quell has to be allowed to record system audio there. It does not
 work with a headset or device that is microphone and loudspeaker in one, but
 with those there is rarely an echo. The first words of an echo may still get
-through while Quell learns your room.
+through while Quell learns your room, or when you pull out your headphones.
+
+**I hear myself, and the others hardly hear me.** Another program plays your
+microphone back to you: *Listen to this device* in Windows, a program for
+recording, or that of your mixer or headset. To Quell this is an echo, and it
+takes your voice out with it. Switch that off, or *Take out loudspeaker echo*.
 
 **The others hear what my computer plays.** On Windows this happens when the
 cable has become the output for everything. Quell warns you then and opens the

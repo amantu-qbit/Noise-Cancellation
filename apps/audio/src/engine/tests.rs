@@ -342,12 +342,16 @@ fn it_tells_what_is_new_and_nothing_else() {
     // After the first word.
     sleep(Duration::from_millis(300));
     let before = [count(false), count(true)];
+    let begun = clock::now();
     sleep(Duration::from_secs(2));
+    // A computer that has other things to do draws fewer of them in a second, never more.
+    bench.until("pictures go on", |_| count(true) >= before[1] + 20);
     assert_eq!(count(false), before[0], "nothing has changed");
     let pictures = count(true) - before[1];
+    let seconds = clock::now() - begun;
     assert!(
-        (20..=70).contains(&pictures),
-        "{pictures} pictures in two seconds"
+        pictures as f64 <= 35.0 * seconds,
+        "{pictures} pictures in {seconds} seconds"
     );
     bench.set_watched(false);
     bench.until_done();
@@ -814,6 +818,58 @@ fn how_early_an_echo_comes_is_remembered_for_each_pair_of_devices() {
     bench.computer.room().set_default_output("speaker");
     bench.until_open(&["mic", OURS[0], "speaker"]);
     until_held("it is known that the echo comes early", 0.02);
+}
+
+#[test]
+fn whether_there_is_an_echo_is_remembered_for_each_pair_of_devices() {
+    let bench = Bench::with(Choices::default(), |room| {
+        // The microphone does not hear what they play: they are headphones, but do not say so.
+        room.quirks("speaker").shares = true;
+    });
+    let echo = || bench.figures().is_some_and(|figures| figures.echo);
+    let never = |output| {
+        bench.until_open(&["mic", OURS[0], output]);
+        bench.until_running();
+        for _ in 0..100 {
+            assert!(!echo(), "{output}: nobody should have expected an echo");
+            sleep(Duration::from_millis(10));
+        }
+    };
+    bench.set_live(true);
+    bench.until("there might be an echo", |_| echo());
+    bench.until("there is none", |_| !echo());
+    // A headset need not be listened to for that, and what is known is not found out again.
+    for output in ["headset", "speaker"] {
+        bench.computer.room().set_default_output(output);
+        never(output);
+    }
+    // Now they are pulled out.
+    bench.computer.room().quirks("mic").shares = true;
+    bench.until("the microphone hears the speakers", |_| echo());
+}
+
+#[test]
+fn headphones_that_share_a_name_with_loudspeakers_are_told_apart() {
+    let set_kind = |room: &mut Room, kind| {
+        let mut outputs = room.devices.outputs.iter_mut();
+        outputs.find(|device| device.id == "speaker").unwrap().kind = kind;
+    };
+    let bench = Bench::with(Choices::default(), |room| {
+        // The microphone does not hear what they play, so only the kind tells of an echo.
+        room.quirks("speaker").shares = true;
+        set_kind(room, Kind::Headset);
+    });
+    let echo = || bench.figures().is_some_and(|figures| figures.echo);
+    bench.set_live(true);
+    bench.until_running();
+    for _ in 0..50 {
+        assert!(!echo(), "they are headphones");
+        sleep(Duration::from_millis(10));
+    }
+    set_kind(&mut bench.computer.room(), Kind::Builtin);
+    bench.until("the loudspeakers may be heard", |_| echo());
+    set_kind(&mut bench.computer.room(), Kind::Headset);
+    bench.until("the headphones are back", |_| !echo());
 }
 
 #[test]
@@ -1351,8 +1407,14 @@ fn a_damaged_file_is_done_and_tells_what_is_missing() {
     assert_eq!((whole.duration, damaged.duration), (Some(1.0), Some(1.0)));
     // Apart from that it is like any other.
     bench.file_play(2, Side::After, 0.9);
-    bench.until("it plays", |state| state.playing.is_some());
-    let state = bench.until("it is over", |state| state.playing.is_none());
+    let is_end = |event: &Event| match event {
+        Event::Playback(Playback { id: 2, position }) => *position == 1.0,
+        _ => false,
+    };
+    let state = bench.until("it is played to the end", |state| {
+        let told = bench.told.lock().unwrap();
+        state.playing.is_none() && told.iter().any(|(_, event)| is_end(event))
+    });
     assert_eq!(state.live.error, None);
 }
 

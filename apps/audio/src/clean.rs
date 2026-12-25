@@ -15,8 +15,11 @@ impl Cleaner {
     /// With `echo` it removes what comes from the loudspeakers, whose sound it needs for that.
     pub fn new(rate: u32, model: Model, limit_db: f32, echo: bool) -> Result<Self, Error> {
         let config = config(rate, model, limit_db, false).echo_cancellation(echo);
+        let mut denoiser = Denoiser::new(config)?;
+        // What is above full scale would be cut off by the device.
+        denoiser.set_ceiling(true);
         Ok(Self {
-            denoiser: Denoiser::new(config)?,
+            denoiser,
             model,
             limit_db,
             voice: false,
@@ -57,6 +60,18 @@ impl Cleaner {
         self.denoiser.set_voice(learned);
     }
 
+    /// Whether the microphone hears the loudspeakers, as far as that is known by now. Nobody can
+    /// tell if no echo is to be removed.
+    pub fn finds_echo(&self) -> Option<bool> {
+        let looks = self.denoiser.config().echo_cancellation;
+        looks.then(|| self.denoiser.finds_echo())
+    }
+
+    /// Begin with what is known about that already.
+    pub fn expect_echo(&mut self, there: bool) {
+        self.denoiser.expect_echo(there);
+    }
+
     /// Clean a frame of 10 ms, and tell what has been learned about it.
     ///
     /// `speaker` is what the loudspeakers play, on the clock of the microphone and always the same
@@ -87,4 +102,37 @@ fn suited(model: Model, limit_db: f32) -> f32 {
         0.0,
         quell::Model::from(model).default_attenuation_limit_db(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quell::synth::{rms, speech_like, white_noise, Rng};
+
+    /// A microphone that is turned up too far cuts the voice off. What is left of it without the
+    /// noise reaches further than that, and the device would cut it off once more.
+    #[test]
+    fn nothing_leaves_above_full_scale() {
+        const RATE: usize = 48_000;
+        let mut rng = Rng::new(5);
+        let voice = speech_like(&mut rng, RATE as u32, 6 * RATE);
+        let gain = 0.5 / rms(&voice);
+        let noise = white_noise(&mut rng, voice.len(), 0.1);
+        let heard: Vec<f32> = voice
+            .iter()
+            .zip(&noise)
+            .map(|(v, n)| (gain * v + n).clamp(-1.0, 1.0))
+            .collect();
+        let mut plain = Denoiser::new(config(RATE as u32, Model::Neural, 60.0, false)).unwrap();
+        let mut cleaner = Cleaner::new(RATE as u32, Model::Neural, 60.0, false).unwrap();
+        let (mut without, mut most) = (0.0f32, 0.0f32);
+        let mut clean = [0.0; RATE / 100];
+        for frame in heard.as_chunks::<{ RATE / 100 }>().0 {
+            plain.process_frame(frame, &mut clean);
+            without = clean.iter().fold(without, |m, x| m.max(x.abs()));
+            cleaner.process_pair(frame, &[0.0; RATE / 100], &mut clean);
+            most = clean.iter().fold(most, |m, x| m.max(x.abs()));
+        }
+        assert!(without > 1.02 && most <= 1.0, "{without}, {most}");
+    }
 }

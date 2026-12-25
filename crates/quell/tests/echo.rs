@@ -121,18 +121,51 @@ fn without_a_loudspeaker_nothing_changes() {
     }
 }
 
+/// A sentence, over and over, and its sample rate. It is not made up: the
+/// network has learned what a voice sounds like.
+fn talk(times: usize) -> (Vec<f32>, u32) {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/typing_clean.wav");
+    let (spec, sentence) = quell::wav::read_file(file).unwrap();
+    (sentence.repeat(times), spec.sample_rate)
+}
+
+/// Somebody else, as loud as `level`.
+fn somebody(seed: u64, rate: u32, len: usize, level: f32) -> Vec<f32> {
+    let voice = speech_like(&mut Rng::new(seed), rate, len);
+    let gain = level / rms(&voice);
+    voice.iter().map(|x| gain * x).collect()
+}
+
+/// What comes out, and for every frame whether there seems to be an echo.
+fn follow(denoiser: &mut Denoiser, played: &[f32], heard: &[f32]) -> (Vec<f32>, Vec<bool>) {
+    let size = denoiser.frame_size();
+    let (mut out, mut found) = (vec![0.0; heard.len()], Vec::new());
+    let blocks = played.chunks_exact(size).zip(heard.chunks_exact(size));
+    for ((played, heard), out) in blocks.zip(out.chunks_exact_mut(size)) {
+        denoiser.play(played);
+        denoiser.process_frame(heard, out);
+        found.push(denoiser.finds_echo());
+    }
+    (out, found)
+}
+
+/// By how many dB a voice is softer than it should be at the worst moment:
+/// of all pieces of 10 ms at 16 kHz in which it is loud, the one that has
+/// lost the most.
+fn most_lost(voice: &[f32], out: &[f32]) -> f32 {
+    let [voice, out] = [voice, out].map(|x| x.chunks(160).map(rms).collect::<Vec<_>>());
+    let loudest = voice.iter().fold(0.0f32, |m, x| m.max(*x));
+    let pieces = voice.iter().zip(&out).filter(|(v, _)| **v > 0.05 * loudest);
+    pieces.map(|(v, out)| db(v / out)).fold(0.0, f32::max)
+}
+
 #[test]
 fn headphones_cost_the_talker_little() {
-    // Not made up: the network has learned what a voice sounds like.
-    let sentence = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/typing_clean.wav");
-    let (spec, sentence) = quell::wav::read_file(sentence).unwrap();
-    let near: Vec<f32> = [&sentence[..]; 4].concat();
+    let (near, rate) = talk(4);
     let mut played: Vec<f32> = near.iter().rev().copied().collect();
-    played.rotate_left(spec.sample_rate as usize / 2);
+    played.rotate_left(rate as usize / 2);
     for model in Model::ALL {
-        let config = Config::new(spec.sample_rate)
-            .model(model)
-            .echo_cancellation(true);
+        let config = Config::new(rate).model(model).echo_cancellation(true);
         let alone = run(config.clone(), &[], &near);
         let out = run(config, &played, &near);
         let end = near.len() / 2..;
@@ -140,6 +173,229 @@ fn headphones_cost_the_talker_little() {
         assert!(
             change.abs() < 1.0,
             "{model}: the talker changed by {change:.1} dB"
+        );
+    }
+}
+
+/// The whole of the voice may be as loud as before and still lack a syllable
+/// here and there. Two things may take it: the network, which knows what is
+/// played, and the filters, which look for that in the voice.
+#[test]
+fn what_headphones_play_takes_no_piece_of_the_voice() {
+    let (voice, rate) = talk(5);
+    let near: Vec<f32> = voice.iter().map(|x| 0.3 * x).collect();
+    let config = Config::new(rate).echo_cancellation(true);
+    let run = |there: bool, played: &[f32], heard: &[f32]| {
+        let mut denoiser = Denoiser::new(config.clone()).unwrap();
+        denoiser.expect_echo(there);
+        follow(&mut denoiser, played, heard).0
+    };
+    let silence = vec![0.0; near.len()];
+    let alone = run(true, &silence, &near);
+    for seed in [28, 31, 46] {
+        let played = somebody(seed, rate, near.len(), 0.05);
+        // It takes a few seconds to find out that there is no echo.
+        for (there, from) in [(true, 6 * rate as usize), (false, 0)] {
+            let out = run(there, &played, &near);
+            let lost = most_lost(&alone[from..], &out[from..]);
+            println!("voice {seed}, an echo expected: {there}: {lost:.1} dB");
+            assert!(
+                lost < 2.0,
+                "voice {seed}, an echo expected: {there}: a piece is {lost:.1} dB softer"
+            );
+        }
+    }
+}
+
+/// Headphones leak, which stands out in every pause where the room is quiet.
+/// But what is left of it behind the filters is far softer than anybody could
+/// hear.
+#[test]
+fn a_leak_that_nobody_can_hear_counts_as_none() {
+    let (voice, rate) = talk(5);
+    let voice: Vec<f32> = voice.iter().map(|x| 0.3 * x).collect();
+    let near = sum(&voice, &white_noise(&mut Rng::new(202), voice.len(), 1e-4));
+    let config = Config::new(rate).echo_cancellation(true);
+    let run = |played: &[f32], heard: &[f32]| {
+        follow(&mut Denoiser::new(config.clone()).unwrap(), played, heard)
+    };
+    let alone = run(&vec![0.0; near.len()], &near).0;
+    let from = 8 * rate as usize;
+    for seed in [8, 44, 58] {
+        let played = somebody(seed, rate, near.len(), 0.05);
+        let leak = through_a_room(&played, rate, 0.02, 201);
+        let gain = 10f32.powf(-35.0 / 20.0) * rms(&voice) / rms(&leak);
+        let leak: Vec<f32> = leak.iter().map(|x| gain * x).collect();
+        let (out, found) = run(&played, &sum(&near, &leak));
+        let lost = most_lost(&alone[from..], &out[from..]);
+        let last = found.iter().rposition(|&there| there);
+        println!("voice {seed}: {lost:.1} dB, an echo up to frame {last:?}");
+        assert!(last < Some(800), "voice {seed}: an echo in frame {last:?}");
+        assert!(
+            lost < 4.0,
+            "voice {seed}: a piece of the voice is {lost:.1} dB softer"
+        );
+    }
+}
+
+/// Somebody pulls out the headphones. By then the filters have heard for ten
+/// seconds that nothing comes back.
+#[test]
+fn an_echo_that_nobody_expected_is_noticed_and_goes_as_well() {
+    for (rate, one, other) in [(8_000, 228, 22), (16_000, 234, 28), (48_000, 234, 28)] {
+        let second = rate as usize;
+        let begin = 10 * second;
+        let played = somebody(other, rate, 16 * second, 0.05);
+        let mut echo = through_a_room(&played, rate, 0.02, 6);
+        echo[..begin].fill(0.0);
+        let near = [
+            &somebody(one, rate, begin, 0.03)[..],
+            &vec![0.0; 6 * second],
+        ]
+        .concat();
+        let noise = white_noise(&mut Rng::new(212), echo.len(), 1e-4);
+        let heard = sum(&sum(&near, &echo), &noise);
+        for model in Model::ALL {
+            let config = Config::new(rate).model(model).echo_cancellation(true);
+            let mut denoiser = Denoiser::new(config).unwrap();
+            denoiser.expect_echo(false);
+            let (out, found) = follow(&mut denoiser, &played, &heard);
+            let first = found.iter().position(|&there| there);
+            println!("{model}, {rate} Hz: noticed in frame {first:?}");
+            assert!(
+                first.is_some_and(|first| (1000..1200).contains(&first)),
+                "{model}, {rate} Hz: noticed in frame {first:?}"
+            );
+            assert!(!found[1200..].contains(&false), "{model}, {rate} Hz: lost");
+            let end = begin + 3 * second..;
+            let reduction = db(rms(&heard[end.clone()]) / rms(&out[end]));
+            assert!(
+                reduction > 30.0,
+                "{model}, {rate} Hz: the echo is only {reduction:.1} dB softer"
+            );
+        }
+    }
+}
+
+/// Two people who talk at the same time are the hard case: each of them makes
+/// it harder to see what the other one does.
+#[test]
+fn whether_there_is_an_echo_is_settled_soon_and_only_once() {
+    for rate in [8_000, 16_000, 48_000] {
+        let len = 30 * rate as usize;
+        let near = somebody(321, rate, len, 0.05);
+        let played = somebody(322, rate, len, 0.05);
+        let echo = through_a_room(&played, rate, 0.05, 223);
+        let noise = white_noise(&mut Rng::new(224), len, 1e-3);
+        for (what, gain) in [("headphones", 0.0), ("soft", 0.3), ("loud", 5.0)] {
+            let echo: Vec<f32> = echo.iter().map(|x| gain * x).collect();
+            let heard = sum(&sum(&near, &echo), &noise);
+            let config = Config::new(rate).model(Model::Statistical);
+            let mut denoiser = Denoiser::new(config.echo_cancellation(true)).unwrap();
+            let (_, found) = follow(&mut denoiser, &played, &heard);
+            let changes = found.windows(2).filter(|pair| pair[0] != pair[1]).count();
+            let last = found.iter().rposition(|&there| there);
+            println!("{rate} Hz, {what}: {changes} changes, there until {last:?}");
+            if gain == 0.0 {
+                assert!(changes == 1 && last < Some(400), "{rate} Hz: {last:?}");
+            } else {
+                assert!(changes == 0, "{rate} Hz, {what}: {changes} changes");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_denoiser_begins_with_what_is_known_about_an_echo() {
+    let mut denoiser = Denoiser::new(Config::new(16_000)).unwrap();
+    assert!(!denoiser.finds_echo(), "nobody looks for one");
+    denoiser.set_echo_cancellation(true);
+    assert!(denoiser.finds_echo(), "there may be one");
+    for there in [false, true] {
+        denoiser.expect_echo(there);
+        assert_eq!(denoiser.finds_echo(), there);
+        denoiser.reset();
+        assert_eq!(denoiser.finds_echo(), there, "after a reset");
+        denoiser.set_echo_cancellation(false);
+        assert!(!denoiser.finds_echo(), "it is turned off");
+        denoiser.set_echo_cancellation(true);
+        assert_eq!(denoiser.finds_echo(), there, "turned on again");
+    }
+    // It holds only until the sound says something else.
+    let len = 8 * 16_000;
+    let played = somebody(231, 16_000, len, 0.05);
+    let near = somebody(232, 16_000, len, 0.05);
+    let heard = sum(&near, &white_noise(&mut Rng::new(233), len, 1e-4));
+    let (_, found) = follow(&mut denoiser, &played, &heard);
+    assert!(found[0] && !found[found.len() - 1], "there is none");
+    denoiser.reset();
+    assert!(denoiser.finds_echo(), "there may be one again");
+}
+
+/// The network must learn from what it gets in the engine.
+#[test]
+fn the_training_is_told_of_an_echo_only_while_there_seems_to_be_one() {
+    let rate = 16_000;
+    let len = 8 * rate as usize;
+    let played = somebody(241, rate, len, 0.05);
+    let noise = white_noise(&mut Rng::new(243), len, 1e-4);
+    let near = sum(&somebody(242, rate, len, 0.05), &noise);
+    let echo = through_a_room(&played, rate, 0.05, 244);
+    for (there, heard) in [(false, near.clone()), (true, sum(&near, &echo))] {
+        let config = Config::new(rate).model(Model::Statistical);
+        let mut denoiser = Denoiser::new(config.echo_cancellation(true)).unwrap();
+        let (_, found) = follow(&mut denoiser, &played, &heard);
+        let mut canceller = quell::training::Canceller::new(rate).unwrap();
+        let blocks = played
+            .as_chunks::<160>()
+            .0
+            .iter()
+            .zip(heard.as_chunks::<160>().0);
+        let told: Vec<bool> = blocks
+            .map(|(played, heard)| {
+                let (mut out, mut echo, mut reference) = ([0.0; 160], [0.0; 161], [0.0; 161]);
+                canceller.process(heard, played, &mut out, &mut echo, &mut reference);
+                echo.iter().chain(&reference).any(|&power| power > 0.0)
+            })
+            .collect();
+        let silent = found.iter().zip(&told).all(|(found, told)| *found || !told);
+        assert!(silent, "told of an echo that the engine does not find");
+        // At first there might be one.
+        assert!(told[..100].contains(&true));
+        assert_eq!(told[700..].contains(&true), there);
+    }
+}
+
+/// It learns how loud a voice is from what is louder than the echo that is
+/// left, not from what is louder than the whole echo was.
+#[test]
+fn a_loud_echo_does_not_keep_the_enhancement_from_learning() {
+    let (voice, rate) = talk(2);
+    let second = rate as usize;
+    let gain = 0.01 / rms(&voice);
+    let near: Vec<f32> = voice.iter().map(|x| gain * x).collect();
+    let config = Config::new(rate)
+        .echo_cancellation(true)
+        .voice_enhancement(true);
+    let silence = vec![0.0; near.len()];
+    let mut denoiser = Denoiser::new(config.clone()).unwrap();
+    let (alone, _) = follow(&mut denoiser, &silence, &near);
+    for seed in [50, 161] {
+        let mut played = speech_like(&mut Rng::new(seed), rate, near.len());
+        played[2 * second..].fill(0.0);
+        let echo = through_a_room(&played, rate, 0.05, 162);
+        // Five times as loud as the voice.
+        let gain = 0.05 / rms(&echo[..2 * second]);
+        let echo: Vec<f32> = echo.iter().map(|x| gain * x).collect();
+        let mut denoiser = Denoiser::new(config.clone()).unwrap();
+        let (out, _) = follow(&mut denoiser, &played, &sum(&near, &echo));
+        // The moment the others are silent.
+        let after = 2 * second + 2400..3 * second + 2400;
+        let change = db(rms(&out[after.clone()]) / rms(&alone[after]));
+        println!("voice {seed}: {change:.1} dB");
+        assert!(
+            change > -3.0,
+            "voice {seed}: the talker is {change:.1} dB softer than without the echo"
         );
     }
 }
