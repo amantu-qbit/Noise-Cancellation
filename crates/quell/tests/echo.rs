@@ -346,7 +346,11 @@ fn the_training_is_told_of_an_echo_only_while_there_seems_to_be_one() {
         let mut denoiser = Denoiser::new(config.echo_cancellation(true)).unwrap();
         let (_, found) = follow(&mut denoiser, &played, &heard);
         let mut canceller = quell::training::Canceller::new(rate).unwrap();
-        let blocks = played.chunks_exact(160).zip(heard.chunks_exact(160));
+        let blocks = played
+            .as_chunks::<160>()
+            .0
+            .iter()
+            .zip(heard.as_chunks::<160>().0);
         let told: Vec<bool> = blocks
             .map(|(played, heard)| {
                 let (mut out, mut echo, mut reference) = ([0.0; 160], [0.0; 161], [0.0; 161]);
