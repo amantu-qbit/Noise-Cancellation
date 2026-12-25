@@ -1,11 +1,12 @@
 # Changes
 
-## 0.2.2 (unreleased)
+## 0.2.2 (25 December 2026)
 
 - **Your voice stays whole when you wear headphones.** While others talked, the echo removal took
   short pieces out of your voice, several times a minute, because it expected an echo even where there
   was none. Now Quell notices that your microphone does not hear what is played, and leaves your voice
-  alone. With loudspeakers it takes fewer pieces out as well.
+  alone. With loudspeakers it takes fewer pieces out as well. If you pull the headphones out in the
+  middle of a call, it takes a second or two until the echo is gone.
 - *Hear yourself* no longer cuts pieces out of the voice of somebody who wears headphones.
 - When you speak more softly for a while, your voice no longer drops and jumps back. After a bump
   against the microphone a quiet voice is soon as loud as before. A sudden shout no longer sounds
