@@ -33,20 +33,20 @@ voices, so it is at a loss with sounds that come and go.
 
 **The neural model** has listened to thousands of voices and noises. It gathers
 the spectrum into 32 bands, narrow at the bottom and wide at the top, as the
-ear does, and keeps 32 numbers for each. Four times in a row, the bands first
+ear does, and keeps 32 numbers for each. Eight times in a row, the bands first
 exchange what they know, then update a memory that says what each has heard in
 the last second or so. At the end each frequency gets a filter over three
 neighbouring frames, which can weaken noise that sits between the harmonics of
 a voice. One of these frames is the next one, hence the extra 10 ms of delay.
 
-That comes to 740,000 multiplications per frame. The network looks at
+That comes to 1,420,000 multiplications per frame. The network looks at
 everything up to 8 kHz at any sample rate. A much smaller one, which knows what
 the large one thinks, turns down what lies above in eight bands.
 
 The network has no notion of loudness: every number it sees is divided by the
 usual level of the microphone. A bump against the desk drives that level up. If
-it ends up far above the voice, it comes down again as soon as somebody talks,
-even into a very quiet microphone.
+it ends up far above the voice, it comes down again within moments, even with a
+very quiet microphone.
 
 It has been trained from the ground up on openly licensed recordings;
 [`training/`](../training/README.md) names them all and has the program.
