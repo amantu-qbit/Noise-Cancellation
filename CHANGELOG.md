@@ -18,6 +18,9 @@
 - Windows: Quell loses nothing of what you say when the computer holds it up for a moment, and what the
   others hear has fewer holes. They hear you about 10 milliseconds later for that.
 - Linux: a busy computer tears fewer holes into your voice.
+- macOS: after a moment in which the computer could not keep up, the recording of what the loudspeakers
+  play could stay silent, and the others heard their echo from then on. Quell notices that now and
+  begins a new recording.
 - Microphones on an interface with an open second input: sentences no longer begin too softly after a
   pause, and hum on that input no longer makes your voice louder and softer. A voice that a device
   delivers twice, once upside down, no longer comes and goes.

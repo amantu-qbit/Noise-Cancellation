@@ -8,7 +8,8 @@ use crate::{clock, priority};
 use ::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ::cpal::{BufferSize, StreamConfig, SupportedStreamConfig, I24};
 use ::cpal::{Device, DeviceId, Error, ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
 #[path = "cpal/macos.rs"]
@@ -85,6 +86,10 @@ impl Sound for Host {
             }
         };
         let config = config.map_err(told)?;
+        let deaf = match source {
+            Source::Speakers(_) if cfg!(target_os = "macos") => Some(Deaf::new(clock::now())),
+            _ => None,
+        };
         let record = match config.sample_format() {
             SampleFormat::F32 => record::<f32>,
             SampleFormat::I32 => record::<i32>,
@@ -96,7 +101,7 @@ impl Sound for Host {
             rate: config.sample_rate(),
             channels: config.channels() as usize,
         };
-        run(record(&device, config, begin(format), lost))
+        run(record(&device, config, begin(format), deaf, lost))
     }
 
     fn play(
@@ -151,6 +156,7 @@ fn record<T>(
     device: &Device,
     config: SupportedStreamConfig,
     mut capture: Capture,
+    mut deaf: Option<Deaf>,
     lost: Lost,
 ) -> Result<::cpal::Stream, Error>
 where
@@ -158,14 +164,21 @@ where
     f32: FromSample<T>,
 {
     let mut raise = first();
+    let end = End::new(lost);
+    let told = end.clone();
     let take = move |samples: &[T], _: &_| {
         raise();
-        capture.take(
-            clock::now(),
-            samples.iter().map(|sample| f32::from_sample(*sample)),
-        );
+        let now = clock::now();
+        let sound = samples.iter().map(|sample| f32::from_sample(*sample));
+        if let Some(deaf) = &mut deaf {
+            let silent = sound.clone().all(|sample| sample == 0.0);
+            if deaf.is(now, told.overloads.load(Relaxed), silent) {
+                told.tell(odd());
+            }
+        }
+        capture.take(now, sound);
     };
-    device.build_input_stream(roomy(&config, RECORDED), take, ended(lost), None)
+    device.build_input_stream(roomy(&config, RECORDED), take, end.ears(), None)
 }
 
 fn play<T>(
@@ -203,7 +216,7 @@ where
             }
         }
     };
-    device.build_output_stream(roomy(&config, PLAYED), fill, ended(lost), None)
+    device.build_output_stream(roomy(&config, PLAYED), fill, End::new(lost).ears(), None)
 }
 
 /// Raises the priority of the thread that calls it first. On Windows cpal leaves the thread of a
@@ -230,16 +243,84 @@ fn dry() -> impl FnMut(usize) -> bool + Send {
     }
 }
 
-/// Tells `lost` that a stream has ended, and keeps to itself what a stream survives.
-fn ended(lost: Lost) -> impl FnMut(Error) + Send + 'static {
-    let mut lost = Some(lost);
-    move |error| match error.kind() {
-        ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun => {}
-        _ => {
-            if let Some(lost) = lost.take() {
-                lost(told(error));
-            }
+/// Tells whoever has opened a stream that it has ended, but only once.
+#[derive(Clone)]
+struct End {
+    lost: Arc<Mutex<Option<Lost>>>,
+    /// How many times the device could not keep up.
+    overloads: Arc<AtomicU32>,
+}
+
+impl End {
+    fn new(lost: Lost) -> Self {
+        Self {
+            lost: Arc::new(Mutex::new(Some(lost))),
+            overloads: Arc::default(),
         }
+    }
+
+    fn tell(&self, problem: Problem) {
+        let lost = self.lost.lock().ok().and_then(|mut lost| lost.take());
+        if let Some(lost) = lost {
+            lost(problem);
+        }
+    }
+
+    /// What listens to the errors of the stream, and keeps to itself what a stream survives.
+    fn ears(self) -> impl FnMut(Error) + Send + 'static {
+        move |error| match error.kind() {
+            ErrorKind::Xrun => {
+                self.overloads.fetch_add(1, Relaxed);
+            }
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
+            _ => self.tell(told(error)),
+        }
+    }
+}
+
+/// Finds out that a recording of the loudspeakers has gone deaf.
+///
+/// That happens on a Mac that could not keep up for a moment: the loudspeakers play on and the
+/// blocks go on coming, but there is nothing in them any more. Only a new recording hears something
+/// again. While nothing is played there is silence as well, so it counts only after an overload.
+struct Deaf {
+    opened: f64,
+    /// When there was a sound in it for the last time.
+    heard: f64,
+    /// When the device could not keep up for the last time, and how often it has been so by then.
+    overload: f64,
+    overloads: u32,
+}
+
+impl Deaf {
+    /// Seconds of silence that are too many.
+    const SILENT: f64 = 2.0;
+    /// What still sounds for a moment after an overload was on its way before it.
+    const REST: f64 = 0.2;
+    /// Seconds that a stream has to have run. Otherwise its slot would take it for one that cannot
+    /// be opened, and a Mac that is always too busy would open one after the other.
+    const RUN: f64 = 10.0;
+
+    fn new(now: f64) -> Self {
+        Self {
+            opened: now,
+            heard: now,
+            overload: f64::MIN,
+            overloads: 0,
+        }
+    }
+
+    /// Another block has come at `now`, after so many `overloads` in all.
+    fn is(&mut self, now: f64, overloads: u32, silent: bool) -> bool {
+        if overloads != self.overloads {
+            (self.overload, self.overloads) = (now, overloads);
+        }
+        if !silent {
+            self.heard = now;
+        }
+        now - self.heard > Self::SILENT
+            && self.overload > self.heard - Self::REST
+            && now - self.opened > Self::RUN
     }
 }
 
@@ -263,6 +344,54 @@ fn told(error: Error) -> Problem {
 mod tests {
     use super::*;
     use ::cpal::SupportedBufferSize;
+
+    /// When a recording is found to be deaf that is opened at 0 s, if there are overloads at those
+    /// times and it is `silent` at others.
+    fn deaf(overloads: &[f64], silent: impl Fn(f64) -> bool) -> Option<f64> {
+        let mut deaf = Deaf::new(0.0);
+        let mut times = (0..6000).map(|i| 0.01 * i as f64);
+        times.find(|&now| {
+            let count = overloads.iter().filter(|time| **time <= now).count();
+            deaf.is(now, count as u32, silent(now))
+        })
+    }
+
+    #[test]
+    fn a_recording_is_deaf_if_it_is_silent_since_an_overload() {
+        let about = |found: Option<f64>, time: f64| {
+            assert!(
+                found.is_some_and(|found| (found - time).abs() < 0.1),
+                "{found:?}, {time}"
+            );
+        };
+        about(deaf(&[20.0], |now| now > 20.1), 22.1);
+        // However many there are.
+        let many: Vec<f64> = (0..50).map(|i| 20.0 + 0.5 * i as f64).collect();
+        about(deaf(&many, |now| now > 20.0), 22.0);
+        // It may never have heard anything.
+        about(deaf(&[0.1], |_| true), 10.0);
+
+        // Nothing is wrong if sound goes on, if it goes on soon, or if it just ends.
+        assert_eq!(deaf(&many, |_| false), None);
+        assert_eq!(deaf(&[20.0], |now| (20.0..21.5).contains(&now)), None);
+        assert_eq!(deaf(&[20.0], |now| now > 30.0), None);
+        assert_eq!(deaf(&[], |_| true), None);
+    }
+
+    #[test]
+    fn the_end_of_a_stream_is_told_once_and_an_overload_is_none() {
+        let count = Arc::new(AtomicU32::new(0));
+        let told = count.clone();
+        let end = End::new(Box::new(move |_| {
+            told.fetch_add(1, Relaxed);
+        }));
+        let mut ears = end.clone().ears();
+        ears(Error::new(ErrorKind::Xrun));
+        assert_eq!((end.overloads.load(Relaxed), count.load(Relaxed)), (1, 0));
+        ears(Error::new(ErrorKind::DeviceNotAvailable));
+        end.tell(odd());
+        assert_eq!(count.load(Relaxed), 1);
+    }
 
     #[test]
     fn windows_gives_more_room_than_it_must_unless_it_declines() {
