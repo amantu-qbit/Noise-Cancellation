@@ -16,6 +16,10 @@
 //! Where it should be is measured, too: it has to bridge the longest time that new sound takes to
 //! arrive and the most that the output is ever early, and that is what it is set to, plus a
 //! little.
+//!
+//! A computer that is busy with something else holds up the sound now and then. How long that takes
+//! is kept in mind for a quarter of an hour, but only for a minute or two if it was much longer than
+//! usual and has happened once. After that the delay goes back so slowly that nobody hears it.
 
 use crate::number::Number;
 use crate::resample::{Resampler, LIVE};
@@ -36,9 +40,15 @@ const CAUTION: f64 = 0.01;
 const TRUST: f64 = 10.0;
 /// The longest delay for the sake of a device that stutters, on top of the length of its blocks.
 const LONGEST: f64 = 0.08;
+/// By how much the delay may be longer all the time if that spares people one hole in a quarter
+/// of an hour. A computer that is held up again and again gets a long delay, and one that was held
+/// up by more than this only once gets it for a minute or two. With 0.02 there are a few more
+/// holes, and with 0.04 the delay is a little longer, but neither is better or worse for that.
+const PRICE: f64 = 0.03;
 /// By how much and for how long the delay may be too long before sound is left out to shorten it.
-/// An output that was merely late catches up at once.
-const LEAP: f64 = 0.04;
+/// Most of that would be a part of a word, so anything less goes away by the speed alone. An output
+/// that was merely late catches up at once.
+const LEAP: f64 = 0.1;
 const PATIENCE: f64 = 0.05;
 /// The time over which sound sets in and breaks off.
 const FADE: f64 = 0.005;
@@ -141,6 +151,7 @@ pub fn pipe(from: u32, to: u32, recorded: Arc<Progress>) -> (Inflow, Outflow) {
         began: None,
         arrived: 0.0,
         next: 0.0,
+        needed: 0.0,
         block: Vec::with_capacity(block),
     };
     let outflow = Outflow {
@@ -176,6 +187,8 @@ pub struct Inflow {
     /// that up to which it has been put in, a little further on.
     arrived: f64,
     next: f64,
+    /// The delay that it takes.
+    needed: f64,
     block: Vec<f32>,
 }
 
@@ -195,16 +208,22 @@ impl Inflow {
             // Up to this moment the output had to get by with what had arrived before.
             self.waits.take(now, now - anchor - self.arrived);
             self.waits.shift(self.next - at);
+            self.needed = (self.needed + self.next - at).max(0.0);
         }
         self.next = at + samples.len() as f64 / self.rate;
         let began = *self.began.get_or_insert(now);
         let playing = self.shared.playing.load(Relaxed);
+        let elapsed = samples.len() as f64 / self.rate;
+        let gentle = GENTLE * (1.0 + (HURRIED - 1.0) * self.drift.hurry());
         let target = match now - began {
             watched if watched < WATCH => f64::INFINITY,
             watched => {
                 let caution = CAUTION * (-watched / TRUST).exp();
                 let needed = self.waits.longest() + self.shared.haste.get() + MARGIN + caution;
-                needed.min(LONGEST + self.recorded.period())
+                // It gets shorter no faster than the speed can follow, so nothing is left out.
+                let shorter = self.needed - gentle * elapsed;
+                self.needed = needed.min(LONGEST + self.recorded.period()).max(shorter);
+                self.needed
             }
         };
 
@@ -216,9 +235,7 @@ impl Inflow {
         let clocks = self.shared.exit.get() - anchor;
         let excess = clocks + self.lead(self.block.len()) - target;
         if playing && excess < LEAP {
-            let elapsed = samples.len() as f64 / self.rate;
             self.drift.follow(clocks, elapsed);
-            let gentle = GENTLE * (1.0 + (HURRIED - 1.0) * self.drift.hurry());
             let pull = (PULL * excess).clamp(-gentle, gentle);
             self.resampler.set_speed(1.0 + self.drift.slope + pull);
             self.shared.drift.set(self.drift.slope);
@@ -382,11 +399,11 @@ impl Line {
     }
 }
 
-/// The longest of the times that have been seen lately.
+/// How long something can take, as far as that can be told from how long it took lately.
 #[derive(Default)]
 struct Longest {
-    /// In this span of time and in the one before.
-    longest: [f64; 2],
+    /// The longest time in this minute, in the one before, and so on.
+    minutes: [f64; 16],
     span: f64,
     until: f64,
 }
@@ -394,21 +411,37 @@ struct Longest {
 impl Longest {
     fn take(&mut self, now: f64, time: f64) {
         if now >= self.until {
-            self.longest = [0.0, self.longest[0]];
-            // Streams are at their worst when they begin; that is forgotten sooner.
-            self.span = (2.0 * self.span).clamp(1.0, 60.0);
+            self.minutes.rotate_right(1);
+            self.minutes[0] = 0.0;
+            // Streams are at their worst when they begin; that is forgotten within seconds.
+            if self.span < 60.0 {
+                self.minutes[2..].fill(0.0);
+            }
+            self.span = if self.span < 4.0 {
+                (2.0 * self.span).max(1.0)
+            } else {
+                60.0
+            };
             self.until = now + self.span;
         }
-        self.longest[0] = self.longest[0].max(time);
+        self.minutes[0] = self.minutes[0].max(time);
     }
 
     /// All of them are longer from now on, by `time`, or shorter again.
     fn shift(&mut self, time: f64) {
-        self.longest = self.longest.map(|longest| (longest + time).max(0.0));
+        self.minutes = self.minutes.map(|longest| (longest + time).max(0.0));
     }
 
+    /// The longest time of this minute and the one before, and of those before them the longest
+    /// that is worth waiting for.
     fn longest(&self) -> f64 {
-        self.longest[0].max(self.longest[1])
+        let mut sorted = self.minutes;
+        sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+        // Not to wait for the longest few of them means as many holes.
+        let cost = |&holes: &usize| sorted[holes] + PRICE * holes as f64;
+        let best = (0..sorted.len()).min_by(|a, b| cost(a).total_cmp(&cost(b)));
+        let worth = best.map_or(0.0, |holes| sorted[holes]);
+        worth.max(self.minutes[0]).max(self.minutes[1])
     }
 }
 
@@ -470,8 +503,8 @@ mod tests {
         jitter: f64,
         /// Whether a callback at this time takes place at all.
         alive: [fn(f64) -> bool; 2],
-        /// A span at whose end all callbacks of the output take place that should have in it.
-        late: [f64; 2],
+        /// When a callback takes place that should at this time.
+        late: [fn(f64) -> f64; 2],
         /// When the pipe is closed.
         end: f64,
     }
@@ -484,7 +517,7 @@ mod tests {
                 clocks: [1.0; 2],
                 jitter: 0.0,
                 alive: [|_| true; 2],
-                late: [0.0; 2],
+                late: [|time| time; 2],
                 end: f64::INFINITY,
             }
         }
@@ -514,10 +547,7 @@ mod tests {
                 let now = next[side];
                 count[side] += 1;
                 next[side] = due(side, count[side]) + self.jitter * rng.uniform() as f64;
-                if side == 1 && (self.late[0]..self.late[1]).contains(&next[side]) {
-                    next[side] = self.late[1];
-                }
-                next[side] = next[side].max(now);
+                next[side] = self.late[side](next[side]).max(now);
                 if !self.alive[side](now) {
                     continue;
                 }
@@ -772,7 +802,10 @@ mod tests {
     fn an_output_that_was_only_late_loses_nothing() {
         // It asks for everything that it has missed as soon as it can.
         let mut rig = Rig::new([48_000, 48_000], [480, 480]);
-        rig.late = [5.0, 5.09];
+        rig.late[1] = |time| match (5.0..5.09).contains(&time) {
+            true => 5.09,
+            false => time,
+        };
         let mut rough = rig.roughness();
         let (mut worst, mut end) = (0.0f32, Gauge::default());
         rig.run(12.0, |now, gauge, block| {
@@ -822,6 +855,62 @@ mod tests {
         assert!(early <= 2, "{early} gaps");
         assert_eq!(end.gaps, early, "it goes on");
         assert!(end.delay < 0.05, "{}", end.delay);
+    }
+
+    #[test]
+    fn a_hold_up_every_minute_tears_a_hole_only_once() {
+        let mut rig = Rig::new([48_000, 48_000], [480, 480]);
+        rig.jitter = 0.000_5;
+        // The computer is busy for 30 ms, for the first time soon after the beginning.
+        rig.late[0] = |time| match (time - 5.0).rem_euclid(60.0) {
+            since if since < 0.03 => time - since + 0.03,
+            _ => time,
+        };
+        let mut rough = rig.roughness();
+        let (mut worst, mut end) = (0.0f32, Gauge::default());
+        rig.run(900.0, |now, gauge, block| {
+            let rough = rough(block);
+            if now > 6.0 {
+                worst = worst.max(rough);
+            }
+            end = gauge;
+        });
+        println!("{worst:.1e}, {end:?}");
+        assert_eq!(end.gaps, 1);
+        assert!(worst < 3e-5, "a jolt of {worst}");
+        assert!(end.delay < 0.045, "{}", end.delay);
+    }
+
+    #[test]
+    fn nothing_is_left_out_after_a_hold_up() {
+        for side in 0..2 {
+            let mut rig = Rig::new([48_000, 48_000], [480, 480]);
+            if side == 0 {
+                rig.late[0] = |time| match (10.0..10.06).contains(&time) {
+                    true => 10.06,
+                    false => time,
+                };
+            } else {
+                // An output that is held up plays silence, and the time for that is lost.
+                rig.alive[1] = |now| !(10.0..10.08).contains(&now);
+            }
+            let mut rough = rig.roughness();
+            let (mut worst, mut longest, mut end) = (0.0f32, 0.0f64, Gauge::default());
+            rig.run(240.0, |now, gauge, block| {
+                let rough = rough(block);
+                if now > 10.2 {
+                    worst = worst.max(rough);
+                    longest = longest.max(gauge.delay);
+                }
+                end = gauge;
+            });
+            println!("{worst:.1e}, up to {longest:.4} s, {end:?}");
+            assert_eq!(end.gaps, 1 - side);
+            assert!(longest > 0.06, "{longest}");
+            // Later the delay gets as short again as it was, but nobody hears that.
+            assert!(worst < 3e-5, "a jolt of {worst}");
+            assert!(end.delay < 0.016, "{}", end.delay);
+        }
     }
 
     #[test]
