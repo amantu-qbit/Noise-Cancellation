@@ -1,6 +1,6 @@
 # Changes
 
-## 0.3.0 (unreleased)
+## 0.3.0 (25 December 2026)
 
 - **Only my voice**, a new switch for a room with other people, a television or music. Quell goes silent
   while nothing but voices much softer than yours can be heard. It is off at first, and works best with

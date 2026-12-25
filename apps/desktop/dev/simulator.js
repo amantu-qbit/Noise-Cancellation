@@ -93,7 +93,7 @@ const headsetIsGone = wrong === "microphone_lost" || wrong === "no_output";
 const there = (devices) => devices.filter(({ name }) => !headsetIsGone || name !== HEADSET);
 
 const state = {
-  version: "0.2.2",
+  version: "0.3.0",
   platform,
   live: {
     on: query.has("on"), status: "off", error: null,

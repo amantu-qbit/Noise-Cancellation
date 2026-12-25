@@ -210,10 +210,14 @@ fn it_runs_and_stops() {
     assert!(state.live.on && state.live.error.is_none() && !state.live.echo_active);
     bench.until_open(&["mic", OURS[0]]);
     bench.until_quieter(OURS[0], 20.0..f32::INFINITY);
+    // They are renewed now and then, so the first may be from before anything was played.
+    bench.until("the figures tell the delay", |_| {
+        bench.figures().is_some_and(|figures| figures.delay > 0.0)
+    });
     let figures = bench.figures().unwrap();
     assert_eq!(figures.rate, 48_000);
     assert_eq!(figures.engine_delay, 0.02);
-    assert!(figures.delay > 0.0 && figures.delay < 0.2, "{figures:?}");
+    assert!(figures.delay < 0.2, "{figures:?}");
 
     bench.set_live(false);
     let state = bench.until("it is off", |state| state.live.status == Status::Off);
