@@ -242,8 +242,85 @@ fn whereabouts(played: &Heard, heard: &Heard, from: usize) -> (f64, f32) {
     (best as f64 / RATE as f64 - 0.3, most)
 }
 
+/// What the microphone hears of what the loudspeakers play: the way through the air, and what a
+/// wall sends back.
+fn echo_of(sound: &[f32]) -> Vec<f32> {
+    let late = |i: usize, by: usize| sound[(i + sound.len() - by) % sound.len()];
+    let echo = |i| 0.4 * late(i, RATE / 20) - 0.2 * late(i, RATE / 16);
+    (0..sound.len()).map(echo).collect()
+}
+
+/// How much of what a microphone hears second by second is the echo that the sound has in the
+/// room, from 0 to 1, wherever it is from 0.3 s before that sound to 0.5 s after it. Less than 1 is
+/// left if the computer mixes up the sound on its way, and nobody can remove such an echo.
+fn sameness(played: &Heard, heard: &Heard, room: impl Fn(&[f32]) -> Vec<f32>) -> Vec<f32> {
+    let begin = played.begun.max(heard.begun) + 0.4;
+    let place = |heard: &Heard| ((begin - heard.begun) * RATE as f64).round() as usize;
+    let (sound, there) = (room(&played.samples), &heard.samples[place(heard)..]);
+    let sound = &sound[place(played)..];
+    let alike = |sound: &[f32], first: usize, step: usize| {
+        let (mut both, mut own, mut other) = (0.0, 0.0, 0.0);
+        for (x, y) in sound.iter().zip(&heard.samples[first..]).step_by(step) {
+            both += x * y;
+            own += x * x;
+            other += y * y;
+        }
+        both / (own * other).sqrt().max(1e-9)
+    };
+    let seconds = sound.len().min(there.len().saturating_sub(RATE / 2)) / RATE;
+    let second = |second: usize| {
+        let sound = &sound[second * RATE..][..RATE];
+        let early = place(heard) + second * RATE - 3 * RATE / 10;
+        let best = |shifts: &mut dyn Iterator<Item = usize>, step| {
+            let all = shifts.map(|shift| (shift, alike(sound, early + shift, step)));
+            all.max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap()
+        };
+        let rough = best(&mut (0..8 * RATE / 10).step_by(4), 23).0;
+        best(&mut (rough.saturating_sub(6)..rough + 7), 1).1
+    };
+    (0..seconds).map(second).collect()
+}
+
+#[test]
+fn only_a_whole_echo_can_be_removed() {
+    let sound = speech_like(&mut Rng::new(11), RATE as u32, 11 * RATE);
+    let record = |sound: Vec<f32>| {
+        let mut heard = Heard::nothing();
+        heard.extend(100.0 + sound.len() as f64 / RATE as f64, sound.into_iter());
+        heard
+    };
+    let played = record(sound.clone());
+    let echo = echo_of(&sound);
+    let shifted = |by: usize| [vec![0.0; by], echo.clone()].concat();
+    let end = |list: &[f32]| list[6..10].iter().sum::<f32>() / 4.0;
+    for late in [0, 1800] {
+        let sound = shifted(late);
+        // From the fifth second on it comes a little later than before, which is no excuse.
+        let slipped = |i: usize| sound[if i > 5 * RATE { i - 800 } else { i }];
+        let slipped = record((0..sound.len()).map(slipped).collect());
+        for whole in [&record(sound.clone()), &slipped] {
+            let (same, removed) = (sameness(&played, whole, echo_of), alone(&played, whole));
+            println!("{late}: {same:.2?}, {removed:.0?} dB");
+            assert!(same[6..].iter().all(|same| *same > 0.99));
+            assert!(end(&removed) > 50.0);
+        }
+        // Or two thirds of each block are what was there a round of a cable's buffer before. This
+        // is what a Mac did after it had been held up, and it never stopped.
+        let old = |i: usize| i > 5 * RATE && i % 512 < 340;
+        let torn = |i: usize| sound[if old(i) { i - 65_536 } else { i }];
+        let torn = record((0..sound.len()).map(torn).collect());
+        let (same, removed) = (sameness(&played, &torn, echo_of), alone(&played, &torn));
+        println!("{late}: {same:.2?}, {removed:.0?} dB");
+        assert!(same[..4].iter().all(|same| *same > 0.99));
+        assert!(same[5..].iter().all(|same| *same < WHOLE));
+        assert!(end(&removed) < 30.0);
+    }
+}
+
+/// How much of an echo has to be the same for it to be a whole one.
+const WHOLE: f32 = 0.9;
+
 /// By how much the engine alone lowers the echo, second by second.
-#[cfg(not(target_os = "linux"))]
 fn alone(played: &Heard, heard: &Heard) -> Vec<f32> {
     let begin = played.begun.max(heard.begun) + 0.1;
     let from = |heard: &Heard, begin: f64| {
@@ -438,15 +515,12 @@ fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ou
 /// Try that, and return whether it was a fair trial. On a busy computer one of the players may fall
 /// so far behind the other that the echo comes before its sound, which it does in no room. And a Mac
 /// that was held up may hand out silence from then on instead of what the loudspeakers play, to us
-/// as well as to Quell.
+/// as well as to Quell, or mix old sound into what the microphone hears.
 fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) -> bool {
     let voice = speech_like(&mut Rng::new(11), RATE as u32, 11 * RATE);
     let mut players = vec![Player::start(loudspeakers, voice.clone())];
     if loudspeakers != room {
-        // The way through the air, and what a wall sends back.
-        let late = |i: usize, by: usize| voice[(i + voice.len() - by) % voice.len()];
-        let echo = |i: usize| 0.4 * late(i, RATE / 20) - 0.2 * late(i, RATE / 16);
-        players.push(Player::start(room, (0..voice.len()).map(echo).collect()));
+        players.push(Player::start(room, echo_of(&voice)));
     }
     let clock = Instant::now();
     let others = [real, ours].map(|name| Listener::start(name, clock));
@@ -508,6 +582,15 @@ fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &s
                 );
                 fair &= late > -0.04 || alike < 0.3;
             }
+            // Old sound in the echo is an excuse for what is left of it, but only then.
+            let whole = |sound: &[f32]| match loudspeakers == room {
+                true => sound.to_vec(),
+                false => echo_of(sound),
+            };
+            let same = sameness(&played, &heard[0], whole);
+            println!("so much of the echo is whole second by second: {same:.2?}");
+            let torn = same.iter().rev().take(6).any(|same| *same < WHOLE);
+            fair &= gone(&heard) || !torn;
             // What the engine makes of the same sound without the app around it.
             println!("the engine alone: {:.0?} dB", alone(&played, &heard[0]));
         }
