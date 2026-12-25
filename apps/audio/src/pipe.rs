@@ -19,7 +19,9 @@
 //!
 //! A computer that is busy with something else holds up the sound now and then. How long that takes
 //! is kept in mind for a quarter of an hour, but only for a minute or two if it was much longer than
-//! usual and has happened once. After that the delay goes back so slowly that nobody hears it.
+//! usual and has happened once. After that the delay goes back so slowly that nobody hears it. What
+//! comes too late even so leaves a hole, and the end of the sound before it is drawn out to hide
+//! that.
 
 use crate::number::Number;
 use crate::resample::{Resampler, LIVE};
@@ -93,6 +95,8 @@ struct Shared {
     playing: AtomicBool,
     /// Nothing more is to be heard.
     closed: AtomicBool,
+    /// Nothing more comes.
+    ended: AtomicBool,
     gaps: AtomicU32,
     /// Blocks that the output has asked for.
     asked: AtomicU32,
@@ -133,6 +137,7 @@ impl Watch {
 /// Make a pipe from a stream at `from` Hz, whose progress is `recorded`, to one at `to` Hz.
 pub fn pipe(from: u32, to: u32, recorded: Arc<Progress>) -> (Inflow, Outflow) {
     let (writer, reader) = ring((CAPACITY * to as f64) as usize, 1);
+    let tail = Tail::new(to as f64, writer.free());
     let shared = Arc::new(Shared {
         target: Number::new(f64::INFINITY),
         ..Default::default()
@@ -163,7 +168,7 @@ pub fn pipe(from: u32, to: u32, recorded: Arc<Progress>) -> (Inflow, Outflow) {
         behind: None,
         rise: (1.0 / (FADE * to as f64)) as f32,
         level: 1.0,
-        from: 0.0,
+        tail,
         last: 0.0,
     };
     (inflow, outflow)
@@ -256,6 +261,12 @@ impl Inflow {
     }
 }
 
+impl Drop for Inflow {
+    fn drop(&mut self) {
+        self.shared.ended.store(true, Relaxed);
+    }
+}
+
 /// The end of a pipe that sound comes out of, in the callback of the output.
 pub struct Outflow {
     ring: Reader,
@@ -268,10 +279,10 @@ pub struct Outflow {
     behind: Option<f64>,
     /// Change of `level` per sample.
     rise: f32,
-    /// How much of what is played now, sound or silence, is heard. The rest is `from`.
+    /// How much of the sound is heard that is played now. The rest is the tail of the one before.
     level: f32,
-    /// The sample at which the last change from sound to silence or back was made.
-    from: f32,
+    tail: Tail,
+    /// The last sample that was played.
     last: f32,
 }
 
@@ -281,13 +292,14 @@ impl Outflow {
     pub fn fill(&mut self, now: f64, out: &mut [f32]) {
         self.shared.asked.fetch_add(1, Relaxed);
         let mut playing = self.shared.playing.load(Relaxed);
-        let changes = match self.shared.closed.load(Relaxed) {
-            true => playing,
-            false => !playing && self.begin(now, out.len()),
-        };
-        if changes {
-            self.turn();
-            playing = !playing;
+        if self.shared.closed.load(Relaxed) {
+            if playing || self.tail.period > 0 {
+                self.tail.end(self.last);
+            }
+            playing = false;
+        } else if !playing && self.begin(now, out.len()) {
+            self.level = 0.0;
+            playing = true;
         }
         let mut there = 0;
         if playing {
@@ -301,13 +313,17 @@ impl Outflow {
         }
         let (sound, silence) = out.split_at_mut(there);
         self.fade(sound);
+        self.last = sound.last().copied().unwrap_or(self.last);
         if playing && !silence.is_empty() {
             self.shared.gaps.fetch_add(1, Relaxed);
-            self.turn();
+            match self.shared.ended.load(Relaxed) {
+                true => self.tail.end(self.last),
+                false => self.tail.draw(&self.ring, self.last),
+            }
             playing = false;
         }
-        silence.fill(0.0);
-        self.fade(silence);
+        silence.fill_with(|| self.tail.next());
+        self.last = silence.last().copied().unwrap_or(self.last);
         self.shared.playing.store(playing, Relaxed);
     }
 
@@ -345,29 +361,136 @@ impl Outflow {
             self.behind = None;
         } else if now - *self.behind.get_or_insert(now) > PATIENCE {
             let surplus = (excess * self.rate) as usize;
+            self.tail.draw(&self.ring, self.last);
+            self.level = 0.0;
             self.ring
                 .skip(surplus.min(self.ring.len().saturating_sub(count)));
             self.line.restart();
             self.behind = None;
-            self.turn();
         }
     }
 
-    /// From here on there is something else to be heard. Go over to it from the last sample.
-    fn turn(&mut self) {
-        self.from = self.last;
-        self.level = 0.0;
-    }
-
-    fn fade(&mut self, samples: &mut [f32]) {
-        for sample in &mut *samples {
+    /// Let new sound set in while the tail of the last one goes on.
+    fn fade(&mut self, sound: &mut [f32]) {
+        for sample in sound {
             if self.level >= 1.0 {
                 break;
             }
-            *sample = self.from + (*sample - self.from) * self.level;
+            let tail = self.tail.next();
+            *sample = tail + (*sample - tail) * self.level;
             self.level += self.rise;
         }
-        self.last = samples.last().copied().unwrap_or(self.last);
+    }
+}
+
+/// What is heard where there is no sound: the end of the last one, drawn out.
+///
+/// A voice hardly changes from one of its periods to the next. So the last one goes on for a
+/// moment, softer and softer, and hides most holes. What lasts longer becomes silence, since
+/// nobody knows what is said in it.
+struct Tail {
+    rate: f64,
+    /// Frames of the ring, which still has what was played last.
+    room: usize,
+    /// The last of the sound. This many samples at its end are the period, or none if there is
+    /// nothing to go on with.
+    sound: Vec<f32>,
+    period: usize,
+    /// Samples of the tail that have been played.
+    age: usize,
+    /// By how much its beginning misses the last sample. This goes away in no time, but without a
+    /// click.
+    miss: f32,
+}
+
+impl Tail {
+    /// The shortest and the longest period, in seconds, and how much sound is compared to find it.
+    const SHORTEST: f64 = 0.002_5;
+    const LONGEST: f64 = 0.016;
+    const COMPARED: f64 = 0.016;
+    /// For that so many samples per second will do, and it takes no longer at a higher rate.
+    const COARSE: f64 = 8_000.0;
+    /// For so long the tail is as loud as the sound was, and then it takes so long to go away.
+    const LOUD: f64 = 0.01;
+    const SOFTER: f64 = 0.04;
+
+    fn new(rate: f64, room: usize) -> Self {
+        let kept = Self::LONGEST + Self::COMPARED;
+        Self {
+            rate,
+            room,
+            sound: vec![0.0; (kept * rate) as usize + 1],
+            period: 0,
+            age: 0,
+            miss: 0.0,
+        }
+    }
+
+    fn samples(&self, time: f64) -> usize {
+        (time * self.rate) as usize
+    }
+
+    /// Go on with what was last read from `ring`, after the sample `last`.
+    fn draw(&mut self, ring: &Reader, last: f32) {
+        let count = self.sound.len();
+        for (i, sample) in self.sound.iter_mut().enumerate() {
+            *sample = ring.peek(self.room - count + i, 0);
+        }
+        self.period = self.find();
+        self.age = 0;
+        let begin = count - self.period;
+        self.miss = last - self.sound[begin - 1];
+        // The end of the period goes over into what came before it.
+        let quarter = self.period / 4;
+        for i in 0..quarter {
+            let (at, share) = (count - quarter + i, i as f32 / quarter as f32);
+            self.sound[at] += share * (self.sound[at - self.period] - self.sound[at]);
+        }
+    }
+
+    /// The time after which the sound is most like itself, in samples.
+    fn find(&self) -> usize {
+        let step = self.samples(1.0 / Self::COARSE).max(1);
+        let (count, compared) = (self.sound.len(), self.samples(Self::COMPARED));
+        let alike = |period: usize| {
+            let [now, before] = [0, period].map(|ago| {
+                let end = count - ago;
+                self.sound[end - compared..end].iter().step_by(step)
+            });
+            let sums = now.zip(before).fold([0.0f32; 3], |[both, a, b], (x, y)| {
+                [both + x * y, a + x * x, b + y * y]
+            });
+            sums[0] / (sums[1] * sums[2] + 1e-12).sqrt()
+        };
+        let best = |from: usize, to: usize, step: usize| {
+            let periods = (from..=to).step_by(step);
+            let best = periods.map(|period| (alike(period), period));
+            best.max_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(to, |(_, period)| period)
+        };
+        let [shortest, longest] = [Self::SHORTEST, Self::LONGEST].map(|time| self.samples(time));
+        let about = best(shortest, longest, step);
+        best(about + 1 - step, longest.min(about + step - 1), 1)
+    }
+
+    /// Go on with nothing after the sample `last`, which only fades out.
+    fn end(&mut self, last: f32) {
+        (self.period, self.age, self.miss) = (0, 0, last);
+    }
+
+    fn next(&mut self) -> f32 {
+        let time = self.age as f64 / self.rate;
+        if time > Self::LOUD + Self::SOFTER {
+            return 0.0;
+        }
+        let beginning = (1.0 - time / FADE).max(0.0) as f32;
+        let mut sample = self.miss * beginning;
+        if self.period > 0 {
+            let loud = (1.0 - (time - Self::LOUD) / Self::SOFTER).min(1.0) as f32;
+            sample += loud * self.sound[self.sound.len() - self.period + self.age % self.period];
+        }
+        self.age += 1;
+        sample
     }
 }
 
@@ -488,7 +611,7 @@ impl Drift {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quell::synth::Rng;
+    use quell::synth::{rms, speech_like, white_noise, Rng};
     use std::f64::consts::PI;
 
     /// A recording device, an output, and a pipe between them, in simulated time.
@@ -524,16 +647,27 @@ mod tests {
 
         /// Run for `seconds` with a tone of 1 kHz. `see` gets the time, the pipe and every block
         /// that comes out of it.
-        fn run(&self, seconds: f64, mut see: impl FnMut(f64, Gauge, &[f32])) {
+        fn run(&self, seconds: f64, see: impl FnMut(f64, Gauge, &[f32])) {
+            let rate = self.rates[0] as u64;
+            let tone = |i: u64| {
+                let turns = (i * 1000 % rate) as f64 / rate as f64;
+                (0.5 * (2.0 * PI * turns).sin()) as f32
+            };
+            self.play(seconds, (0u64..).map(tone), see);
+        }
+
+        /// The same with any other sound.
+        fn play(
+            &self,
+            seconds: f64,
+            mut sound: impl Iterator<Item = f32>,
+            mut see: impl FnMut(f64, Gauge, &[f32]),
+        ) {
             let mut rng = Rng::new(7);
             let recorded = Arc::new(Progress::default());
             let (mut inflow, mut outflow) = pipe(self.rates[0], self.rates[1], recorded.clone());
             let watch = inflow.watch();
             let frame = self.rates[0] as usize / 100;
-            let mut tone = (0u64..).map(|i| {
-                let turns = (i * 1000 % self.rates[0] as u64) as f64 / self.rates[0] as f64;
-                (0.5 * (2.0 * PI * turns).sin()) as f32
-            });
             let (mut waiting, mut begun) = (Vec::new(), 0usize);
             let mut out = vec![0.0; self.blocks[1]];
             let mut count = [0u64; 2];
@@ -560,7 +694,7 @@ mod tests {
                     continue;
                 }
                 recorded.advance(now, self.blocks[0], self.rates[0]);
-                waiting.extend(tone.by_ref().take(self.blocks[0]));
+                waiting.extend(sound.by_ref().take(self.blocks[0]));
                 while waiting.len() >= frame {
                     let at = begun as f64 / self.rates[0] as f64;
                     inflow.push(now + 1e-4, at, &waiting[..frame]);
@@ -727,7 +861,7 @@ mod tests {
         assert_eq!(end.gaps, 1);
         assert!(worst < FADED, "a jolt of {worst}");
         assert!(
-            (8_000..12_000).contains(&silence),
+            (6_000..10_000).contains(&silence),
             "{silence} samples of silence"
         );
         assert!(end.delay < 0.016, "{}", end.delay);
@@ -911,6 +1045,126 @@ mod tests {
             assert!(worst < 3e-5, "a jolt of {worst}");
             assert!(end.delay < 0.016, "{}", end.delay);
         }
+    }
+
+    /// The steepest step from one sample to the next.
+    fn steepest(sound: &[f32]) -> f32 {
+        let steps = sound.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+        steps.fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_hole_is_filled_with_the_end_of_the_sound_and_does_not_click() {
+        const COUNT: usize = 4 * 48_000;
+        let chord = |i: usize| {
+            let part = |hz: f64| (2.0 * PI * hz * i as f64 / 48_000.0).sin();
+            0.15 * (part(220.0) + part(277.2) + part(329.6)) as f32
+        };
+        for (what, sound) in [
+            ("a voice", speech_like(&mut Rng::new(3), 48_000, COUNT)),
+            ("noise", white_noise(&mut Rng::new(4), COUNT, 0.05)),
+            ("music", (0..COUNT).map(chord).collect()),
+            ("silence", vec![0.0; COUNT]),
+        ] {
+            let mut rig = Rig::new([48_000, 48_000], [480, 480]);
+            rig.late[0] = |time| match (2.0..2.15).contains(&time) {
+                true => 2.15,
+                false => time,
+            };
+            let (mut heard, mut hole) = (Vec::new(), 0);
+            rig.play(3.9, sound.iter().copied(), |_, gauge, block| {
+                heard.extend_from_slice(block);
+                if gauge.gaps == 0 {
+                    hole = heard.len();
+                }
+            });
+            // It begins somewhere in the next block, and has to be silent after 50 ms.
+            let [before, filled] = [hole - 480, hole + 480].map(|at| rms(&heard[at..][..480]));
+            let silent = hole + 480 + 2_400;
+            let steps = [&heard[hole - 2_400..hole], &heard[hole..silent]].map(steepest);
+            let all = [&sound, &heard].map(|sound| steepest(sound));
+            println!("{what}: level {before:.4}, then {filled:.4}, steps {steps:.4?}, {all:.4?}");
+            assert!(what == "silence" || before > 0.03, "{what} is not there");
+            assert!((0.5 * before..=1.2 * before).contains(&filled), "{what}");
+            assert_eq!(heard[silent..][..2_400], [0.0; 2_400], "{what} goes on");
+            assert!(steps[1] <= 1.3 * steps[0], "{what} clicks: {steps:?}");
+            assert!(all[1] <= 1.3 * all[0], "{what} clicks: {all:?}");
+        }
+    }
+
+    #[test]
+    fn a_tone_goes_on_in_a_hole_at_every_rate() {
+        for rate in [8_000, 16_000, 44_100, 48_000, 96_000, 192_000] {
+            let mut rig = Rig::new([48_000, rate], [480, rate as usize / 100]);
+            rig.late[0] = |time| match (2.0..2.15).contains(&time) {
+                true => 2.15,
+                false => time,
+            };
+            let mut rough = rig.roughness();
+            let (mut worst, mut torn) = (0.0f32, f64::INFINITY);
+            rig.run(4.0, |now, gauge, block| {
+                let rough = rough(block);
+                if gauge.gaps > 0 {
+                    torn = torn.min(now);
+                }
+                // Nobody can tell where it begins.
+                if now > 1.0 && now < torn + 0.005 {
+                    worst = worst.max(rough);
+                }
+            });
+            println!("{rate} Hz: {worst:.1e}, torn at {torn:.3} s");
+            assert!(torn < 2.1);
+            assert!(worst < 0.01, "{rate} Hz: a jolt of {worst}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_made_up_when_a_call_ends() {
+        // It ends on purpose, while something waits in the pipe and while it is filling a hole.
+        for (end, hole) in [(1.9, false), (2.03, true)] {
+            let mut rig = Rig::new([48_000, 48_000], [480, 480]);
+            rig.end = end;
+            rig.late[0] = |time| match (2.0..2.15).contains(&time) {
+                true => 2.15,
+                false => time,
+            };
+            let (mut before, mut after, mut gaps) = (0.0, 0, 0);
+            rig.run(4.0, |now, gauge, block| {
+                let sound = block.iter().filter(|&&sample| sample != 0.0).count();
+                match now < end {
+                    true => before = rms(block),
+                    false => after += sound,
+                }
+                gaps = gauge.gaps;
+            });
+            assert_eq!(gaps, hole as u32);
+            assert!(before > 0.1, "{before}");
+            assert!(after <= (FADE * 48_000.0) as usize + 1, "{after}");
+        }
+        // The microphone ends, and the output not yet.
+        let recorded = Arc::new(Progress::default());
+        let (inflow, mut outflow) = pipe(48_000, 48_000, recorded.clone());
+        let mut inflow = Some(inflow);
+        let mut softer = 0;
+        for block in 0..300 {
+            let now = 0.01 * (block + 1) as f64;
+            if block == 200 {
+                inflow = None;
+            }
+            if let Some(inflow) = &mut inflow {
+                recorded.advance(now, 480, 48_000);
+                inflow.push(now, 0.01 * block as f64, &[0.1; 480]);
+            }
+            let mut out = [0.0; 480];
+            outflow.fill(now + 0.005, &mut out);
+            if inflow.is_none() {
+                softer += out.iter().filter(|&s| (1e-9..0.099).contains(s)).count();
+            }
+        }
+        assert!(
+            (1..=(FADE * 48_000.0) as usize + 1).contains(&softer),
+            "{softer}"
+        );
     }
 
     #[test]
