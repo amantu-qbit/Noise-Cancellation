@@ -47,7 +47,7 @@ const WIDTHS: [usize; BANDS] = [
 ];
 const BANDS: usize = 32;
 const DIM: usize = 32;
-const BLOCKS: usize = 4;
+const BLOCKS: usize = 8;
 const HIDDEN: usize = 32;
 /// Channels that share a pair of mixing matrices.
 const GROUP: usize = 16;
