@@ -63,6 +63,21 @@ impl Heard {
         late.fold(f64::MAX, f64::min)
     }
 
+    /// When the first sample would have been recorded, going by the sound that came from `from` on
+    /// for `seconds`, in seconds of the clock, or `None` if some was lost in between. All that was
+    /// lost before makes this later than `begun`.
+    fn origin(&self, from: f64, seconds: f64) -> Option<f64> {
+        // The quickest block of half a second did not have to wait.
+        let around = |from: f64| {
+            let there = |&&(now, _): &&(f64, usize)| (from..from + 0.5).contains(&now);
+            let blocks = self.blocks.iter().filter(there);
+            let origins = blocks.map(|&(now, count)| now - count as f64 / RATE as f64);
+            origins.fold(f64::MAX, f64::min)
+        };
+        let (first, last) = (around(from), around(from + seconds - 0.5));
+        ((last - first).abs() < 0.005).then_some(first)
+    }
+
     /// In what blocks the sound came.
     #[cfg(not(target_os = "linux"))]
     fn pace(&self) -> String {
@@ -93,11 +108,13 @@ impl Heard {
 }
 
 /// By how many seconds `late` is behind `early`.
+#[cfg(not(target_os = "linux"))]
 fn delay(early: &Heard, late: &Heard) -> f64 {
     delay_from(early, late, 2.0, 3)
 }
 
 /// The same for some seconds only, which begin so long after both have.
+#[cfg(not(target_os = "linux"))]
 fn delay_from(early: &Heard, late: &Heard, from: f64, seconds: usize) -> f64 {
     // The same second of time in both, and enough of what comes after it in the later one.
     let begin = early.begun.max(late.begun) + from;
@@ -117,6 +134,84 @@ fn delay_from(early: &Heard, late: &Heard, from: f64, seconds: usize) -> f64 {
         .max_by(|&a, &b| alike(a).total_cmp(&alike(b)))
         .unwrap() as f64
         / RATE as f64
+}
+
+/// By how many seconds `late` is behind `early` in each stretch of two seconds in which nothing of
+/// either was lost, so that a busy computer does not matter. Where too little is alike to tell, as
+/// where nobody speaks, there is no answer.
+fn delays(early: &Heard, late: &Heard) -> Vec<f64> {
+    const STRETCH: f64 = 2.0;
+    const MOST: usize = RATE / 2;
+    let begin = early.begun.max(late.begun) + 2.0;
+    let mut delays = Vec::new();
+    for step in 0..20 {
+        let from = begin + 0.5 * step as f64;
+        let part = |heard: &Heard, seconds: f64| {
+            // What comes from now on was recorded a little earlier.
+            let origin = heard.origin(from, seconds + 0.5)?;
+            let first = ((from - origin) * RATE as f64).round() as usize;
+            let count = (seconds * RATE as f64) as usize;
+            Some(heard.samples.get(first..first + count)?.to_vec())
+        };
+        let longer = STRETCH + MOST as f64 / RATE as f64;
+        let (Some(sound), Some(there)) = (part(early, STRETCH), part(late, longer)) else {
+            continue;
+        };
+        // Every 29th sample is enough to tell, and is quick.
+        let sound: Vec<f32> = sound.into_iter().step_by(29).collect();
+        let power: f32 = sound.iter().map(|x| x * x).sum();
+        let alike = |shift: usize| {
+            let (mut both, mut other) = (0.0, 0.0);
+            for (i, x) in sound.iter().enumerate() {
+                let y = there[shift + 29 * i];
+                both += x * y;
+                other += y * y;
+            }
+            both / (power * other).sqrt().max(1e-9)
+        };
+        let shifts = (0..MOST).step_by(8).map(|shift| (shift, alike(shift)));
+        let best = shifts.max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap();
+        if best.1 > 0.5 {
+            delays.push(best.0 as f64 / RATE as f64);
+        }
+    }
+    delays
+}
+
+#[test]
+fn a_delay_is_found_between_the_holes() {
+    let sound = voice_in_noise();
+    // The blocks of a recording that is late by so many seconds, and has lost the numbered ones.
+    let record = |late: f64, lost: &[usize]| {
+        let mut heard = Heard::nothing();
+        for block in 0..1300 {
+            if !lost.contains(&(block / 5)) {
+                let at = |i: usize| (block * 480 + i) as f64 - late * RATE as f64;
+                let samples = (0..480).map(|i| sound[at(i).max(0.0) as usize % sound.len()]);
+                let jitter = 0.003 * (block % 4) as f64;
+                heard.extend(100.0 + 0.01 * (block + 1) as f64 + jitter, samples);
+            }
+        }
+        heard
+    };
+    let whole = record(0.0, &[]);
+    let holes = [
+        record(0.0, &[10, 11, 71, 130]),
+        record(0.0, &[41, 42, 43, 190]),
+    ];
+    for early in [&whole, &holes[0], &holes[1]] {
+        for lost in [&[][..], &[12, 13, 160, 161, 162]] {
+            for late in [0.06, 0.3] {
+                let found = delays(early, &record(late, lost));
+                assert!(!found.is_empty());
+                let right = |found: &f64| (found - late).abs() < 0.002;
+                assert!(found.iter().all(right), "{late}: {found:?}");
+            }
+        }
+    }
+    // Something is lost all the time: then nobody can tell.
+    let often: Vec<usize> = (0..260).step_by(12).collect();
+    assert!(delays(&whole, &record(0.06, &often)).is_empty());
 }
 
 /// How many seconds later the sound of a second is found again in what a microphone hears, where it
@@ -269,7 +364,8 @@ fn others_hear_the_voice_without_the_noise(app: &App, real: &str, ours: &str) {
 }
 
 /// Try that, and return whether it was a fair trial. A computer that is far too busy loses some of
-/// what is recorded here as well, and what comes after that seems to be early.
+/// what is recorded here as well. If that never stops for two seconds, nobody can tell how late
+/// the clean voice is.
 fn hear_the_voice(app: &App, real: &str, ours: &str) -> bool {
     let clock = Instant::now();
     app.engine.set_live(true);
@@ -286,21 +382,21 @@ fn hear_the_voice(app: &App, real: &str, ours: &str) -> bool {
     let quiet = [&before, &after].map(|heard| quietest(&heard.samples[2 * RATE..]));
     let loud = [&before, &after].map(|heard| rms(&heard.samples[2 * RATE..]));
     let decibels = |ratio: f32| 20.0 * ratio.log10();
-    let delay = delay(&before, &after);
+    let delays = delays(&before, &after);
     let lost = [&before, &after].map(Heard::lost);
     println!(
-        "pauses {:.0} dB lower, all of it {:.1} dB lower, {:.0} ms later than the microphone",
+        "pauses {:.0} dB lower, all of it {:.1} dB lower, {:.0?} ms later than the microphone",
         decibels(quiet[0] / quiet[1]),
         decibels(loud[0] / loud[1]),
-        1e3 * delay,
+        delays.iter().map(|delay| 1e3 * delay).collect::<Vec<_>>(),
     );
     println!("{:?}", app.engine.figures().unwrap());
     println!("the test itself has lost {lost:.3?} s of both");
     assert!(quiet[1] < 0.03 * quiet[0], "{quiet:?}");
     assert!(loud[1] > 0.5 * loud[0], "{loud:?}");
-    let fair = lost.iter().all(|lost| *lost < 0.02);
-    assert!((0.01..0.2).contains(&delay) || !fair, "{delay}");
-    fair
+    let soon = |delay: &f64| (0.01..0.2).contains(delay);
+    assert!(delays.iter().all(soon), "{delays:?}");
+    !delays.is_empty()
 }
 
 /// How much louder the pauses are for a program that has not been told what to record from than for
