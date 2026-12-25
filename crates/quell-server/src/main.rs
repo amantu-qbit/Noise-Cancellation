@@ -29,8 +29,8 @@ OPTIONS:
                                     is not counted [QUELL_MAX_CONNECTIONS, default 1024]
         --max-streams <N>           Concurrent WebSocket streams of one channel; further ones
                                     get a 503. Every channel counts, with echo=true every
-                                    microphone twice [QUELL_MAX_STREAMS, default: 200 per
-                                    worker thread, 100 on processors without AVX2]
+                                    microphone twice [QUELL_MAX_STREAMS, default: 130 per
+                                    worker thread, 60 on processors without AVX2]
         --max-batch <N>             Concurrent batch requests [QUELL_MAX_BATCH, default 8]
         --max-channels <N>          Channels per stream or file [QUELL_MAX_CHANNELS, default 8]
         --max-message-bytes <SIZE>  Largest WebSocket message [QUELL_MAX_MESSAGE_BYTES, default 1m]

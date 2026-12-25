@@ -7,8 +7,8 @@ use std::time::Duration;
 /// at lower rates. Narrower registers get through about half as many.
 pub fn streams_per_thread() -> usize {
     match quell::simd_backend() {
-        "avx512" | "avx2" => 200,
-        _ => 100,
+        "avx512" | "avx2" => 130,
+        _ => 60,
     }
 }
 

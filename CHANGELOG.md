@@ -9,8 +9,13 @@
 - High voices, such as those of children, lose much less, and so do soft consonants in languages other
   than English. Less is left of fans, and without echo removal of music and barking as well.
 - After a bump against the microphone a very quiet voice is back sooner.
-- The network takes about half again as much time. In the app that is still about 1 % of one processor
-  core or less. A server carries fewer streams with it, and each needs 16 KiB more memory.
+- The network takes about 60 % more time. In the app that is still less than 1 % of one processor core.
+- **Servers:** a core carries about a third fewer streams with the neural model, and each needs 16 KiB
+  more memory. So `quelld` accepts 130 streams per worker thread unless told otherwise, not 200, and 60
+  instead of 100 on processors without AVX2. `--max-streams` still sets any other number.
+- With noise removal limited to 24 dB, speech in noise scores slightly worse than before (PESQ 2.52
+  instead of 2.56). Next to loudspeakers whose echo is three times as strong as the voice, the voice
+  breaks off a little more often.
 
 ## 0.3.0 (25 December 2026)
 

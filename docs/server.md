@@ -1,9 +1,9 @@
 # The server
 
 `quelld` cleans live audio over WebSocket and whole recordings over HTTP. It is
-one program of 2.6 MB with everything inside: no GPU, no model files, no
-runtime. On the machine of [these measurements](performance.md), 500 live
-streams at 16 kHz took 2.0 cores and 22 MiB.
+one program of 2.8 MB with everything inside: no GPU, no model files, no
+runtime. On the machine of [these measurements](performance.md), 300 live
+streams at 48 kHz took 1.5 cores and 25 MiB.
 
 ```bash
 quelld --listen 127.0.0.1:8080
@@ -75,7 +75,7 @@ ws://host:8080/v1/stream?sample_rate=16000&channels=2&echo=true
 The echo may come back up to 1.2 seconds after the sound went out, which covers
 a mobile network and a Bluetooth headset together. Quell finds the delay by
 itself and follows when it changes. The memory for a stream with an echo is
-about 260 KiB.
+about 280 KiB.
 
 ## Recordings: `POST /v1/denoise`
 
@@ -120,9 +120,9 @@ Errors are JSON, `{"error":{"code":"…","message":"…"}}`, with status 400, 40
 
 **Limits.** Concurrent streams, uploads, channels, message and body sizes, idle
 time, the time a client may go without reading and the total time of an upload
-are all capped, with defaults shown by `quelld --help`. There may be 200
+are all capped, with defaults shown by `quelld --help`. There may be 130
 streams per worker thread, about what a core with AVX2 carries in the server at
-48 kHz with the neural model, or 100 on processors without it; further ones get
+48 kHz with the neural model, or 60 on processors without it; further ones get
 a 503, because on a machine with too many all of them would be late together.
 At lower rates or with the statistical model a core carries more, see
 [Performance](performance.md): raise `--max-streams` to use that. Lower it if

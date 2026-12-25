@@ -23,8 +23,8 @@ passes of their own for the factors 2, 3, 4, 5 and 7.
 
 | Model | Removes | Delay | Work for 10 ms at 16 kHz |
 | --- | --- | --- | --- |
-| `neural` (default) | Steady noise, typing, clatter, music; softens murmur | 20 ms | 20 µs |
-| `statistical` | Steady noise only: fans, engines, hiss, hum | 10 ms | 4.2 µs |
+| `neural` (default) | Steady noise, typing, clatter, music; softens murmur | 20 ms | 28 µs |
+| `statistical` | Steady noise only: fans, engines, hiss, hum | 10 ms | 3.5 µs |
 
 **The statistical model** assumes that noise is what stays the same. It follows
 the quietest level of every frequency over the last seconds, takes that for

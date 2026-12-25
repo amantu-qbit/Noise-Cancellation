@@ -6,7 +6,7 @@ recordings that its network has never heard. The short version:
 - **Noise.** Next to RNNoise's current model, Quell's network keeps speech
   closer to the original on every kind of noise here. In PESQ it is ahead on
   the common benchmark, on everyday sounds and in murmur, and level on typing
-  and music, for about an eighth of the CPU time. RNNoise makes the pauses
+  and music, for about a sixth of the CPU time. RNNoise makes the pauses
   quieter still, by some 10 dB with typing, clatter and music.
 - **Echo.** Quell takes out more of it than WebRTC's AEC3 or SpeexDSP in every
   kind of call here, also where clocks drift, loudspeakers distort or delays
@@ -38,6 +38,14 @@ once, all of them by the same two speakers.
 The mixtures come from the same collections that Quell's network learned from.
 That suits it better than a program that was trained on something else, even
 with speakers and sounds kept apart.
+
+All tables here but the one on [mouse clicks](#mouse-clicks) show the network of
+version 0.3.0. The one that is in the engine now was compared with it on the
+common benchmark, at 16 kHz: PESQ is 2.39 instead of 2.38 and SI-SDR 16.5 dB
+instead of 16.1. With the 24 dB limit PESQ is a little worse, 2.52 instead of
+2.56, and SI-SDR better, 16.6 dB instead of 16.3. On the 69 [clean
+sentences](#speech-that-is-clean-already) PESQ is 3.92 instead of 3.89, and 4.16
+instead of 4.15 with the limit. The four mixtures were not repeated.
 
 Each program read the audio the way a live stream arrives, without learning the
 noise in advance. Delays were taken out, and the scores computed at 16 kHz.
@@ -90,9 +98,8 @@ to listen to, not easier to understand.
 | Quell, neural, 24 dB limit | 25               | 20     | 17              | 19     | 10     |
 
 On the machine of [these measurements](performance.md), a 48 kHz frame takes
-RNNoise's original model 49 µs, its 2024 model 197 µs, and Quell 24 µs with the
-network and 13 µs without. RNNoise had its turn on another day, when the
-machine was a little faster, which is to its advantage here.
+RNNoise's original model 49 µs, its 2024 model 197 µs, and Quell 32 µs with the
+network and 10 µs without. RNNoise had its turn on another day.
 
 RNNoise's original model was run as
 [nnnoiseless](https://crates.io/crates/nnnoiseless) 0.5.2, the 2024 model as
@@ -143,6 +150,14 @@ is missing with any.
 ## Echo
 
 Measured on 600 simulated calls and on recordings of real devices.
+
+These tables, too, are of the network of version 0.3.0. With the one that is in
+the engine now, 396 recordings of [real devices](https://github.com/microsoft/AEC-Challenge)
+on which only the other side talks have an echo above -50 dBFS for 1.6 % of the
+time, as with the old one. On devices that nobody moves it is 1.6 % instead of
+1.4, and on others 1.6 % instead of 1.8. With an echo 10 dB louder than the
+voice, the voice breaks off clearly 38 times per minute of talking instead of
+32; with one as loud as the voice, about 4 times with either.
 
 A simulated call lasts 46 seconds. The far end talks alone for 12 seconds, then
 both for 12, then the person nearby for 10, then the far end again. All of it

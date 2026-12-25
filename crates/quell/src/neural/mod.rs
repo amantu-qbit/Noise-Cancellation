@@ -23,7 +23,7 @@
 //! [`above`].
 //!
 //! All of it is a handful of matrix products over a few hundred kilobytes of
-//! weights, which every stream shares. A stream itself owns about 20 KiB.
+//! weights, which every stream shares. A stream itself owns about 36 KiB.
 //! `training/` in the repository holds the code that trained the weights.
 
 mod above;
