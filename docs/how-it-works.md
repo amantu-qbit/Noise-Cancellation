@@ -97,7 +97,7 @@ spectrum that is there already, by one factor for each of 16 bands:
   down. That is meant for the voice at the microphone: the gain goes away when
   it pauses. Whoever leans back or speaks up to 8 dB more softly keeps it;
   people in the background, 14 dB below that voice or more, are mostly left as
-  they are.
+  they are. A shout after quiet words is turned down at once.
 - **Sharp sounds.** An s that sticks out is turned down for as long as it
   lasts.
 - **A ceiling.** Nothing leaves louder than -1 dBFS. Neighbouring frames

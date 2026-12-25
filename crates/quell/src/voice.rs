@@ -123,6 +123,11 @@ const LASTING: f32 = 80.0;
 const LOUD: f32 = 8.0;
 const SOFT: f32 = 8.0;
 const MOST_SOFT: f32 = 3.0;
+/// What is more than this above the target is taken away at once and
+/// altogether. Usual speech hardly gets there, but a laugh or a shout after
+/// quiet words does, with the gain that those need, and the limiter would
+/// press it flat.
+const TOO_LOUD: f32 = 10.0;
 
 /// From this band on, 4.7 kHz, a sound that is louder than this, against the
 /// level of the voice in dB, is a sharp s. Half of the rest is taken away.
@@ -283,7 +288,9 @@ pub(crate) struct Voice {
     shouts: f32,
     gains: Bands,
 
+    /// The gain of the limiter, and the lowest that the last frame needed.
     limit: f32,
+    needed: f32,
 }
 
 impl Voice {
@@ -323,6 +330,7 @@ impl Voice {
             shouts: 0.0,
             gains: [1.0; BANDS],
             limit: 1.0,
+            needed: 1.0,
         }
     }
 
@@ -359,7 +367,8 @@ impl Voice {
         (self.syllable, self.hiss) = (0.0, 0.0);
         (self.memory, self.open) = (0.0, 0.0);
         (self.credit, self.present) = (CREDIT, true);
-        (self.others, self.shouts, self.limit) = (0.0, 0.0, 1.0);
+        (self.others, self.shouts) = (0.0, 0.0);
+        (self.limit, self.needed) = (1.0, 1.0);
     }
 
     /// Go straight to what has been learned, where nothing has been heard yet
@@ -450,11 +459,17 @@ impl Voice {
         let above = db(now) + self.lift - TARGET;
         let mut syllable = 0.0;
         if above > LOUD {
-            syllable = (LOUD - above) / 3.0;
+            syllable = (LOUD - above.min(TOO_LOUD)) / 3.0 - (above - TOO_LOUD).max(0.0);
         } else if speaks {
             syllable = ((-SOFT - above) / 4.0).max(0.0).min(MOST_SOFT);
         }
-        let pace = if syllable < self.syllable { 0.5 } else { 0.1 };
+        let pace = if syllable > self.syllable {
+            0.1
+        } else if above > TOO_LOUD {
+            1.0
+        } else {
+            0.5
+        };
         self.syllable += pace * (syllable - self.syllable);
 
         let sharp = db(self.total(&heard.voice, HISS, &toned)) + self.lift - TARGET - SHARP;
@@ -680,13 +695,19 @@ impl Voice {
             gains[piece] = gains[piece].min(need);
             gains[piece + 1] = need;
         }
+        // A low voice has a peak every 10 to 20 ms. To let go between two of
+        // them would bend every wave, so it is held at what they need.
+        let needed = gains[..=PIECES].iter().fold(1.0f32, |m, &x| m.min(x));
+        let most = needed.min(self.needed);
+        self.needed = needed;
         // Come down in time, by a third of the way in each piece.
         for piece in (0..PIECES + NEXT).rev() {
             gains[piece] = gains[piece].min(1.0 - (1.0 - gains[piece + 1]) * 0.67);
         }
         gains[0] = self.limit;
         for piece in 0..PIECES {
-            gains[piece + 1] = gains[piece + 1].min(gains[piece] * RELEASE);
+            let free = (gains[piece] * RELEASE).min(most).max(gains[piece]);
+            gains[piece + 1] = gains[piece + 1].min(free);
         }
         self.limit = gains[PIECES];
         Some(Course {
@@ -717,6 +738,7 @@ impl Course {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{wav, Config, Denoiser};
 
     const RATE: u32 = 48_000;
 
@@ -1042,7 +1064,7 @@ mod tests {
         for (louder, least, most) in [
             (0.0, -0.1, 0.1),
             (-16.0, 1.5, MOST_SOFT),
-            (14.0, -3.0, -1.0),
+            (14.0, -5.0, -4.3),
         ] {
             for _ in 0..40 {
                 speaker.voice.follow(&speaker.heard(louder));
@@ -1082,6 +1104,30 @@ mod tests {
         assert_eq!(speaker.voice.lift, 0.0);
     }
 
+    /// It comes with the gain that the quiet words needed.
+    #[test]
+    fn a_shout_after_quiet_words_hardly_touches_the_limiter() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/typing_clean.wav");
+        let (spec, sentence) = wav::read_file(file).unwrap();
+        let config = Config::new(spec.sample_rate).voice_enhancement(true);
+        for louder in [12.0, 18.0, 24.0] {
+            let mut denoiser = Denoiser::new(config.clone()).unwrap();
+            let mut out = vec![0.0; denoiser.frame_size()];
+            let (mut lift, mut least) = (0.0, 0.0);
+            for (times, level) in [(5, -16.0), (1, louder - 16.0)] {
+                (lift, least) = (denoiser.voice.lift, 0.0f32);
+                let gain = power(0.5 * level);
+                let spoken: Vec<f32> = sentence.iter().map(|x| gain * x).collect();
+                for frame in spoken.repeat(times).chunks_exact(out.len()) {
+                    denoiser.process_frame(frame, &mut out);
+                    least = least.min(2.0 * db(denoiser.voice.limit));
+                }
+            }
+            println!("lift {lift:.1} dB, {louder} dB louder: limited by {least:.1} dB");
+            assert!(lift > 14.0 && least > -2.0, "{louder}: {lift}, {least}");
+        }
+    }
+
     /// Without foresight it would come down at once, which is a crackle.
     #[test]
     fn the_limiter_comes_down_in_steps() {
@@ -1096,6 +1142,38 @@ mod tests {
             assert!(steepest < 0.45 * (1.0 - need), "{at}: {gains:?}");
             if at < PIECES {
                 assert!(gains[at] <= need && gains[at + 1] <= need);
+            }
+        }
+    }
+
+    /// A low voice has a peak in every wave. If the gain rose between them, it
+    /// would bend each wave, and be heard as a roughness.
+    #[test]
+    fn the_limiter_does_not_follow_the_waves_of_a_low_voice() {
+        for period in [5, 8, 12, 16, 19] {
+            let mut speaker = Speaker::new(RATE, true);
+            for frame in 0..60 {
+                let peaks = std::array::from_fn(|piece| {
+                    if (frame * PIECES + piece).is_multiple_of(period) {
+                        2.0
+                    } else {
+                        0.5
+                    }
+                });
+                let gains = speaker.voice.course(&peaks).unwrap().gains;
+                let (least, most) = gains
+                    .iter()
+                    .fold((1.0f32, 0.0f32), |(l, m), &g| (l.min(g), m.max(g)));
+                if frame > 5 {
+                    assert!(most < 1.001 * least, "{period} ms: {gains:?}");
+                }
+            }
+            // It lets go once there is no more of it.
+            let mut gone = 0;
+            while let Some(course) = speaker.voice.course(&[0.5; PIECES + NEXT]) {
+                let rises = course.gains.windows(2).all(|g| g[1] >= g[0]);
+                assert!(rises && gone < 15, "{gone}: {:?}", course.gains);
+                gone += 1;
             }
         }
     }
