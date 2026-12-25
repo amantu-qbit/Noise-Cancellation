@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-/// Seconds that an output needs until what it has been given is played.
-const REST: Duration = Duration::from_millis(80);
+/// The longest that an output needs until it has asked for the end of the sound and played it. On
+/// Linux, up to eight blocks go before that.
+const REST: Duration = Duration::from_millis(110);
 /// Seconds after a microphone was opened that are not worth keeping. Some begin with a click, and
 /// the engine needs a moment to know the room.
 const SETTLE: f64 = 0.3;

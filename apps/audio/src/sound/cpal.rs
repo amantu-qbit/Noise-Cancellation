@@ -149,13 +149,17 @@ where
     let channels = config.channels() as usize;
     // More than any device asks for at once.
     let mut frames = vec![[0.0; 2]; config.sample_rate() as usize];
-    let mut raise = first();
+    let (mut raise, mut dry, mut heard) = (first(), dry(), false);
     let fill = move |samples: &mut [T], _: &_| {
         let now = clock::now();
         raise();
+        if dry(samples.len()) && heard {
+            supply.broke();
+        }
         for samples in samples.chunks_mut(channels * frames.len()) {
             let frames = &mut frames[..samples.len() / channels];
             supply.fill(now, frames);
+            heard = frames.iter().any(|frame| *frame != [0.0; 2]);
             for (samples, [left, right]) in samples.chunks_exact_mut(channels).zip(frames) {
                 match samples {
                     [front_left, front_right, others @ ..] => {
@@ -178,6 +182,19 @@ fn first() -> impl FnMut() + Send {
     move || {
         if !std::mem::replace(&mut done, true) {
             priority::raise();
+        }
+    }
+}
+
+/// Tells whether an output has run dry, by how many samples it asks for. On Windows every block
+/// fills the buffer up, so all of it is asked for at first, and never again while anything is left.
+fn dry() -> impl FnMut(usize) -> bool + Send {
+    let mut room = None;
+    move |asked| match room {
+        Some(room) => cfg!(target_os = "windows") && asked >= room,
+        None => {
+            room = Some(asked);
+            false
         }
     }
 }
@@ -208,5 +225,25 @@ fn told(error: Error) -> Problem {
         ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => gone(),
         ErrorKind::HostUnavailable => mute(),
         _ => odd(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_output_of_windows_has_run_dry_when_it_asks_for_everything_again() {
+        let mut dry = dry();
+        for (asked, empty) in [
+            (3072, false),
+            (960, false),
+            // Two blocks late, and there is still a little left.
+            (2880, false),
+            (3072, true),
+            (960, false),
+        ] {
+            assert_eq!(dry(asked), empty && cfg!(target_os = "windows"), "{asked}");
+        }
     }
 }

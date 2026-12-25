@@ -4,11 +4,13 @@ use super::{busy, denied, gone, mute};
 use super::{Begin, Capture, Format, Lost, Own, Sound, Source, Stream, Supply};
 use crate::clock;
 use crate::everywhere::{Chosen, Defaults};
-use crate::pulse::{self, text, Connection, End, Layout, Line};
+use crate::pulse::{self, text, Connection, End, Layout, Line, SINK};
 use crate::state::{Code, Device, Devices, Kind, Problem};
 use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
 use pulseaudio::protocol::{self, Command, Prop, ProtocolError, PulseError};
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Duration;
 
 mod choice;
@@ -17,6 +19,9 @@ mod choice;
 #[derive(Default)]
 pub struct Server {
     line: Line,
+    /// Whether an app was recording from the Quell microphone when that was last asked, which
+    /// happens a few times per second.
+    recorded: Arc<AtomicBool>,
 }
 
 impl Sound for Server {
@@ -90,9 +95,10 @@ impl Sound for Server {
     }
 
     fn is_recorded(&self, input: &str) -> bool {
-        self.line
-            .ask(|server| is_recorded(server, input))
-            .unwrap_or(true)
+        let recorded = self.line.ask(|server| is_recorded(server, input));
+        let recorded = recorded.unwrap_or(true);
+        self.recorded.store(recorded, Relaxed);
+        recorded
     }
 
     fn record(
@@ -151,7 +157,8 @@ impl Sound for Server {
         begin: Begin<u32, Box<dyn Supply>>,
         lost: Lost,
     ) -> Result<Stream, Problem> {
-        play(None, output, begin, lost)
+        let recorded = (output == SINK).then(|| self.recorded.clone());
+        play(None, output, recorded, begin, lost)
     }
 
     fn play_own(
@@ -161,14 +168,16 @@ impl Sound for Server {
         begin: Begin<u32, Box<dyn Supply>>,
         lost: Lost,
     ) -> Result<Stream, Problem> {
-        play(Some(own), output, begin, lost)
+        play(Some(own), output, None, begin, lost)
     }
 }
 
-/// Play for a call, or something that the person alone hears.
+/// Play for a call, or something that the person alone hears. If it is known whether anybody hears
+/// it, `recorded` says so.
 fn play(
     own: Option<Own>,
     output: &str,
+    recorded: Option<Arc<AtomicBool>>,
     begin: Begin<u32, Box<dyn Supply>>,
     lost: Lost,
 ) -> Result<Stream, Problem> {
@@ -190,20 +199,7 @@ fn play(
         channels,
         period: period(&mut server),
     };
-    let mut supply = begin(rate);
-    let mut frames = vec![[0.0; 2]; rate as usize];
-    let fill = move |samples: &mut [f32]| {
-        let count = samples.len() / if mono { 1 } else { 2 };
-        let frames = &mut frames[..count];
-        supply.fill(clock::now(), frames);
-        if mono {
-            for (sample, [left, right]) in samples.iter_mut().zip(frames) {
-                *sample = 0.5 * (*left + *right);
-            }
-        } else {
-            samples.copy_from_slice(frames.as_flattened());
-        }
-    };
+    let fill = fill(begin(rate), rate, mono, recorded);
     let ended = move |end| lost(why(end));
     // What people see in the mixer.
     let name = match own {
@@ -217,6 +213,35 @@ fn play(
         .play(&sink.name, name, full, layout, fill, ended)
         .map_err(told)?;
     Ok(Box::new(stream))
+}
+
+/// What fills the blocks of a stream from `supply`, and says whether anybody hears them.
+fn fill(
+    mut supply: Box<dyn Supply>,
+    rate: u32,
+    mono: bool,
+    recorded: Option<Arc<AtomicBool>>,
+) -> impl FnMut(&mut [f32], bool) -> bool {
+    let mut frames = vec![[0.0; 2]; rate as usize];
+    move |samples, broke| {
+        let count = samples.len() / if mono { 1 } else { 2 };
+        let frames = &mut frames[..count];
+        if broke {
+            supply.broke();
+        }
+        supply.fill(clock::now(), frames);
+        if mono {
+            for (sample, [left, right]) in samples.iter_mut().zip(frames) {
+                *sample = 0.5 * (*left + *right);
+            }
+        } else {
+            samples.copy_from_slice(frames.as_flattened());
+        }
+        let someone = recorded
+            .as_ref()
+            .is_none_or(|recorded| recorded.load(Relaxed));
+        someone && samples.iter().any(|sample| *sample != 0.0)
+    }
 }
 
 /// The time between two blocks. PipeWire works in blocks of a power of two and would add another
@@ -334,6 +359,7 @@ fn told(error: ProtocolError) -> Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     fn properties(all: &[(Prop, &CStr)]) -> protocol::Props {
         let mut properties = protocol::Props::new();
@@ -341,6 +367,41 @@ mod tests {
             properties.set(*property, *value);
         }
         properties
+    }
+
+    #[test]
+    fn a_stream_is_heard_if_it_has_sound_and_somebody_listens() {
+        /// A step of the voice, and how many holes there were.
+        struct Steady(f32, Arc<AtomicU32>);
+        impl Supply for Steady {
+            fn fill(&mut self, _: f64, frames: &mut [[f32; 2]]) {
+                frames.fill([self.0; 2]);
+            }
+            fn broke(&mut self) {
+                self.1.fetch_add(1, Relaxed);
+            }
+        }
+        let recorded = |yes| Some(Arc::new(AtomicBool::new(yes)));
+        for (sound, recorded, expected) in [
+            (0.1, recorded(true), true),
+            (0.1, recorded(false), false),
+            // What the person hears himself, and outputs of which nobody knows who listens.
+            (0.1, None, true),
+            (0.0, recorded(true), false),
+            (0.0, None, false),
+        ] {
+            for mono in [false, true] {
+                let holes = Arc::default();
+                let supply = Box::new(Steady(sound, Arc::clone(&holes)));
+                let mut fill = fill(supply, 48_000, mono, recorded.clone());
+                let mut samples = [1.0; 960];
+                for broke in [false, true, false] {
+                    assert_eq!(fill(&mut samples, broke), expected);
+                }
+                assert!(samples.iter().all(|sample| *sample == sound));
+                assert_eq!(holes.load(Relaxed), 1);
+            }
+        }
     }
 
     #[test]

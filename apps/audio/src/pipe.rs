@@ -60,7 +60,8 @@ pub struct Gauge {
     pub delay: f64,
     /// By how much the clock of the recording is faster than that of the output, as a ratio.
     pub drift: f64,
-    /// Times that the sound broke off because nothing had arrived.
+    /// Times that the sound broke off, because nothing had arrived or because the output did not
+    /// get it in time.
     pub gaps: u32,
 }
 
@@ -291,6 +292,11 @@ impl Outflow {
         silence.fill(0.0);
         self.fade(silence);
         self.shared.playing.store(playing, Relaxed);
+    }
+
+    /// Count a hole that did not come from the pipe, but from an output that has run dry behind it.
+    pub fn broke(&self) {
+        self.shared.gaps.fetch_add(1, Relaxed);
     }
 
     /// The anchor of the output if it takes another `count` samples at `now`.
