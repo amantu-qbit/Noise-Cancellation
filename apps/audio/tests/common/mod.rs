@@ -157,13 +157,13 @@ fn delays(early: &Heard, late: &Heard) -> Vec<f64> {
         let (Some(sound), Some(there)) = (part(early, STRETCH), part(late, longer)) else {
             continue;
         };
-        // Every 29th sample is enough to tell, and is quick.
-        let sound: Vec<f32> = sound.into_iter().step_by(29).collect();
+        // Every 11th sample is enough to tell, and is quick.
+        let sound: Vec<f32> = sound.into_iter().step_by(11).collect();
         let power: f32 = sound.iter().map(|x| x * x).sum();
         let alike = |shift: usize| {
             let (mut both, mut other) = (0.0, 0.0);
             for (i, x) in sound.iter().enumerate() {
-                let y = there[shift + 29 * i];
+                let y = there[shift + 11 * i];
                 both += x * y;
                 other += y * y;
             }
@@ -394,9 +394,15 @@ fn hear_the_voice(app: &App, real: &str, ours: &str) -> bool {
     println!("the test itself has lost {lost:.3?} s of both");
     assert!(quiet[1] < 0.03 * quiet[0], "{quiet:?}");
     assert!(loud[1] > 0.5 * loud[0], "{loud:?}");
-    let soon = |delay: &f64| (0.01..0.2).contains(delay);
-    assert!(delays.iter().all(soon), "{delays:?}");
-    !delays.is_empty()
+    // A voice repeats itself, so a single stretch may be taken for a neighbour. The middle one of
+    // all is not.
+    let mut sorted = delays.clone();
+    sorted.sort_by(f64::total_cmp);
+    let Some(usual) = sorted.get(sorted.len() / 2) else {
+        return false;
+    };
+    assert!((0.01..0.2).contains(usual), "{delays:?}");
+    true
 }
 
 /// How much louder the pauses are for a program that has not been told what to record from than for
