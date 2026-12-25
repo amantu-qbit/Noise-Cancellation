@@ -251,6 +251,8 @@ impl LearnedVoice {
 #[derive(Clone, Debug)]
 pub(crate) struct Voice {
     on: bool,
+    /// Whether full scale is the most even if nothing else is done.
+    ceiling: bool,
     most_lift: f32,
     /// How much of everything is applied, from 0 to 1.
     amount: f32,
@@ -305,6 +307,7 @@ impl Voice {
         }
         Self {
             on,
+            ceiling: false,
             most_lift: if sure { MOST_LIFT } else { MOST_LIFT_UNSURE },
             amount: if on { 1.0 } else { 0.0 },
             edges,
@@ -338,16 +341,29 @@ impl Voice {
         self.on = on;
     }
 
-    /// Whether there is anything to do. After it has been turned off, that
-    /// goes on until the last of it has died away.
+    pub(crate) fn hold_ceiling(&mut self, on: bool) {
+        self.ceiling = on;
+    }
+
+    /// Whether there is anything to do to the voice, and to the peaks. After
+    /// it has been turned off, that goes on until the last of it has died
+    /// away.
     #[inline(always)]
     pub(crate) fn active(&self) -> bool {
-        self.on || self.amount > 0.0 || self.limit < 1.0
+        self.on || self.amount > 0.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn limits(&self) -> bool {
+        self.active() || self.ceiling || self.limit < 1.0
     }
 
     /// Forget the voice.
     pub(crate) fn reset(&mut self, plan: &Plan) {
-        *self = Self::new(plan, self.on, self.most_lift == MOST_LIFT);
+        *self = Self {
+            ceiling: self.ceiling,
+            ..Self::new(plan, self.on, self.most_lift == MOST_LIFT)
+        };
     }
 
     /// Go on with what another one has learned at the same rate. What is
@@ -355,6 +371,7 @@ impl Voice {
     pub(crate) fn go_on_from(&mut self, known: &Self) {
         *self = Self {
             on: self.on,
+            ceiling: self.ceiling,
             most_lift: self.most_lift,
             ..known.clone()
         };
@@ -684,7 +701,10 @@ impl Voice {
     #[inline(always)]
     pub(crate) fn course(&mut self, peaks: &Peaks) -> Option<Course> {
         // On the way on or off, the ceiling comes down or goes up.
-        let ceiling = CEILING / self.amount.max(0.01);
+        let mut ceiling = CEILING / self.amount.max(0.01);
+        if self.ceiling {
+            ceiling = ceiling.min(1.0);
+        }
         let highest = peaks.iter().fold(0.0f32, |m, &x| m.max(x));
         if self.limit >= 1.0 && highest <= ceiling {
             return None;

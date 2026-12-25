@@ -508,6 +508,17 @@ impl Denoiser {
         self.voice.turn(on);
     }
 
+    /// Let nothing leave above full scale, also without voice enhancement,
+    /// which stays 1 dB below it anyway. Where a microphone has cut a voice
+    /// off, what is left of it without the noise can reach further than what
+    /// came in, by up to 3 dB, and whoever plays it would cut it off again.
+    /// This turns it down for a moment instead. It is off at first, and then
+    /// the output is exactly what the model makes of the input. This may be
+    /// called on a real-time audio thread.
+    pub fn set_ceiling(&mut self, on: bool) {
+        self.voice.hold_ceiling(on);
+    }
+
     /// What voice enhancement has learned about the voice so far. Together with
     /// [`set_voice`](Self::set_voice) this lets another denoiser take over in
     /// the middle of a stream without a jump in tone or level. Neither of them
@@ -915,7 +926,7 @@ impl Denoiser {
             self.voice.shape(re, im);
         }
         self.stft.synthesize(re, im, output, transform);
-        if active && !self.linked {
+        if self.voice.limits() && !self.linked {
             let mut peaks = Peaks::default();
             voice::look(output, self.stft.overlap(), &mut peaks);
             if let Some(course) = self.voice.course(&peaks) {

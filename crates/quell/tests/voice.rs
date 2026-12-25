@@ -265,6 +265,33 @@ fn nothing_gets_over_the_ceiling() {
     }
 }
 
+/// A microphone that is turned up too far cuts the voice off, and what is left
+/// of it without the noise reaches further than that.
+#[test]
+fn full_scale_is_the_ceiling_without_it_where_that_is_wanted() {
+    let mut rng = Rng::new(3);
+    let voice: Vec<f32> = talk(10, -6.0)
+        .iter()
+        .zip(pink_noise(&mut rng, 10 * RATE as usize, 0.1))
+        .map(|(v, n)| (v + n).clamp(-1.0, 1.0))
+        .collect();
+    let mut plain = Denoiser::new(Config::new(RATE)).unwrap();
+    let mut held = Denoiser::new(Config::new(RATE)).unwrap();
+    held.set_ceiling(true);
+    let (mut want, mut got) = (vec![0.0f32; 160], vec![0.0f32; 160]);
+    let (mut over, mut same) = (0, 0);
+    for (i, frame) in voice.as_chunks::<160>().0.iter().enumerate() {
+        plain.process_frame(frame, &mut want);
+        held.process_frame(frame, &mut got);
+        let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak(&got) <= 1.0, "frame {i}: {}", peak(&got));
+        over += (peak(&want) > 1.0) as usize;
+        same += (got == want) as usize;
+    }
+    println!("{over} of 1000 frames are above full scale, {same} are left alone");
+    assert!(over > 10 && same > 700, "{over}, {same}");
+}
+
 /// A loud voice is turned down, not cut off: next to nothing is added to it.
 #[test]
 fn a_limited_tone_stays_a_tone() {

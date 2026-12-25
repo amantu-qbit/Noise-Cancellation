@@ -128,6 +128,11 @@ What to look after:
 even that out: tone, loudness, a sharp s. It is meant for one person per
 denoiser, takes about a twentieth more time and adds no delay.
 
+It also keeps every sample below full scale. Without it, a voice that the
+microphone has cut off can come out up to 3 dB above. If that is played by a
+device, call `Denoiser::set_ceiling(true)`, and it is turned down for a moment
+instead of being cut off again.
+
 ## On an audio thread
 
 `Denoiser` never allocates, locks or makes a system call while it processes a
