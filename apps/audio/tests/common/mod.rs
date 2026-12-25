@@ -312,11 +312,12 @@ fn noise_by_default(real: &str) -> f32 {
 fn the_echo_is_removed(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) {
     let tries = 0..4;
     let mut tries = tries.map(|_| hear_the_echo(app, loudspeakers, room, real, ours));
-    assert!(tries.any(|fair| fair), "the players never stay together");
+    assert!(tries.any(|fair| fair), "there is never a fair trial");
 }
 
-/// Try that, and return whether it was a fair trial: on a busy computer one of the players may
-/// fall so far behind the other that the echo comes before its sound, which it does in no room.
+/// Try that, and return whether it was a fair trial. On a busy computer one of the players may fall
+/// so far behind the other that the echo comes before its sound, which it does in no room. And at
+/// times a Mac says that the loudspeakers play nothing at all, to us as well as to Quell.
 fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &str) -> bool {
     let voice = speech_like(&mut Rng::new(11), RATE as u32, 11 * RATE);
     let mut players = vec![Player::start(loudspeakers, voice.clone())];
@@ -355,7 +356,10 @@ fn hear_the_echo(app: &App, loudspeakers: &str, room: &str, real: &str, ours: &s
             played.pace(),
             echo.pace()
         );
-        if played.samples.len() > 8 * RATE {
+        if rms(&played.samples) < 1e-6 {
+            println!("the loudspeakers are silent for whoever records them");
+            fair = false;
+        } else if played.samples.len() > 8 * RATE {
             echo.begun += 0.1;
             let late = delay(&played, &echo) - 0.1;
             println!("the echo comes {:.0} ms after the sound", 1e3 * late);
