@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.4.0 (26 December 2026)
 
 - **Fewer mouse clicks get through.** The neural network is twice as deep and newly trained. In
   recordings of 569 people who clicked with their own mice, 8.8 % of the clicks between words are still
