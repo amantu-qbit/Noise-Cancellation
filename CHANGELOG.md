@@ -3,9 +3,9 @@
 ## Unreleased
 
 - **Fewer mouse clicks get through.** The neural network is twice as deep and newly trained. In
-  recordings of 504 people who clicked with their own mice, 6.6 % of the clicks between words are still
-  clearly heard with echo removal, instead of 10.4 %, and 7.6 % instead of 11.2 % without it. Loud ones
-  still come through at times: about one in six of the loudest.
+  recordings of 569 people who clicked with their own mice, 8.8 % of the clicks between words are still
+  clearly heard with echo removal, instead of 12.8 %, and 8.6 % instead of 11.9 % without it. Loud ones
+  still come through at times: about one in five of the loudest.
 - High voices, such as those of children, lose much less, and so do soft consonants in languages other
   than English. Less is left of fans, and without echo removal of music and barking as well.
 - After a bump against the microphone a very quiet voice is back sooner.
