@@ -112,20 +112,28 @@ which noise it was trained on is not known in detail.
 
 Whoever starts or stops a recording in a browser clicks, and
 [Common Voice](https://commonvoice.mozilla.org) has thousands of such
-recordings, each made with somebody's own mouse and microphone. 694 clicks of
-504 people in its English test set are more than 0.2 seconds away from any word.
-This is how many of them are left after Quell, measured by their loudest 5 ms
-against the voice of the same person:
+recordings, each made with somebody's own mouse and microphone. 815 clicks of
+569 people in a part of its English test set are more than 0.2 seconds away from
+any word. Neither network was trained on them or chosen by them. This is how many
+of them are left after Quell, measured by their loudest 5 ms against the voice of
+the same person, at 16 kHz:
 
 |                              | Above -35 dB | Above -25 dB | Above -25 dB among the 120 loudest |
 | ---------------------------- | ------------ | ------------ | ---------------------------------- |
-| Version 0.3.0                | 31 %         | 11.2 %       | 23 %                               |
-| Now                          | **17 %**     | **7.6 %**    | **14 %**                           |
-| Version 0.3.0, echo removal  | 28 %         | 10.4 %       | 26 %                               |
-| Now, echo removal            | **16 %**     | **6.6 %**    | **17 %**                           |
+| Version 0.3.0                | 26 %         | 11.9 %       | 27 %                               |
+| Now                          | **20 %**     | **8.6 %**    | **19 %**                           |
+| Version 0.3.0, echo removal  | 25 %         | 12.8 %       | 28 %                               |
+| Now, echo removal            | **19 %**     | **8.8 %**    | **20 %**                           |
 
 What is above -35 dB can be heard in a quiet room, and what is above -25 dB
-is hard to miss. The network of the training code was measured here, at 16 kHz.
+is hard to miss.
+
+Of the few clicks that stay nearly as loud as they were, about as many are left as
+before. And with 840 other clicks that were cut out and mixed into clean
+sentences, at 48 kHz and as loud as clicks usually are, the network does a little
+worse than before: 6.5 % of them are above -25 dB instead of 4.6 % with echo
+removal, and 8.3 % instead of 7.5 % without it. We do not know yet why these
+differ.
 
 ## Speech that is clean already
 
